@@ -3,6 +3,7 @@
 use std::sync::{mpsc, Mutex};
 
 use bevy::{
+    ecs::schedule::common_conditions::not,
     input::mouse::{MouseScrollUnit, MouseWheel},
     math::DVec3,
     prelude::*,
@@ -32,14 +33,27 @@ pub struct SettlementPlugin;
 
 impl Plugin for SettlementPlugin {
     fn build(&self, app: &mut App) {
-        app.insert_resource(Settlement::default())
+        app.add_systems(Update, hide_startup_label.run_if(not(world_player::gameplay_active)))
+            .add_systems(Update, show_gameplay_label.run_if(world_player::gameplay_active))
+            .insert_resource(Settlement::default())
             .insert_resource(Connection::new())
             .add_systems(Startup, setup.after(WorldReady))
             .add_systems(
                 Update,
-                (poll_network, controls).chain().after(WorldMovement),
+                (poll_network, controls)
+                    .chain()
+                    .after(WorldMovement)
+                    .run_if(world_player::gameplay_active),
             );
     }
+}
+
+fn hide_startup_label(mut labels: Query<&mut Visibility, With<SettlementText>>) {
+    for mut label in &mut labels { label.set_if_neq(Visibility::Hidden); }
+}
+
+fn show_gameplay_label(mut labels: Query<&mut Visibility, With<SettlementText>>) {
+    for mut label in &mut labels { label.set_if_neq(Visibility::Inherited); }
 }
 
 fn grid() -> ConstructionGrid {

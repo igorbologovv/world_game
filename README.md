@@ -9,8 +9,14 @@ cargo run --locked -p world-client
 cargo test --workspace
 ```
 
-The client starts in first person at Palm Coast, facing a sunlit coconut palm
-grove. The **Coconut palm** label points to the closest palm at the spawn.
+The default launch opens the main menu. Choose **New Game**, rotate the planet
+with right-drag, scroll to zoom, click dry land, then choose **Confirm** (or
+press Enter) to start in first person at the selected location. Escape returns
+to the menu during selection. The location is session-only; settlement territory
+and economy relocation are not part of WG-6.
+
+For direct developer exploration, use `cargo run --locked -p world-client -- --spawn palm-coast`.
+This starts in first person at Palm Coast, facing a sunlit coconut palm grove. The **Coconut palm** label points to the closest palm at the spawn.
 Press **V** to open the map. To start at the original river region, run `cargo run --locked -p world-client -- --spawn starter-river`.
 
 Scroll out in the map view and right-drag to rotate the globe. Hold **Ctrl**

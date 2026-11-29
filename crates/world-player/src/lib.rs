@@ -4,6 +4,9 @@
 mod camera;
 mod player;
 mod trip;
+mod startup;
+
+pub use startup::{gameplay_active, StartupFlow};
 
 use bevy::{
     camera::Exposure, core_pipeline::tonemapping::Tonemapping,
@@ -32,8 +35,15 @@ impl PlayerPlugin {
             initial: InitialSpawn {
                 spawn,
                 first_person: false,
+                startup_menu: false,
             },
         }
+    }
+
+    /// Show the main menu and require selection of a dry starting location.
+    pub fn with_startup_menu(mut self) -> Self {
+        self.initial.startup_menu = true;
+        self
     }
 
     /// Open the explorer camera in first person when the world starts.
@@ -47,10 +57,16 @@ impl PlayerPlugin {
 struct InitialSpawn {
     spawn: ExplorerSpawn,
     first_person: bool,
+    startup_menu: bool,
 }
 
 impl Plugin for PlayerPlugin {
     fn build(&self, app: &mut App) {
+        app.insert_resource(startup::StartupFlow::new(self.initial.startup_menu));
+        if self.initial.startup_menu {
+            app.add_systems(Startup, startup::spawn)
+                .add_systems(Update, startup::update_ui.after(WorldMovement));
+        }
         app.insert_resource(self.initial)
             .init_resource::<SettlementMode>()
             .init_resource::<trip::TravelSpeed>()
@@ -58,7 +74,7 @@ impl Plugin for PlayerPlugin {
             .add_systems(
                 Update,
                 (
-                    trip::change_speed,
+                    trip::change_speed.run_if(gameplay_active),
                     trip::style_buttons,
                     player::walk.in_set(WorldMovement),
                     player::animate,
@@ -70,6 +86,7 @@ impl Plugin for PlayerPlugin {
             .add_systems(
                 PostUpdate,
                 camera_controller
+                    .run_if(gameplay_active)
                     .in_set(CameraMotion)
                     .before(TransformSystems::Propagate),
             );
