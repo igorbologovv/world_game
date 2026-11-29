@@ -19,6 +19,7 @@ const PALM_MESH: &str = "models/vegetation/coconut_palm/tree_lod0.glb";
 const WORKSPACE_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
 fn main() {
+    let startup_menu = std::env::args().len() == 1;
     let Some(region) = spawn_region(std::env::args().skip(1)) else {
         eprintln!("Expected an optional --spawn palm-coast or --spawn starter-river.");
         std::process::exit(2);
@@ -57,7 +58,7 @@ fn main() {
             assets.directory().display()
         );
     }
-    install_world(&mut app, assets, region);
+    install_world_with_menu(&mut app, assets, region, startup_menu);
     app.run();
 }
 
@@ -100,7 +101,12 @@ fn asset_plugin(assets: &WorldAssets) -> AssetPlugin {
     }
 }
 
+#[cfg(test)]
 fn install_world(app: &mut App, assets: WorldAssets, region: Region) {
+    install_world_with_menu(app, assets, region, false);
+}
+
+fn install_world_with_menu(app: &mut App, assets: WorldAssets, region: Region, startup_menu: bool) {
     if region.id == PALM_COAST_REGION.id {
         app.insert_resource(ForestClearing {
             direction: terrain_aligned_direction(region.spawn.direction),
@@ -112,6 +118,9 @@ fn install_world(app: &mut App, assets: WorldAssets, region: Region) {
         player = player.with_first_person_view();
         palm_guide::install(app);
         app.add_plugins(settlement::SettlementPlugin);
+    }
+    if startup_menu {
+        player = player.with_startup_menu();
     }
     app.add_plugins((
         WorldSpacePlugin::new(assets),

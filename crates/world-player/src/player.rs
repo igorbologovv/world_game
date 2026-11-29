@@ -13,6 +13,7 @@ use world_core::{
 };
 
 use crate::trip::{TravelSpeed, TripPanelInput};
+use crate::startup::{Phase, StartupFlow};
 
 const MIN_SLOPE_PACE: f64 = 0.15;
 const CAMERA_DISTANCE: f64 = 30.0;
@@ -440,6 +441,10 @@ pub(super) fn spawn_model(
 
 pub(super) fn walk(
     settlement: Res<world_core::runtime::SettlementMode>,
+    (mut startup, startup_panel): (
+        ResMut<StartupFlow>,
+        Query<&bevy::picking::hover::Hovered, With<crate::startup::StartupPanel>>,
+    ),
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
     mut wheel: MessageReader<MouseWheel>,
@@ -501,6 +506,115 @@ pub(super) fn walk(
     let Ok((window, mut cursor_options)) = windows.single_mut() else {
         return;
     };
+    if startup.phase != Phase::Playing {
+        cursor_options.visible = true;
+        *visibility = Visibility::Hidden;
+        *marker_visibility = Visibility::Hidden;
+        debug.enabled = false;
+        if startup.phase == Phase::MainMenu {
+            return;
+        }
+        if keys.just_pressed(KeyCode::Escape) {
+            startup.back();
+            return;
+        }
+        let Some(frame) = frames.parent_frame(camera_entity) else {
+            return;
+        };
+        if startup.center.is_none() {
+            startup.center = Some(player.up);
+            map.first_person = None;
+            map.zoom = 1.0;
+            map.target_zoom = 1.0;
+        }
+        let mut center = startup.center.unwrap_or(player.up);
+        let aspect = f64::from(window.width()) / f64::from(window.height().max(1.0));
+        if mouse.pressed(MouseButton::Right) && drag != Vec2::ZERO {
+            map.globe_center = Some(center);
+            let sensitivity = (map.altitude(aspect) / RADIUS).clamp(0.00001, 1.0);
+            map.rotate_globe(center, drag * sensitivity as f32);
+            center = map.globe_center.unwrap_or(center);
+        }
+        // Only pick against a map camera that has already been positioned.
+        if startup.map_ready
+            && mouse.just_pressed(MouseButton::Left)
+            && startup_panel.iter().all(|hovered| !hovered.get())
+        {
+            let ray = window.cursor_position()
+                .and_then(|cursor| view.viewport_to_world(camera_global, cursor).ok());
+            let hit = ray.and_then(|ray| {
+                let origin = frame.grid_position_double(&camera.cell, &camera.transform)
+                    + (ray.origin - camera_global.translation()).as_dvec3();
+                pick_surface(origin, ray.direction.as_dvec3(), |up| {
+                    let ground = surface.sample(up).unwrap_or(0.0);
+                    surface.water_at(up, ground).map_or(ground, |water| water.elevation)
+                })
+            });
+            startup.selected = hit.and_then(|(up, _)| {
+                center = up;
+                let ground = surface.sample(up)?;
+                suitable_spawn(ground, surface.water_at(up, ground)).then_some((up, ground))
+            });
+            startup.status = if startup.selected.is_some() {
+                "Location selected. Confirm to enter the world.".into()
+            } else {
+                "Choose dry land on the planet.".into()
+            };
+        }
+        startup.center = Some(center);
+        if startup.confirm || keys.just_pressed(KeyCode::Enter) {
+            startup.confirm = false;
+            if let Some((up, ground)) = startup.selected {
+                player.teleport(up, ground, None);
+                let (cell, translation) = frame.translation_to_grid(up * (RADIUS + ground + 0.38));
+                *avatar.cell = cell;
+                avatar.transform.translation = translation;
+                avatar.transform.look_to(player.facing.as_vec3(), up.as_vec3());
+                *map = MapView::default();
+                map.first_person = Some(FirstPersonView::new(player.facing));
+                let (position, rotation) = map.first_person.as_mut().unwrap().pose(&player);
+                let (cell, translation) = frame.translation_to_grid(position);
+                *camera.cell = cell;
+                camera.transform.translation = translation;
+                camera.transform.rotation = rotation;
+                mode.set_if_neq(WorldCamera::FirstPerson);
+                set_fov(&mut projection, POV_FOV);
+                set_clip_planes(&mut projection, 0.05, POV_FAR_PLANE);
+                startup.phase = Phase::Playing;
+                return;
+            }
+        }
+        map.target_zoom = (map.target_zoom - scroll * 0.10).clamp(0.0, 1.0);
+        let ease = 1.0 - (-18.0 * time.delta_secs_f64()).exp();
+        map.zoom += (map.target_zoom - map.zoom) * ease;
+        let altitude = map.altitude(aspect);
+        let ground = surface.sample(center).unwrap_or(0.0);
+        let top = surface.water_at(center, ground).map_or(ground, |water| water.elevation);
+        let position = center * (RADIUS + top + altitude);
+        let north = (DVec3::Y - center * center.y).try_normalize().unwrap_or(DVec3::Z);
+        let rotation = Transform::IDENTITY
+            .looking_to(-center.as_vec3(), north.as_vec3()).rotation;
+        let (cell, translation) = frame.translation_to_grid(position);
+        *camera.cell = cell;
+        camera.transform.translation = translation;
+        camera.transform.rotation = rotation;
+        mode.set_if_neq(WorldCamera::Map);
+        set_fov(&mut projection, MAP_FOV);
+        set_clip_planes(&mut projection, map_near_plane(altitude), (RADIUS * 20.0) as f32);
+        if let Some((up, ground)) = startup.selected {
+            let scale = (altitude / 100.0).max(1.0);
+            let (cell, translation) = frame.translation_to_grid(
+                up * (RADIUS + ground + scale * 0.75),
+            );
+            *marker.cell = cell;
+            marker.transform.translation = translation;
+            marker.transform.rotation = Quat::from_rotation_arc(Vec3::Y, up.as_vec3());
+            marker.transform.scale = Vec3::splat(scale as f32);
+            *marker_visibility = Visibility::Inherited;
+        }
+        startup.map_ready = true;
+        return;
+    }
     let toggle_free_camera = keys.just_pressed(KeyCode::KeyT);
     let toggle_flight = keys.just_pressed(KeyCode::KeyF);
     let recenter = keys.just_pressed(KeyCode::KeyR);
@@ -880,6 +994,10 @@ fn pick_surface(
     None
 }
 
+fn suitable_spawn(ground: f64, water: Option<WaterSample>) -> bool {
+    ground.is_finite() && ground > world_core::planet::WATER_SURFACE_ELEVATION && water.is_none()
+}
+
 fn wadeable(water: Option<WaterSample>) -> bool {
     water.is_none_or(|water| water.depth <= WADING_LIMIT)
 }
@@ -905,6 +1023,14 @@ mod tests {
             current: DVec3::ZERO,
             kind: WaterKind::River,
         })
+    }
+
+    #[test]
+    fn starting_location_requires_dry_land() {
+        assert!(suitable_spawn(100.0, None));
+        assert!(!suitable_spawn(WATER_SURFACE_ELEVATION, None));
+        assert!(!suitable_spawn(f64::NAN, None));
+        assert!(!suitable_spawn(100.0, water(101.0, 100.0)));
     }
 
     #[test]
