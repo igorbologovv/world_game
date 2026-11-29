@@ -1,6 +1,9 @@
 //! Igor_renderer's hardware hybrid forest, embedded on a caller-owned device.
 
 mod gpu;
+mod dense_points;
+mod packed_points;
+mod packed_cache;
 mod scene_canopy;
 mod shadow;
 mod tree_texture;
@@ -44,6 +47,8 @@ pub struct Models {
     vertices: Vec<trees::MeshVertex>,
     indices: Vec<u32>,
     shadow_templates: Vec<Vec<shadow::Point>>,
+    point_count:usize,
+    point_paths:Vec<std::path::PathBuf>,
 }
 
 /// Handle to a model and the normalization applied by Igor's GLB loader.
@@ -67,6 +72,8 @@ impl Models {
             vertices: Vec::new(),
             indices: Vec::new(),
             shadow_templates: Vec::new(),
+            point_count:if env("IGOR_POINT_FOREST",0u32)!=0{env("IGOR_DENSE_POINTS",6_000_000usize).clamp(1,100_000_000)}else{0},
+            point_paths:Vec::new(),
         }
     }
 
@@ -85,6 +92,11 @@ impl Models {
     fn finish_model(&mut self, scale: f32) -> Result<Model, Box<dyn Error>> {
         let geometry = &mut self.geometry;
         let mesh = geometry.mesh_models.pop().expect("the pending model");
+        if self.point_count!=0{
+            let path=packed_cache::model_path(geometry,self.point_count)?;
+            packed_cache::prepare(&path,geometry,self.draws.len(),self.point_count,packed_cache::MAX_POINTS,packed_cache::MAX_BLOCKS,mesh.lo,mesh.hi)?;
+            self.point_paths.push(path);
+        }
         let baked =
             scene_canopy::build_template(geometry, &mesh, self.model_count, &mut self.proxies)
                 .map(|(mid, template)| (mid, template, shadow::template(geometry)));

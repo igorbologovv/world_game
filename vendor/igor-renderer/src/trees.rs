@@ -79,6 +79,12 @@ pub struct Patch {
 }
 
 impl Patch {
+    pub(crate) fn point_sample_triangle(&self)->(Vec3,Vec3,Vec3){
+        let u=Vec3::from(self.grad_u);let v=Vec3::from(self.grad_v);
+        let cross=u.cross(v);let d=cross.length_squared();
+        if d<=1e-20{return (Vec3::from(self.anchor),Vec3::ZERO,Vec3::ZERO);}
+        (Vec3::from(self.anchor),v.cross(cross)/d,cross.cross(u)/d)
+    }
     pub(crate) fn coordinates(&self, pos: Vec3) -> Vec2 {
         let p = pos - Vec3::from(self.anchor);
         Vec2::new(
@@ -166,6 +172,17 @@ struct Primitive {
 }
 
 impl TreeGeometry {
+    pub(crate) fn hash_point_source(&self,h:&mut impl std::hash::Hasher){
+        h.write(bytemuck::cast_slice(&self.patches));
+        let mut ids:Vec<_>=self.patches.iter().map(|p|p.material).collect();
+        ids.sort_unstable();ids.dedup();
+        for id in ids{
+            let m=&self.materials[id as usize];
+            h.write(bytemuck::bytes_of(m));
+            self.textures.hash_rect(m.base,h);
+            self.textures.hash_rect(m.normal,h);
+        }
+    }
     pub(crate) fn load_model(&mut self, path: &Path) -> Result<f32, Box<dyn Error>> {
         let gltf = gltf::Gltf::open(path)?;
         let blob = gltf.blob.as_deref().ok_or("missing GLB geometry buffer")?;

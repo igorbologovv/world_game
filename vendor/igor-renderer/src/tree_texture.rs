@@ -66,6 +66,12 @@ pub(crate) struct TextureAtlas {
 }
 
 impl TextureAtlas {
+    pub(crate) fn hash_rect(&self,rect:TextureRect,h:&mut impl std::hash::Hasher){
+        if rect[0]!=0{
+            let tex=&self.textures[rect[0] as usize-1];
+            h.write(tex.pixels.as_raw());
+        }
+    }
     pub(crate) fn add(
         &mut self,
         model_path: &Path,

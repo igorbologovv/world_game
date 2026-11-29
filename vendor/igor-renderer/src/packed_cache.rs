@@ -1,0 +1,101 @@
+//! Persistent, per-model packed point cache. Prepare before uploading any pages.
+use crate::{dense_points::{self,Block},trees::TreeGeometry};
+use glam::Vec3;
+use bytemuck::Zeroable;
+use std::{fs::{self,File},io::{self,Read,Write,BufReader,BufWriter},path::{Path,PathBuf},hash::{Hash,Hasher},collections::hash_map::DefaultHasher,time::{SystemTime,UNIX_EPOCH}};
+type Error=Box<dyn std::error::Error>;
+const MAGIC:&[u8;8]=b"IGP00001";
+pub(crate) const MAX_POINTS:usize=1_048_576;
+pub(crate) const MAX_BLOCKS:usize=8192;
+
+pub(crate) fn model_path(geo:&TreeGeometry,count:usize)->Result<PathBuf,Error>{
+ let mut h=DefaultHasher::new();
+ MAGIC.hash(&mut h);
+ include_str!("dense_points.rs").hash(&mut h);
+ include_str!("packed_points.rs").hash(&mut h);
+ include_str!("trees.rs").hash(&mut h);
+ include_str!("tree_texture.rs").hash(&mut h);
+ cfg!(target_endian="little").hash(&mut h);
+ geo.hash_point_source(&mut h);
+ let base=std::env::var_os("IGOR_POINT_CACHE_DIR").map(PathBuf::from).unwrap_or_else(||PathBuf::from(".igor-cache/planet-packed"));
+ let dir=base.join(format!("v1-n{count}-p{MAX_POINTS}-b{MAX_BLOCKS}"));
+ fs::create_dir_all(&dir)?;
+ Ok(dir.join(format!("model-{:016x}.igp",h.finish())))
+}
+fn put(w:&mut impl Write,x:u32)->io::Result<()>{w.write_all(&x.to_le_bytes())}
+fn get(r:&mut impl Read)->io::Result<u32>{let mut b=[0u8;4];r.read_exact(&mut b)?;Ok(u32::from_le_bytes(b))}
+fn page(w:&mut impl Write,level:usize,pts:&[u32],blocks:&[Block],palette:&[u32;256])->io::Result<()>{
+ put(w,level as u32)?;put(w,pts.len() as u32)?;put(w,blocks.len() as u32)?;
+ w.write_all(bytemuck::cast_slice(palette))?;
+ w.write_all(bytemuck::cast_slice(pts))?;
+ w.write_all(bytemuck::cast_slice(blocks))?;
+ Ok(())
+}
+pub fn prepare(path:&Path,geo:&TreeGeometry,model:usize,count:usize,max_points:usize,max_blocks:usize,lo:Vec3,hi:Vec3)->Result<(),Error>{
+ if path.is_file(){println!("cache hit model {model}: {}",path.display());return Ok(());}
+ let stamp=SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+ let temp=path.with_extension(format!("tmp-{}-{stamp}",std::process::id()));
+ let result=(||->Result<(),Error>{
+  let cloud=dense_points::generate_stratified_from_geometry(geo,model,count,lo,hi)?;
+  let mut w=BufWriter::with_capacity(1024*1024,File::create(&temp)?);
+  w.write_all(MAGIC)?;put(&mut w,count as u32)?;put(&mut w,cloud.spacing.to_bits())?;
+  let counts=crate::packed_points::build(cloud,max_points,max_blocks,|level,pts,bs,pal|{
+   page(&mut w,level,pts,bs,pal)?;Ok(())
+  })?;
+  put(&mut w,u32::MAX)?;
+  w.flush()?;w.get_ref().sync_all()?;drop(w);
+  fs::rename(&temp,path)?;
+  println!("cache saved model {model}: {} (LOD counts {counts:?})",path.display());
+  Ok(())
+ })();
+ if result.is_err(){let _=fs::remove_file(&temp);}
+ result
+}
+pub fn load(path:&Path,count:usize,max_points:usize,max_blocks:usize,mut upload:impl FnMut(usize,&[u32],&[Block],&[u32;256])->Result<(),Error>)->Result<(f32,Vec<usize>),Error>{
+ let mut r=BufReader::with_capacity(1024*1024,File::open(path)?);
+ let mut magic=[0u8;8];r.read_exact(&mut magic)?;
+ if &magic!=MAGIC||get(&mut r)? as usize!=count{return Err("invalid packed cache header".into());}
+ let spacing=f32::from_bits(get(&mut r)?);
+ if !spacing.is_finite()||spacing<=0.0{return Err("invalid packed cache spacing".into());}
+ let mut counts=Vec::<usize>::new();
+ let mut palette=[0u32;256];let mut pts=Vec::<u32>::new();let mut blocks=Vec::<Block>::new();
+ loop{
+  let level=get(&mut r)?;
+  if level==u32::MAX{break;}
+  let level=level as usize;let np=get(&mut r)? as usize;let nb=get(&mut r)? as usize;
+  if level>32||level>counts.len()||(!counts.is_empty()&&level+1<counts.len())||np==0||np>max_points||nb==0||nb>max_blocks{return Err("invalid packed cache page".into());}
+  r.read_exact(bytemuck::cast_slice_mut(&mut palette))?;
+  pts.resize(np,0);blocks.resize(nb,Block::zeroed());
+  r.read_exact(bytemuck::cast_slice_mut(&mut pts))?;
+  r.read_exact(bytemuck::cast_slice_mut(&mut blocks))?;
+  let mut covered=0usize;
+  for b in &blocks{
+   let n=(b.count&0x7fffffff) as usize;
+   if n==0||n>512||b.start as usize!=covered||covered+n>np||b.lo.iter().zip(b.hi.iter()).any(|(a,z)|!a.is_finite()||!z.is_finite()||a>z){return Err("invalid packed cache block".into());}
+   covered+=n;
+  }
+  if covered!=np{return Err("invalid packed cache coverage".into());}
+  if level==counts.len(){counts.push(0);}
+  counts[level]+=np;
+  if counts[level]>count{return Err("invalid packed cache count".into());}
+  upload(level,&pts,&blocks,&palette)?;
+ }
+ let mut tail=[0u8;1];
+ if counts.first()!=Some(&count)||r.read(&mut tail)?!=0{return Err("incomplete or invalid packed cache".into());}
+ Ok((spacing,counts))
+}
+
+#[cfg(test)]
+mod tests{
+ use super::*;
+ #[test]fn page_round_trip(){
+  let path=std::env::temp_dir().join(format!("igor-cache-test-{}-{}.igp",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+  let mut f=File::create(&path).unwrap();
+  f.write_all(MAGIC).unwrap();put(&mut f,2).unwrap();put(&mut f,0.01f32.to_bits()).unwrap();
+  let b=Block{lo:[0.;3],hi:[1.;3],start:0,count:2};
+  page(&mut f,0,&[0x12345678,0x87654321],&[b],&[7;256]).unwrap();put(&mut f,u32::MAX).unwrap();drop(f);
+  let (spacing,counts)=load(&path,2,512,2,|level,p,b,pal|{assert_eq!(level,0);assert_eq!(p,&[0x12345678,0x87654321]);assert_eq!(b[0].count,2);assert_eq!(pal[0],7);Ok(())}).unwrap();
+  assert_eq!(spacing,0.01);assert_eq!(counts,vec![2]);
+  fs::remove_file(path).unwrap();
+ }
+}
