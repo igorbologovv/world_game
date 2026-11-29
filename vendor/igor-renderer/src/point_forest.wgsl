@@ -1,0 +1,491 @@
+struct Params { origin:vec4<f32>, forward:vec4<f32>, right:vec4<f32>, up:vec4<f32>, screen:vec4<f32>, flags:vec4<u32>, wind:vec4<f32>, sun:vec4<f32>, shadow0:vec4<f32>, shadow1:vec4<f32>, lighting:vec4<f32>, atmosphere:vec4<f32>, clip:mat4x4<f32>, }
+
+struct Block { lo:vec3<f32>,start:u32,hi:vec3<f32>,count:u32 }
+@group(0) @binding(0) var<uniform> p:Params;
+@group(0) @binding(1) var<storage,read> points:array<u32>;
+@group(0) @binding(2) var<storage,read> blocks:array<Block>;
+@group(0) @binding(3) var<storage,read> palette:array<u32>;
+@group(0) @binding(4) var<storage,read_write> pixels:array<atomic<u32>>;
+@group(0) @binding(5) var result:texture_storage_2d<rgba8unorm,write>;
+@group(0) @binding(7) var<storage,read_write> sun_depth:array<atomic<u32>>;
+@group(0) @binding(8) var depth_out:texture_storage_2d<r32float,write>;
+const SHADOW_RES:u32=1024u;
+const SHADOW_AREA:u32=SHADOW_RES*SHADOW_RES;
+const EMPTY:u32=0xffffffffu;
+fn dims()->vec2<u32>{return vec2<u32>(p.screen.xy);}
+fn padded()->vec2<u32>{return dims()+vec2<u32>(2u*p.flags.z);}
+fn count()->u32{return padded().x*padded().y;}
+fn index(q:vec2<u32>)->u32{return q.x+q.y*padded().x;}
+// The footprint is purely a pixel mask derived from average sample
+// spacing. For one common spacing, nearer centers have >= radius of
+// farther centers. Thus center depth reduction remains exact even
+// with dynamic footprints (including ties).
+fn footprint(depth:u32)->i32{
+    if depth==EMPTY{return -1;}
+    if p.flags.w==0u{return i32(p.flags.z);}
+    return i32(p.flags.z);
+}
+fn visible(b:Block)->bool{
+    let c=(b.lo+b.hi)*0.5-p.origin.xyz;
+    let e=(b.hi-b.lo)*0.5+vec3<f32>(0.0001);
+    let z=dot(c,p.forward.xyz);
+    if z+dot(e,abs(p.forward.xyz))<=0.05{return false;}
+    let sx=(p.screen.x*0.5+f32(p.flags.z)+2.0)/p.screen.z;
+    let sy=(p.screen.y*0.5+f32(p.flags.z)+2.0)/p.screen.z;
+    let left=p.right.xyz+p.forward.xyz*sx;
+    let right=-p.right.xyz+p.forward.xyz*sx;
+    let top=p.up.xyz+p.forward.xyz*sy;
+    let bottom=-p.up.xyz+p.forward.xyz*sy;
+    return dot(c,left)+dot(e,abs(left))>=0.0&&dot(c,right)+dot(e,abs(right))>=0.0
+        &&dot(c,top)+dot(e,abs(top))>=0.0&&dot(c,bottom)+dot(e,abs(bottom))>=0.0;
+}
+@compute @workgroup_size(8,8)
+fn clear(@builtin(global_invocation_id) id:vec3<u32>){
+    if any(id.xy>=padded()){return;}
+    let i=index(id.xy);atomicStore(&pixels[i],EMPTY);atomicStore(&pixels[count()+i],EMPTY);
+    if i==0u{atomicStore(&pixels[count()*2u],0u);atomicStore(&pixels[count()*2u+1u],0u);atomicStore(&pixels[count()*2u+2u],0u);atomicStore(&pixels[count()*2u+3u],0u);}
+}
+// Max-depth hierarchy over the padded center buffer. EMPTY propagates,
+// so a hole never becomes an occluder. Strict depth comparisons preserve ties.
+fn fine_dims()->vec2<u32>{return (padded()+3u)/4u;}
+fn coarse_dims()->vec2<u32>{return (padded()+15u)/16u;}
+fn fine_base()->u32{return count()*2u+4u;}
+fn coarse_base()->u32{return fine_base()+fine_dims().x*fine_dims().y;}
+@compute @workgroup_size(8,8)
+fn hiz_fine(@builtin(global_invocation_id) id:vec3<u32>){
+ if any(id.xy>=fine_dims()){return;}
+ var d=0u;
+ for(var y=0u;y<4u;y++){for(var x=0u;x<4u;x++){
+  let q=id.xy*4u+vec2<u32>(x,y);
+  if all(q<padded()){d=max(d,atomicLoad(&pixels[index(q)]));}
+ }}
+ atomicStore(&pixels[fine_base()+id.x+id.y*fine_dims().x],d);
+}
+@compute @workgroup_size(8,8)
+fn hiz_coarse(@builtin(global_invocation_id) id:vec3<u32>){
+ if any(id.xy>=coarse_dims()){return;}
+ var d=0u;
+ for(var y=0u;y<4u;y++){for(var x=0u;x<4u;x++){
+  let q=id.xy*4u+vec2<u32>(x,y);
+  if all(q<fine_dims()){d=max(d,atomicLoad(&pixels[fine_base()+q.x+q.y*fine_dims().x]));}
+ }}
+ atomicStore(&pixels[coarse_base()+id.x+id.y*coarse_dims().x],d);
+}
+fn near_depth(b:Block)->f32{
+ let c=(b.lo+b.hi)*0.5-p.origin.xyz;
+ let e=(b.hi-b.lo)*0.5;
+ return dot(c,p.forward.xyz)-dot(e,abs(p.forward.xyz));
+}
+fn depth_band(b:Block)->u32{
+ return u32(clamp(floor((near_depth(b)-p.origin.w)/max(p.forward.w,0.0001)*4.0),0.0,3.0));
+}
+fn covered(b:Block)->bool{
+ let near=near_depth(b);
+ // Fail open at the near plane or if floating point error could change a tie.
+ if near<=0.051{return false;}
+ let margin=0.0001*max(1.0,abs(near));
+ let key=bitcast<u32>(max(0.05,near-margin));
+ var lo=vec2<f32>(1e30);var hi=vec2<f32>(-1e30);
+ for(var k=0u;k<8u;k++){
+  let q=vec3<f32>(select(b.lo.x,b.hi.x,(k&1u)!=0u),select(b.lo.y,b.hi.y,(k&2u)!=0u),select(b.lo.z,b.hi.z,(k&4u)!=0u))-p.origin.xyz;
+  let z=dot(q,p.forward.xyz);
+  if z<=0.05{return false;}
+  let xy=projected_pixel(q+p.origin.xyz);
+  lo=min(lo,xy);hi=max(hi,xy);
+ }
+ // Bounding rectangle of projected centers, including the baseline's padding.
+ let upper=vec2<f32>(padded()-1u);
+ let a=vec2<u32>(clamp(floor(lo-1.0),vec2<f32>(0.0),upper));
+ let e=vec2<u32>(clamp(ceil(hi+1.0),vec2<f32>(0.0),upper));
+ let ca=a/16u;let ce=e/16u;
+ // Bound cost for large blocks. Failure means render, never discard.
+ if (ce.x-ca.x+1u)*(ce.y-ca.y+1u)>64u{return false;}
+ for(var y=ca.y;y<=ce.y;y++){for(var x=ca.x;x<=ce.x;x++){
+  let d=atomicLoad(&pixels[coarse_base()+x+y*coarse_dims().x]);
+  if d<key{continue;}
+  let fa=max(a/4u,vec2<u32>(x,y)*4u);
+  let fe=min(e/4u,vec2<u32>(x,y)*4u+3u);
+  for(var fy=fa.y;fy<=fe.y;fy++){for(var fx=fa.x;fx<=fe.x;fx++){
+   let v=atomicLoad(&pixels[fine_base()+fx+fy*fine_dims().x]);
+   if v>=key{return false;}
+  }}
+ }}
+ return true;
+}
+// One job per visible instance; one group per 512-point block.
+// Jobs carry world AABBs and instance transform; points remain model-local.
+struct Job { origin_scale:vec4<f32>, lo:vec3<f32>, first:u32, hi:vec3<f32>, n:u32, turn:u32, stride:u32, band:u32, pad:u32, wind:vec4<f32>, rotation:vec4<f32> }
+@group(0) @binding(6) var<storage,read> jobs:array<Job>;
+fn rotate_point(q:vec3<f32>,rotation:vec4<f32>)->vec3<f32>{
+ let t=2.0*cross(rotation.xyz,q);
+ return q+rotation.w*t+cross(rotation.xyz,t);
+}
+fn world_point(q:vec3<f32>,job:Job)->vec3<f32>{
+ return rotate_point(q,job.rotation)*job.origin_scale.w+job.origin_scale.xyz;
+}
+fn world_bounds(b:Block,job:Job)->Block{
+ let c=world_point((b.lo+b.hi)*0.5,job);
+ let e=(b.hi-b.lo)*0.5*job.origin_scale.w;
+ let extent=abs(rotate_point(vec3<f32>(e.x,0.0,0.0),job.rotation))
+           +abs(rotate_point(vec3<f32>(0.0,e.y,0.0),job.rotation))
+           +abs(rotate_point(vec3<f32>(0.0,0.0,e.z),job.rotation));
+ return Block(c-extent,b.start,c+extent,b.count);
+}
+fn projected_pixel(world:vec3<f32>)->vec2<f32>{
+ let clip=p.clip*vec4<f32>(world,1.0);
+ return (clip.xy/clip.w*vec2<f32>(0.5,-0.5)+0.5)*p.screen.xy+f32(p.flags.z);
+}
+// Cheap continuous periodic wave, with no per-point trig or noise hash.
+fn breeze_wave(x:f32)->f32{
+ let a=1.0-abs(fract(x)*2.0-1.0);
+ return 2.0*a*a*(3.0-2.0*a)-1.0;
+}
+fn deform_wind(rest:vec3<f32>,point_word:u32,job:Job)->vec3<f32>{
+ if all(job.wind.xy==vec2<f32>(0.0))&&job.wind.w==0.0{return rest;}
+ let center=(job.lo+job.hi)*0.5;
+ let extent=max((job.hi-job.lo)*0.5,vec3<f32>(0.05));
+ let h=clamp((rest.y-job.lo.y)/(2.0*extent.y),0.0,1.0);
+ let offset=rest-center;
+ let q=offset.xz/extent.xz;
+ let radial=clamp(max(abs(q.x),abs(q.y)),0.0,1.0);
+ let flexible=h*h*radial*radial;
+ // Continuous bending field shared by wood and leaves. The trunk axis
+ // is nearly rigid; the upper, outer branches bend more.
+ let bend=job.wind.xy*(0.025*h*h+0.975*flexible);
+ var flutter=0.0;
+ var vertical=0.0;
+ if job.wind.w>0.0{
+  let color=unpack4x8unorm(palette[((job.pad>>16u)&127u)*256u+(point_word>>24u)]).rgb;
+  // A color proxy, not semantic material data. Green and cyan foliage
+  // receives more flutter; brown/grey wood mostly follows coherent bend.
+  let leaf=clamp((min(color.g, max(color.g,color.b)*0.9)-color.r-0.025)*9.0,0.0,1.0);
+  let mask=h*radial*(0.12+0.88*leaf);
+  let phase=job.wind.z+dot(offset,vec3<f32>(1.8,2.3,1.4));
+  let wave=0.70*breeze_wave(phase)+0.30*breeze_wave(phase*1.73+offset.z*0.65);
+  flutter=job.wind.w*mask*wave;
+  vertical=job.wind.w*mask*0.28*breeze_wave(phase*1.17+0.23);
+ }
+ let side=vec2<f32>(-p.wind.y,p.wind.x);
+ let d=bend+side*flutter;
+ return rest+vec3<f32>(d.x,vertical,d.y);
+}
+var<workgroup> chosen:Block;
+var<workgroup> local_block:Block;
+var<workgroup> active_block:u32;
+fn sun_right()->vec3<f32>{return normalize(cross(vec3<f32>(0.0,1.0,0.0),p.sun.xyz));}
+fn sun_up()->vec3<f32>{return cross(p.sun.xyz,sun_right());}
+fn sun_region(cascade:u32)->vec4<f32>{return select(p.shadow0,p.shadow1,cascade==1u);}
+fn sun_projection(world:vec3<f32>,cascade:u32)->vec3<f32>{
+ let region=sun_region(cascade);let rel=world-region.xyz;
+ return vec3<f32>(vec2<f32>(dot(rel,sun_right()),dot(rel,sun_up()))/region.w+0.5,2048.0-dot(rel,p.sun.xyz));
+}
+@compute @workgroup_size(8,8)
+fn shadow_clear(@builtin(global_invocation_id) id:vec3<u32>){
+ if any(id.xy>=vec2<u32>(SHADOW_RES)){return;}
+ let i=id.x+id.y*SHADOW_RES;
+ atomicStore(&sun_depth[i],EMPTY);atomicStore(&sun_depth[i+SHADOW_AREA],EMPTY);
+}
+@compute @workgroup_size(128)
+fn shadow_paint(@builtin(workgroup_id) g:vec3<u32>,@builtin(local_invocation_index) lane:u32){
+ let job=jobs[p.flags.x+g.y];
+ if g.x>=job.n{return;}
+ if lane==0u{
+  local_block=blocks[job.first+g.x];
+  let bounds=world_bounds(local_block,job);
+  let margin=vec3<f32>(abs(job.wind.x)+job.wind.w,job.wind.w*0.28,abs(job.wind.y)+job.wind.w);
+  let lo=bounds.lo-margin;let hi=bounds.hi+margin;
+  let region=sun_region(job.band);let c=(lo+hi)*0.5-region.xyz;let e=(hi-lo)*0.5;
+  let r=sun_right();let u=sun_up();
+  active_block=select(0u,1u,abs(dot(c,r))<=region.w*0.5+dot(e,abs(r))&&abs(dot(c,u))<=region.w*0.5+dot(e,abs(u)));
+ }
+ workgroupBarrier();
+ if active_block==0u{return;}
+ let n=local_block.count&0x7fffffffu;
+ for(var j=lane;j<n;j+=128u){
+  let pt=points[local_block.start+j];
+  let q=vec3<f32>(f32(pt&255u),f32((pt>>8u)&255u),f32((pt>>16u)&255u))/255.0;
+  let rest=world_point(local_block.lo+q*(local_block.hi-local_block.lo),job);
+  let s=sun_projection(deform_wind(rest,pt,job),job.band);
+  if any(s.xy<vec2<f32>(0.0))||any(s.xy>=vec2<f32>(1.0))||s.z<=0.0{continue;}
+  let xy=vec2<u32>(s.xy*f32(SHADOW_RES));
+  atomicMin(&sun_depth[job.band*SHADOW_AREA+xy.x+xy.y*SHADOW_RES],bitcast<u32>(s.z));
+ }
+}
+fn paint(g:vec3<u32>,lane:u32,color_pass:bool,band:u32){
+ let job=jobs[p.flags.x+g.y];
+ if job.n==0u||g.x>=job.n{return;}
+ let enabled=p.up.w>0.5;
+ if enabled&&!color_pass&&job.band!=band{return;}
+ if lane==0u{
+  var b=blocks[job.first+g.x];local_block=b;b.count=b.count&0x7fffffffu;
+  chosen=world_bounds(b,job);
+  // Use swept bounds for visibility only, never for point decoding.
+  let margin=vec3<f32>(abs(job.wind.x)+job.wind.w,job.wind.w*0.28,abs(job.wind.y)+job.wind.w);
+  let swept=Block(chosen.lo-margin,chosen.start,chosen.hi+margin,chosen.count);
+  active_block=select(0u,1u,visible(swept));
+  if active_block!=0u&&enabled&&(color_pass||band>0u)&&covered(swept){
+   if !color_pass{atomicAdd(&pixels[count()*2u+2u],1u);atomicAdd(&pixels[count()*2u+3u],(b.count+job.stride-1u)/job.stride);}
+   active_block=0u;
+  }
+  if active_block!=0u&&!color_pass{
+   atomicAdd(&pixels[count()*2u],1u);atomicAdd(&pixels[count()*2u+1u],(b.count+job.stride-1u)/job.stride);
+  }
+ }
+ workgroupBarrier();
+ if active_block==0u{return;}
+ for(var j=lane*job.stride;j<chosen.count;j+=128u*job.stride){
+  let pt=points[chosen.start+j];
+  let q=vec3<f32>(f32(pt&255u),f32((pt>>8u)&255u),f32((pt>>16u)&255u))/255.0;
+  let local_pos=local_block.lo+q*(local_block.hi-local_block.lo);
+  let rest=world_point(local_pos,job);
+  let world=deform_wind(rest,pt,job);
+  let rel=world-p.origin.xyz;let z=dot(rel,p.forward.xyz);
+  if z<=0.05{continue;}
+  let xy=projected_pixel(world);
+  if any(xy<vec2<f32>(0.0))||any(xy>=vec2<f32>(padded())){continue;}
+  let at=index(vec2<u32>(xy));let key=bitcast<u32>(z);
+  if color_pass{if atomicLoad(&pixels[at])==key{
+   // job.pad: tree ID in low 16 bits and model ID in next 7.
+   let shell=select(0u,0x80000000u,(local_block.count&0x80000000u)!=0u&&job.band>=1u);
+   atomicMin(&pixels[count()+at],(job.pad<<8u)|(pt>>24u)|shell);
+  }}
+  else{atomicMin(&pixels[at],key);}
+ }
+}
+@compute @workgroup_size(128)
+fn depth(@builtin(workgroup_id) g:vec3<u32>,@builtin(local_invocation_index) lane:u32){paint(g,lane,false,0u);}
+@compute @workgroup_size(128)
+fn depth1(@builtin(workgroup_id) g:vec3<u32>,@builtin(local_invocation_index) lane:u32){paint(g,lane,false,1u);}
+@compute @workgroup_size(128)
+fn depth2(@builtin(workgroup_id) g:vec3<u32>,@builtin(local_invocation_index) lane:u32){paint(g,lane,false,2u);}
+@compute @workgroup_size(128)
+fn depth3(@builtin(workgroup_id) g:vec3<u32>,@builtin(local_invocation_index) lane:u32){paint(g,lane,false,3u);}
+@compute @workgroup_size(128)
+fn owner(@builtin(workgroup_id) g:vec3<u32>,@builtin(local_invocation_index) lane:u32){paint(g,lane,true,0u);}
+// The owner stores palette index, instance identity, model identity and shell bit.
+// All pages bind the same global palette, so resolve can read any owner.
+fn owner_rgb(o:u32)->vec3<f32>{
+ return unpack4x8unorm(palette[((o>>24u)&127u)*256u+(o&255u)]).rgb;
+}
+struct Sample { d:u32, owner:u32 }
+fn sample_at(q:vec2<i32>)->Sample{
+ if any(q<vec2<i32>(0))||any(q>=vec2<i32>(padded())){return Sample(EMPTY,EMPTY);}
+ let i=index(vec2<u32>(q));return Sample(atomicLoad(&pixels[i]),atomicLoad(&pixels[count()+i]));
+}
+fn shell_sample(s:Sample)->bool{return s.d!=EMPTY&&s.owner!=EMPTY&&(s.owner&0x80000000u)!=0u;}
+// Interpolate only between two measured outer-shell points of the same tree.
+// A bounded gap, depth agreement and color agreement prevent most false bridges.
+// No synthetic samples feed Hi-Z or any subsequent reconstruction.
+struct Bridge { z:f32, rgb:vec3<f32>, valid:bool }
+fn bridge(q:vec2<i32>)->Bridge{
+ var best=Bridge(1e30,vec3<f32>(0.0),false);
+ let reach=i32(p.flags.w);
+ var axes=array<vec2<i32>,4>(vec2<i32>(1,0),vec2<i32>(0,1),vec2<i32>(1,1),vec2<i32>(1,-1));
+ for(var axis=0u;axis<4u;axis++){
+  let dir=axes[axis];var a=Sample(EMPTY,EMPTY);var b=Sample(EMPTY,EMPTY);var da=0;var db=0;
+  for(var k=1;k<=reach;k++){let v=sample_at(q-dir*k);if v.d!=EMPTY{a=v;da=k;break;}}
+  if !shell_sample(a){continue;}
+  for(var k=1;k<=reach;k++){let v=sample_at(q+dir*k);if v.d!=EMPTY{b=v;db=k;break;}}
+  if !shell_sample(b)||((a.owner>>8u)&65535u)!=((b.owner>>8u)&65535u){continue;}
+  if da+db>reach+1{continue;}
+  let za=bitcast<f32>(a.d);let zb=bitcast<f32>(b.d);
+  // Limit world-space separation as well as pixel separation.
+  let span=f32(da+db)*length(vec2<f32>(dir))*min(za,zb)/p.screen.z;
+  if abs(za-zb)>min(1.0,0.15+span*0.5)||span>2.0{continue;}
+  let ca=owner_rgb(a.owner);let cb=owner_rgb(b.owner);
+  if length(ca-cb)>0.40{continue;}
+  let t=f32(da)/f32(da+db);let z=1.0/mix(1.0/za,1.0/zb,t);
+  if z<best.z{best=Bridge(z,mix(ca,cb,t),true);}
+ }
+ return best;
+}
+@compute @workgroup_size(8,8)
+fn resolve(@builtin(global_invocation_id) id:vec3<u32>){
+    if any(id.xy>=dims()){return;}
+    let r=i32(p.flags.z);let center=vec2<i32>(id.xy)+vec2<i32>(r);
+    var z=EMPTY;var color=EMPTY;var winner_q=center;
+    for(var y=-r;y<=r;y++){for(var x=-r;x<=r;x++){
+        if x*x+y*y>r*r{continue;}
+        let s=sample_at(center+vec2<i32>(x,y));let d=s.d;
+        if d==EMPTY||d>z||s.owner==EMPTY{continue;}
+        // Keep baseline footprint; bridges only fill remaining holes.
+        if d<z||(d==z&&s.owner<color){z=d;color=s.owner;winner_q=center+vec2<i32>(x,y);}
+    }}
+    var rgb=vec3<f32>(0.545,0.702,0.831);
+    if z!=EMPTY{rgb=owner_rgb(color);}
+    finish_pixel(id.xy,center,z,rgb,color,winner_q);
+}
+// Soft shadows from actual point geometry. Near/far maps overlap and fade.
+fn sun_tap(q:vec2<i32>,cascade:u32,z:f32,bias:f32)->f32{
+ if any(q<vec2<i32>(0))||any(q>=vec2<i32>(i32(SHADOW_RES))){return 1.0;}
+ let v=atomicLoad(&sun_depth[cascade*SHADOW_AREA+u32(q.x)+u32(q.y)*SHADOW_RES]);
+ if v==EMPTY{return 1.0;}
+ return select(0.0,1.0,z<=bitcast<f32>(v)+bias);
+}
+fn shadow_edge(s:vec3<f32>)->f32{
+ let edge=min(min(s.x,s.y),min(1.0-s.x,1.0-s.y));
+ return smoothstep(0.004,0.055,edge);
+}
+fn shadow_filtered(s:vec3<f32>,cascade:u32,ndotl:f32)->f32{
+ let texel=sun_region(cascade).w/f32(SHADOW_RES);
+ let bias=0.018+texel*(0.35+0.85*(1.0-clamp(ndotl,0.0,1.0)));
+ let q=vec2<i32>(floor(s.xy*f32(SHADOW_RES)));
+ var sum=0.0;
+ for(var y=-1;y<=1;y++){for(var x=-1;x<=1;x++){
+  sum+=sun_tap(q+vec2<i32>(x,y),cascade,s.z,bias);
+ }}
+ return sum/9.0;
+}
+fn shadow_visibility(world:vec3<f32>,ndotl:f32)->f32{
+ if p.sun.w<0.5{return 1.0;}
+ let a=sun_projection(world,0u);let wa=shadow_edge(a);
+ if wa>=0.999{return shadow_filtered(a,0u,ndotl);}
+ let b=sun_projection(world,1u);let wb=shadow_edge(b);
+ var light=1.0;
+ if wb>0.0{light=mix(1.0,shadow_filtered(b,1u,ndotl),wb);}
+ if wa>0.0{light=mix(light,shadow_filtered(a,0u,ndotl),wa);}
+ return light;
+}
+fn volume_visibility(world:vec3<f32>)->f32{
+ let a=sun_projection(world,0u);let b=sun_projection(world,1u);
+ let near=shadow_edge(a)>0.5;let s=select(b,a,near);let cascade=select(1u,0u,near);
+ if shadow_edge(s)<=0.0{return 1.0;}
+ return sun_tap(vec2<i32>(floor(s.xy*f32(SHADOW_RES))),cascade,s.z,0.04);
+}
+fn camera_ray(q:vec2<f32>)->vec3<f32>{
+ let xy=(q-p.screen.xy*0.5-p.atmosphere.zw)/p.screen.z;
+ return p.forward.xyz+p.right.xyz*xy.x-p.up.xyz*xy.y;
+}
+fn point_world(q:vec2<i32>,z:f32)->vec3<f32>{
+ return p.origin.xyz+camera_ray(vec2<f32>(q)-f32(p.flags.z)+0.5)*z;
+}
+fn same_tree(s:Sample,owner_id:u32)->bool{
+ return s.d!=EMPTY&&s.owner!=EMPTY&&((s.owner>>8u)&65535u)==((owner_id>>8u)&65535u);
+}
+fn surface_tangent(q:vec2<i32>,dir:vec2<i32>,z:f32,owner_id:u32)->vec4<f32>{
+ let a=sample_at(q-dir);let b=sample_at(q+dir);
+ let za=bitcast<f32>(a.d);let zb=bitcast<f32>(b.d);
+ let limit=clamp(0.025+4.0*z/p.screen.z,0.04,0.65);
+ let va=same_tree(a,owner_id)&&abs(za-z)<limit;
+ let vb=same_tree(b,owner_id)&&abs(zb-z)<limit;
+ let origin=point_world(q,z);
+ if va&&(!vb||abs(za-z)<abs(zb-z)){return vec4<f32>(origin-point_world(q-dir,za),1.0);}
+ if vb{return vec4<f32>(point_world(q+dir,zb)-origin,1.0);}
+ return vec4<f32>(0.0);
+}
+fn surface_normal(q:vec2<i32>,z:f32,owner_id:u32)->vec4<f32>{
+ if owner_id==EMPTY{return vec4<f32>(0.0,1.0,0.0,0.0);}
+ let x=surface_tangent(q,vec2<i32>(1,0),z,owner_id);
+ let y=surface_tangent(q,vec2<i32>(0,1),z,owner_id);
+ let n=cross(x.xyz,y.xyz);let n2=dot(n,n);
+ if x.w*y.w==0.0||n2<1e-14{return vec4<f32>(0.0,1.0,0.0,0.0);}
+ var normal=n*inverseSqrt(n2);
+ if dot(normal,p.forward.xyz)>0.0{normal=-normal;}
+ return vec4<f32>(normal,1.0);
+}
+fn ambient_visibility(q:vec2<i32>,z:f32)->f32{
+ if p.lighting.y<0.5{return 1.0;}
+ let radius=i32(clamp(0.40*p.screen.z/max(z,0.1),2.0,9.0));
+ var dirs=array<vec2<i32>,8>(vec2<i32>(1,0),vec2<i32>(-1,0),vec2<i32>(0,1),vec2<i32>(0,-1),vec2<i32>(1,1),vec2<i32>(-1,1),vec2<i32>(1,-1),vec2<i32>(-1,-1));
+ var occ=0.0;let bias=0.025+z/p.screen.z;
+ for(var i=0u;i<8u;i++){
+  let s=sample_at(q+dirs[i]*radius);
+  if s.d==EMPTY{continue;}
+  let dz=z-bitcast<f32>(s.d);
+  let band=smoothstep(bias,bias+0.10,dz)*(1.0-smoothstep(0.65,1.8,dz));
+  occ+=band;
+ }
+ return 1.0-0.50*occ/8.0;
+}
+// Resolve lighting without per-point normals; infer local orientation only
+// from measured neighbors of the same instance. Baked palette is the base.
+fn shade_surface(rgb:vec3<f32>,world:vec3<f32>,n:vec4<f32>,ao:f32,ground:bool)->vec3<f32>{
+ let leaf=select(clamp((rgb.g-rgb.r-0.015)*7.0,0.0,1.0),0.0,ground);
+ let nd=max(dot(n.xyz,p.sun.xyz),0.0);
+ let wrapped=mix(nd,0.35+0.65*abs(dot(n.xyz,p.sun.xyz)),0.65*leaf);
+ let diffuse=mix(0.58,wrapped,n.w*0.65);
+ let vis=shadow_visibility(world,nd);
+ let hemi=0.85+0.15*clamp(n.y,0.0,1.0);
+ let ambient=vec3<f32>(0.48,0.57,0.69)*hemi*ao;
+ let daylight=smoothstep(-0.04,0.15,p.sun.y);
+ let direct=vec3<f32>(1.05,0.93,0.73)*(0.80*diffuse*vis*daylight);
+ let transmission=vec3<f32>(0.12,0.19,0.045)*leaf*(0.25+0.75*vis);
+ return sqrt(clamp(rgb*rgb*(ambient+direct+transmission),vec3<f32>(0.0),vec3<f32>(1.0)));
+}
+// Output only measured forest coverage. The host owns ground, sky, fog,
+// exposure and reverse-Z depth testing against all other scene geometry.
+fn finish_pixel(id:vec2<u32>,center:vec2<i32>,depth_key:u32,base_rgb:vec3<f32>,owner_id:u32,winner_q:vec2<i32>){
+ if depth_key==EMPTY||owner_id==EMPTY{
+  textureStore(result,vec2<i32>(id),vec4<f32>(0.0));
+  textureStore(depth_out,vec2<i32>(id),vec4<f32>(0.0));
+  return;
+ }
+ let depth=bitcast<f32>(depth_key);
+ let world=point_world(winner_q,depth);
+ var rgb=base_rgb;
+ if p.lighting.x>0.5{
+  rgb=shade_surface(rgb,world,surface_normal(winner_q,depth,owner_id),ambient_visibility(winner_q,depth),false);
+ }
+ let clip=p.clip*vec4<f32>(world,1.0);
+ let reverse_z=clamp(clip.z/clip.w,0.0,1.0);
+ textureStore(result,vec2<i32>(id),vec4<f32>(rgb,1.0));
+ textureStore(depth_out,vec2<i32>(id),vec4<f32>(reverse_z,0.0,0.0,0.0));
+}
+
+// 8x8 output tile plus the existing radius halo (maximum radius 12).
+// Load each center/depth pair once into shared memory; no extra global search.
+var<workgroup> resolve_tile:array<vec2<u32>,1024>;
+fn tile_sample(q:vec2<i32>,side:u32)->Sample{
+ let v=resolve_tile[u32(q.x)+u32(q.y)*side];
+ return Sample(v.x,v.y);
+}
+@compute @workgroup_size(8,8)
+fn resolve_smooth(@builtin(workgroup_id) group:vec3<u32>,
+                  @builtin(local_invocation_id) local:vec3<u32>,
+                  @builtin(local_invocation_index) lane:u32){
+ let radius=min(p.flags.z,12u);let r=i32(radius);let side=8u+2u*radius;
+ let base=group.xy*8u;
+ for(var k=lane;k<side*side;k+=64u){
+  let q=base+vec2<u32>(k%side,k/side);
+  let v=sample_at(vec2<i32>(q));resolve_tile[k]=vec2<u32>(v.d,v.owner);
+ }
+ workgroupBarrier();
+ let id=base+local.xy;
+ if any(id>=dims()){return;}
+ let center=vec2<i32>(local.xy)+vec2<i32>(r);
+ var z=EMPTY;var owner_id=EMPTY;var winner_q=vec2<i32>(id)+vec2<i32>(r);
+ for(var y=-r;y<=r;y++){for(var x=-r;x<=r;x++){
+  if x*x+y*y>r*r{continue;}
+  let s=tile_sample(center+vec2<i32>(x,y),side);
+  if s.d==EMPTY||s.owner==EMPTY{continue;}
+  if s.d<z||(s.d==z&&s.owner<owner_id){z=s.d;owner_id=s.owner;winner_q=vec2<i32>(id)+vec2<i32>(r)+vec2<i32>(x,y);}
+ }}
+ var rgb=vec3<f32>(0.545,0.702,0.831);
+ if z!=EMPTY{
+  let winner=owner_rgb(owner_id);
+  let depth=bitcast<f32>(z);
+  let tree=(owner_id>>8u)&65535u;
+  // Accept only samples on the same instance and close in camera-space depth.
+  // Allow a small slope in world units as a function of projected pixel size.
+  let tolerance=clamp(0.008+2.0*depth/p.screen.z,0.012,0.35);
+  var sum=vec3<f32>(0.0);var weight_sum=0.0;
+  for(var y=-r;y<=r;y++){for(var x=-r;x<=r;x++){
+   let d2=x*x+y*y;
+   if d2>r*r{continue;}
+   let s=tile_sample(center+vec2<i32>(x,y),side);
+   if s.d==EMPTY||s.owner==EMPTY||((s.owner>>8u)&65535u)!=tree{continue;}
+   let dz=abs(bitcast<f32>(s.d)-depth);
+   if dz>=tolerance{continue;}
+   let c=owner_rgb(s.owner);
+   let dc=c-winner;
+   let range_weight=1.0/(1.0+8.0*dot(dc,dc));
+   let depth_weight=1.0-dz/tolerance;
+   let weight=depth_weight*range_weight/(1.0+0.5*f32(d2));
+   // Palette is gamma encoded; square/sqrt is a cheap linear-light approximation.
+   sum+=c*c*weight;weight_sum+=weight;
+  }}
+  let filtered=sqrt(max(sum/max(weight_sum,0.000001),vec3<f32>(0.0)));
+  rgb=mix(winner,filtered,clamp(p.screen.w,0.0,1.0));
+ }
+ finish_pixel(id,vec2<i32>(id)+vec2<i32>(r),z,rgb,owner_id,winner_q);
+}

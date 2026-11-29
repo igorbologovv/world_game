@@ -4,6 +4,8 @@ mod gpu;
 mod dense_points;
 mod packed_points;
 mod packed_cache;
+mod point_gpu;
+pub use point_gpu::{PointRenderer,PointRegion};
 mod scene_canopy;
 mod shadow;
 mod tree_texture;
@@ -72,7 +74,15 @@ impl Models {
             vertices: Vec::new(),
             indices: Vec::new(),
             shadow_templates: Vec::new(),
-            point_count:if env("IGOR_POINT_FOREST",0u32)!=0{env("IGOR_DENSE_POINTS",6_000_000usize).clamp(1,100_000_000)}else{0},
+            point_count:if env("IGOR_POINT_FOREST",1u32)!=0{
+                let requested=env("IGOR_DENSE_POINTS",6_000_000usize).clamp(1,100_000_000);
+                let budget=env("IGOR_GPU_BUDGET_MIB",4096u64).saturating_mul(1048576);
+                // Leave room for the complete geometric LOD series and frame buffers.
+                if (requested as u64).saturating_mul(model_count as u64).saturating_mul(6)>budget{
+                    eprintln!("Igor requested point density may exceed the configured GPU budget for {model_count} models; lower IGOR_DENSE_POINTS if necessary");
+                }
+                requested
+            }else{0},
             point_paths:Vec::new(),
         }
     }
@@ -89,14 +99,20 @@ impl Models {
         self.finish_model(scale)
     }
 
+    /// Whether the packed point assets were successfully prepared.
+    pub fn point_enabled(&self)->bool{self.point_count!=0&&!self.point_paths.is_empty()&&self.point_paths.len()==self.draws.len()}
+
     fn finish_model(&mut self, scale: f32) -> Result<Model, Box<dyn Error>> {
         let geometry = &mut self.geometry;
         let mesh = geometry.mesh_models.pop().expect("the pending model");
-        if self.point_count!=0{
-            let path=packed_cache::model_path(geometry,self.point_count)?;
-            packed_cache::prepare(&path,geometry,self.draws.len(),self.point_count,packed_cache::MAX_POINTS,packed_cache::MAX_BLOCKS,mesh.lo,mesh.hi)?;
-            self.point_paths.push(path);
-        }
+        let point_path=if self.point_count!=0{
+            let result=(||->Result<std::path::PathBuf,Box<dyn Error>>{
+                let path=packed_cache::model_path(geometry,self.point_count)?;
+                packed_cache::prepare(&path,geometry,self.draws.len(),self.point_count,packed_cache::MAX_POINTS,packed_cache::MAX_BLOCKS,mesh.lo,mesh.hi)?;
+                Ok(path)
+            })();
+            match result{Ok(path)=>Some(path),Err(err)=>{eprintln!("Igor point cache unavailable: {err}; retaining hybrid fallback");self.point_count=0;self.point_paths.clear();None}}
+        }else{None};
         let baked =
             scene_canopy::build_template(geometry, &mesh, self.model_count, &mut self.proxies)
                 .map(|(mid, template)| (mid, template, shadow::template(geometry)));
@@ -118,6 +134,7 @@ impl Models {
                 hi: mesh.hi,
             },
         };
+        if let Some(path)=point_path{self.point_paths.push(path);}
         self.draws.push(start..end);
         self.mid.push(mid);
         self.templates.push(template);

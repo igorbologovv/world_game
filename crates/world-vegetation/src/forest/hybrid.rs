@@ -22,7 +22,7 @@ use bevy::{
     tasks::{block_on, poll_once, AsyncComputeTaskPool, Task},
 };
 use igor_renderer::{
-    Effects, Model, Models, PipelineKey, Region, RegionDraw, Renderer, Stats, Tree,
+    Effects, Model, Models, PipelineKey, Region, RegionDraw, Renderer, Stats, Tree, PointRenderer, PointRegion,
 };
 use world_core::runtime::{GridCell, ReferenceFrames, WorldAssets, WorldCamera};
 
@@ -317,6 +317,8 @@ fn extract(
 #[derive(Default)]
 struct DrawState {
     renderer: Option<Renderer>,
+    point: Option<PointRenderer>,
+    point_failed: bool,
     draws: HashMap<PatchKey, (Arc<RenderChunk>, RegionDraw)>,
 }
 
@@ -383,6 +385,53 @@ fn draw_forest(
     if visible.is_empty() {
         *frame.stats.0.lock().unwrap() = Stats::default();
         return;
+    }
+    let key = PipelineKey {
+        color: color.main_texture_format(),
+        depth: depth.texture().format(),
+        samples: msaa.samples(),
+    };
+    if models.gpu.point_enabled() && !state.point_failed {
+        if state.point.is_none() {
+            match PointRenderer::new(gpu, &models.gpu) {
+                Ok(point) => state.point=Some(point),
+                Err(err) => {warn!("Igor packed forest unavailable: {err}; using hybrid fallback");state.point_failed=true;}
+            }
+        }
+        if let Some(point)=state.point.as_mut() {
+            // Anchor the shared point view in the nearest visible chunk, but
+            // include off-camera resident chunks for sun-space casters.
+            let first=visible.iter().min_by(|a,b|a.2.origin.length_squared().total_cmp(&b.2.origin.length_squared())).unwrap();
+            let mut regions=vec![PointRegion{region:&first.1.region,camera:first.2,anchor:first.1.origin.to_array(),rotation:first.1.rotation.to_array()}];
+            for (chunk_key,chunk) in &frame.chunks{
+                if *chunk_key==first.0{continue;}
+                let camera=chunk.camera(&frame,view,clip,size,exposure_scale);
+                regions.push(PointRegion{region:&chunk.region,camera,anchor:chunk.origin.to_array(),rotation:chunk.rotation.to_array()});
+            }
+            match point.prepare(gpu,&queue,ctx.command_encoder(),key,&regions,frame.time) {
+                Ok(stats)=>{
+                    *frame.stats.0.lock().unwrap()=stats;
+                    let recorder=ctx.diagnostic_recorder();
+                    let mut pass=ctx.command_encoder().begin_render_pass(&RenderPassDescriptor{
+                        label:Some("igor_packed_point_forest"),
+                        color_attachments:&[Some(color.get_color_attachment())],
+                        depth_stencil_attachment:Some(depth.get_attachment(StoreOp::Store)),
+                        ..default()
+                    });
+                    if let Some(viewport)=&viewport{
+                        let pos=viewport.physical_position.as_vec2();
+                        let size=viewport.physical_size.as_vec2();
+                        pass.set_viewport(pos.x,pos.y,size.x,size.y,viewport.depth.start,viewport.depth.end);
+                    }
+                    let timer=recorder.as_deref().pass_span(&mut pass,"igor_packed_point_forest");
+                    point.draw(&mut pass,key);
+                    timer.end(&mut pass);
+                    return;
+                }
+                Err(err)=>{warn!("Igor packed point frame failed: {err}; using hybrid fallback");state.point_failed=true;}
+            }
+        }
+        if state.point_failed {state.point=None;}
     }
     let renderer = state
         .renderer
