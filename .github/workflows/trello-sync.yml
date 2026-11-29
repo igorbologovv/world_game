@@ -5,63 +5,123 @@ on:
   pull_request_target:
     types: [opened, reopened, edited]
 
-permissions: {}
+permissions:
+  pull-requests: write
+
+concurrency:
+  group: trello-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
 
 jobs:
   trello-sync:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Link PR to Trello card
+      - name: Link PR to Trello cards
         env:
           TRELLO_API_KEY: ${{ secrets.TRELLO_API_KEY }}
           TRELLO_TOKEN: ${{ secrets.TRELLO_TOKEN }}
           TRELLO_BOARD_ID: ${{ secrets.TRELLO_BOARD_ID }}
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_URL: ${{ github.event.pull_request.html_url }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
 
-          if [[ "$PR_TITLE" =~ ^WG-([0-9]+) ]]; then
-            TASK_ID="${BASH_REMATCH[1]}"
-          else
-            echo "No Trello task ID found."
-            exit 0
+          # Extract all unique task IDs
+          TASK_IDS=$(echo "$PR_TITLE" \
+            | grep -oE 'WG-[0-9]+' \
+            | sort -u || true)
+
+          LINKS=""
+
+          if [ -n "$TASK_IDS" ]; then
+
+            # Retrieve Trello cards once
+            CARDS=$(curl -fsS -G \
+              "https://api.trello.com/1/boards/$TRELLO_BOARD_ID/cards" \
+              --data-urlencode "key=$TRELLO_API_KEY" \
+              --data-urlencode "token=$TRELLO_TOKEN" \
+              --data-urlencode "fields=id,idShort,name,shortUrl")
+
+            for TASK in $TASK_IDS; do
+
+              TASK_ID="${TASK#WG-}"
+
+              CARD=$(echo "$CARDS" | jq -c \
+                --arg id "$TASK_ID" \
+                '.[] | select((.idShort | tostring) == $id)')
+
+              if [ -z "$CARD" ]; then
+                echo "Card $TASK not found."
+                LINKS+="- $TASK (card not found)"$'\n'
+                continue
+              fi
+
+              CARD_ID=$(echo "$CARD" | jq -r '.id')
+              CARD_URL=$(echo "$CARD" | jq -r '.shortUrl')
+
+              echo "Processing $TASK"
+
+              ATTACHMENTS=$(curl -fsS -G \
+                "https://api.trello.com/1/cards/$CARD_ID/attachments" \
+                --data-urlencode "key=$TRELLO_API_KEY" \
+                --data-urlencode "token=$TRELLO_TOKEN")
+
+              if echo "$ATTACHMENTS" | jq -e \
+                --arg url "$PR_URL" \
+                'any(.[]; .url == $url)' > /dev/null; then
+
+                echo "PR already attached to $TASK."
+
+              else
+
+                curl -fsS -X POST \
+                  "https://api.trello.com/1/cards/$CARD_ID/attachments" \
+                  --data-urlencode "key=$TRELLO_API_KEY" \
+                  --data-urlencode "token=$TRELLO_TOKEN" \
+                  --data-urlencode "url=$PR_URL" \
+                  --data-urlencode "name=$PR_TITLE" \
+                  -o /dev/null
+
+                echo "PR attached to $TASK."
+
+              fi
+
+              LINKS+="- [$TASK]($CARD_URL)"$'\n'
+
+            done
           fi
 
-          CARDS=$(curl -fsS -G \
-            "https://api.trello.com/1/boards/$TRELLO_BOARD_ID/cards" \
-            --data-urlencode "key=$TRELLO_API_KEY" \
-            --data-urlencode "token=$TRELLO_TOKEN" \
-            --data-urlencode "fields=id,idShort,name")
+          # Retrieve current PR description
+          PR_BODY=$(gh api \
+            "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" \
+            --jq '.body // ""')
 
-          CARD_ID=$(echo "$CARDS" | jq -r \
-            --argjson id "$TASK_ID" \
-            '.[] | select(.idShort == $id) | .id')
+          # Remove previously generated Trello section
+          CLEAN_BODY=$(printf '%s\n' "$PR_BODY" | sed \
+            '/<!-- TRELLO_START -->/,/<!-- TRELLO_END -->/d')
 
-          if [ -z "$CARD_ID" ]; then
-            echo "Trello card not found."
-            exit 1
+          NEW_BODY="$CLEAN_BODY"
+
+          # Generate updated Trello section
+          if [ -n "$LINKS" ]; then
+            NEW_BODY+=$'\n\n<!-- TRELLO_START -->\n'
+            NEW_BODY+=$'### Linked Trello tasks\n\n'
+            NEW_BODY+="$LINKS"
+            NEW_BODY+=$'<!-- TRELLO_END -->'
           fi
 
-          ATTACHMENTS=$(curl -fsS -G \
-            "https://api.trello.com/1/cards/$CARD_ID/attachments" \
-            --data-urlencode "key=$TRELLO_API_KEY" \
-            --data-urlencode "token=$TRELLO_TOKEN")
+          # Update only if changed
+          if [ "$NEW_BODY" != "$PR_BODY" ]; then
+            gh api \
+              --method PATCH \
+              "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" \
+              -f body="$NEW_BODY" \
+              > /dev/null
 
-          if echo "$ATTACHMENTS" | jq -e \
-            --arg url "$PR_URL" \
-            'any(.[]; .url == $url)' > /dev/null; then
-            echo "PR already attached."
-            exit 0
+            echo "PR description updated."
           fi
 
-          curl -fsS -X POST \
-            "https://api.trello.com/1/cards/$CARD_ID/attachments" \
-            --data-urlencode "key=$TRELLO_API_KEY" \
-            --data-urlencode "token=$TRELLO_TOKEN" \
-            --data-urlencode "url=$PR_URL" \
-            --data-urlencode "name=$PR_TITLE" \
-            -o /dev/null
-
-          echo "Pull request linked successfully."
+          echo "Trello synchronization completed."
