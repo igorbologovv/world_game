@@ -56,13 +56,13 @@ pub fn gameplay_active(flow: Option<Res<StartupFlow>>) -> bool {
 #[derive(Component)]
 pub(super) struct StartupPanel;
 #[derive(Component)]
-struct MainMenu;
+pub(super) struct MainMenu;
 #[derive(Component)]
-struct SelectionMenu;
+pub(super) struct SelectionMenu;
 #[derive(Component)]
-struct SelectionStatus;
+pub(super) struct SelectionStatus;
 #[derive(Component)]
-struct ConfirmButton;
+pub(super) struct ConfirmButton;
 
 fn label(value: &str, size: f32) -> impl Bundle {
     (
