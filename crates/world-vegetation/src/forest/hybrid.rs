@@ -423,7 +423,8 @@ fn draw_forest(
                         let size=viewport.physical_size.as_vec2();
                         pass.set_viewport(pos.x,pos.y,size.x,size.y,viewport.depth.start,viewport.depth.end);
                     }
-                    let timer=recorder.as_deref().pass_span(&mut pass,"igor_packed_point_forest");
+                    let diagnostics=recorder.as_deref();
+                    let timer=diagnostics.pass_span(&mut pass,"igor_packed_point_forest");
                     point.draw(&mut pass,key);
                     timer.end(&mut pass);
                     return;
