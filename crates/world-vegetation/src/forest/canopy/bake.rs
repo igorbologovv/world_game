@@ -29,7 +29,7 @@ pub(super) const AUTHORED_COLOR_RESPONSE: f32 = 2.65;
 pub(super) const ZENITH_LAYER_COUNT: f32 = 2.0;
 const BAKED_FILE: &str = "world/planet-canopy-v2.gz";
 // Increase the version when tree placement, world sampling, or bake inputs change.
-const MAGIC: &[u8; 8] = b"WLCNPY04";
+const MAGIC: &[u8; 8] = b"WLCNPY05";
 type Fingerprint = [u8; 32];
 
 pub(super) struct Mip {

@@ -2,7 +2,7 @@
 use bevy::{math::DVec3, prelude::*};
 use world_core::{planet::RADIUS, SurfaceHeights};
 
-use super::{library, tree_height, tree_site, ForestClearing, Random, Species};
+use super::{library, packed_models, tree_height, tree_site, ForestClearing, Random, Species};
 
 pub(super) const PATCH_METERS: f64 = 145.0;
 const ANGLE: f64 = PATCH_METERS / RADIUS;
@@ -121,6 +121,8 @@ impl PatchKey {
                 }
                 let (ground, species) = tree_site(heights, up, &mut rng)?;
                 let variant = library::choose(species, rng.next_u32() as usize, up.y.abs(), ground);
+                // Keep the canonical pose and skip candidates outside the cache.
+                packed_models::model_index(species, variant)?;
                 let scale = rng.range(0.84, 1.28);
                 let yaw = rng.range(0.0, std::f32::consts::TAU);
                 let sink = match (species, variant) {

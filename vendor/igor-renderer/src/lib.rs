@@ -49,7 +49,8 @@ pub struct Models {
     vertices: Vec<trees::MeshVertex>,
     indices: Vec<u32>,
     shadow_templates: Vec<Vec<shadow::Point>>,
-    point_count:usize,
+    point_count: usize,
+    prebuilt_page_limits: Option<(usize, usize)>,
     point_paths:Vec<std::path::PathBuf>,
 }
 
@@ -64,6 +65,34 @@ pub struct Model {
 impl Models {
     /// Reserve the standalone per-model share of the mid-canopy geometry budget.
     pub fn new(model_count: usize) -> Self {
+        let mut models = Self::empty(model_count);
+        models.point_count = if env("IGOR_POINT_FOREST",1u32)!=0{
+                let requested=env("IGOR_DENSE_POINTS",6_000_000usize).clamp(1,100_000_000);
+                let budget=env("IGOR_GPU_BUDGET_MIB",4096u64).saturating_mul(1048576);
+                // Leave room for the complete geometric LOD series and frame buffers.
+                if (requested as u64).saturating_mul(model_count as u64).saturating_mul(6)>budget{
+                    eprintln!("Igor requested point density may exceed the configured GPU budget for {model_count} models; lower IGOR_DENSE_POINTS if necessary");
+                }
+                requested
+            }else{0};
+        models
+    }
+
+    /// Use existing packed files with the supplied source page limits.
+    /// Call [Self::load_packed] in cache model-ID order.
+    pub fn with_prebuilt_points(
+        model_count: usize,
+        point_count: usize,
+        max_points_per_page: usize,
+        max_blocks_per_page: usize,
+    ) -> Self {
+        let mut models = Self::empty(model_count);
+        models.point_count = point_count;
+        models.prebuilt_page_limits = Some((max_points_per_page, max_blocks_per_page));
+        models
+    }
+
+    fn empty(model_count: usize) -> Self {
         Self {
             geometry: trees::TreeGeometry::default(),
             draws: Vec::new(),
@@ -74,17 +103,24 @@ impl Models {
             vertices: Vec::new(),
             indices: Vec::new(),
             shadow_templates: Vec::new(),
-            point_count:if env("IGOR_POINT_FOREST",1u32)!=0{
-                let requested=env("IGOR_DENSE_POINTS",6_000_000usize).clamp(1,100_000_000);
-                let budget=env("IGOR_GPU_BUDGET_MIB",4096u64).saturating_mul(1048576);
-                // Leave room for the complete geometric LOD series and frame buffers.
-                if (requested as u64).saturating_mul(model_count as u64).saturating_mul(6)>budget{
-                    eprintln!("Igor requested point density may exceed the configured GPU budget for {model_count} models; lower IGOR_DENSE_POINTS if necessary");
-                }
-                requested
-            }else{0},
-            point_paths:Vec::new(),
+            point_count: 0,
+            prebuilt_page_limits: None,
+            point_paths: Vec::new(),
         }
+    }
+
+    /// Load a source mesh and associate its existing packed cache file.
+    pub fn load_packed(
+        &mut self,
+        mesh_path: &Path,
+        cache_path: std::path::PathBuf,
+    ) -> Result<Model, Box<dyn Error>> {
+        if self.prebuilt_page_limits.is_none() {
+            return Err("prebuilt point cache mode is required".into());
+        }
+        let model = self.load(mesh_path)?;
+        self.point_paths.push(cache_path);
+        Ok(model)
     }
 
     /// Load the original indexed mesh, material factors, and textures from a GLB.
@@ -105,7 +141,7 @@ impl Models {
     fn finish_model(&mut self, scale: f32) -> Result<Model, Box<dyn Error>> {
         let geometry = &mut self.geometry;
         let mesh = geometry.mesh_models.pop().expect("the pending model");
-        let point_path=if self.point_count!=0{
+        let point_path=if self.point_count!=0 && self.prebuilt_page_limits.is_none(){
             let result=(||->Result<std::path::PathBuf,Box<dyn Error>>{
                 let path=packed_cache::model_path(geometry,self.point_count)?;
                 packed_cache::prepare(&path,geometry,self.draws.len(),self.point_count,packed_cache::MAX_POINTS,packed_cache::MAX_BLOCKS,mesh.lo,mesh.hi)?;

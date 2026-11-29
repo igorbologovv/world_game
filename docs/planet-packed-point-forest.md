@@ -1,15 +1,39 @@
-# Experimental planetary packed point forest
+# Planetary forest with the 60-million-point Igor cache
 
-This branch ports the standalone packed point forest and the persistent cache into the existing Igor / Bevy host integration. The point backend is enabled by default (`IGOR_POINT_FOREST=0` selects the old hybrid mesh renderer). It samples the actual planetary GLB and procedural models, builds XYZ8 + palette8 points and spatial LOD pages, and atomically writes each model to `.igor-cache/planet-packed/`. The cache is independent of shaders and player location. The standalone cache cannot be assumed compatible: the planet uses different asset normalization, source content and page limits.
+This experiment uses the 16 existing `IGP00001` files from
+`Igor_renderer/.igor-cache/packed/v1-b13f14fbf0eab8bc-n60000000-p8388608-b65535`.
+The cache numbers follow the standalone loader's sorted LOD0 paths. The game
+checks each file against its recorded BLAKE3 digest before loading the
+corresponding source mesh for its bounds and scale.
 
-Default density is 6 million points per unique model, configurable with `IGOR_DENSE_POINTS`. All catalog templates are prepared, and their pages are resident on the GPU; the total is much greater than the 16-model standalone demo. `IGOR_GPU_BUDGET_MIB=4096` is the default point backend budget (does not cover the rest of the game). For a smoke test, set `IGOR_DENSE_POINTS=100000`. For a higher-quality run, use 6000000. Point budget and LOD screen spacing are tunable with `IGOR_POINT_BUDGET` and `IGOR_FOREST_PIXEL_STEP`.
+The canonical placement pass keeps sites assigned to those 16 models. The
+remaining sites are skipped in the detailed forest, terrain canopy and orbital
+canopy. Each instance shares its model's cached pages. The existing screen-space
+LOD selection, planetary transforms, lighting and sun-space forest shadows still
+run on those instances.
 
-The compute pass collects visible streamed chunks into a shared view reference frame, projects the points with the host camera's clip matrix, animates foliage, builds two local sun-space point shadow maps, resolves colors and inferred normals/AO, and composites only occupied pixels into the existing reverse-Z attachments. Tree rendering uses no polygon tree proxies in point mode. The host retains terrain, water, existing terrain canopy beyond the streamed forest, atmosphere, and gameplay. The new shadow maps affect forest shading only; the host ground shadow system is not yet connected to them. The legacy Region/Canopy CPU preparation is retained for now to preserve fallback and streaming interfaces.
+The original 288 pages include 960 million full-detail points plus coarser LODs.
+They are uploaded once and remain resident. The packed renderer budgets 6,144
+MiB by default on this branch. The model payload and sun maps use about 4,971
+MiB, leaving space inside the budget for the renderer's frame targets and jobs.
+The rest of the game uses the remaining GPU memory separately.
 
-Run from repository root:
+Run from the game repository root.
 
 ```sh
-IGOR_POINT_FOREST=1 IGOR_DENSE_POINTS=6000000 IGOR_GPU_BUDGET_MIB=4096 cargo run --release -p world-client
+cargo run --release -p world-client -- --spawn palm-coast
 ```
 
-The backend logs cache hits and its GPU static allocation. A cache/device/budget failure logs a warning and falls back to the old hybrid renderer. No compile or runtime validation of this experimental port has been performed in the remote editing environment. Verify shader creation and shared depth/lighting visually before treating it as production-ready.
+The default path is under `$HOME/Igor_renderer`. Set `IGOR_PACKED_60M_CACHE` to
+the exact cache directory if it is elsewhere. `IGOR_GPU_BUDGET_MIB` overrides
+the renderer allocation budget, while `IGOR_POINT_BUDGET` and
+`IGOR_FOREST_PIXEL_STEP` control per-frame point selection. Cache and upload
+errors are reported in the game log and leave the detailed forest unavailable.
+
+The GPU smoke test uses a close Palm Coast camera and checks that the finest
+LOD is selected. It captures the rendered palm and tests the shared depth
+attachment with an opaque foreground mesh.
+
+```sh
+cargo test --release -p world-client packed_60m_close_palm -- --ignored --nocapture
+```

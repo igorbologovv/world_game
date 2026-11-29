@@ -85,20 +85,46 @@ struct FragmentOut { @location(0) color:vec4<f32>, @builtin(frag_depth) depth:f3
 }
 "#;
 impl PointRenderer{
- pub fn new(d:&wgpu::Device,models:&Models)->Result<Self,Error>{
-  let limits=d.limits();
-  if limits.max_storage_buffers_per_shader_stage<6||limits.max_storage_textures_per_shader_stage<2||limits.max_compute_invocations_per_workgroup<128||limits.max_compute_workgroup_size_x<128||limits.max_compute_workgroups_per_dimension<packed_cache::MAX_BLOCKS as u32||(limits.max_storage_buffer_binding_size as u64)<(packed_cache::MAX_POINTS as u64*4).max(SHADOW_BYTES){return Err("device limits too small for packed point forest".into());}
+ /// Upload all selected model pages once on the host GPU.
+ pub fn new_with_queue(d: &wgpu::Device, q: &wgpu::Queue, models: &Models) -> Result<Self, Error> {
+  Self::upload_models(d, Some(q), models)
+ }
+
+ /// Upload model pages. The caller's next queue submission completes the uploads.
+ pub fn new(d: &wgpu::Device, models: &Models) -> Result<Self, Error> {
+  Self::upload_models(d, None, models)
+ }
+
+ fn upload_models(d: &wgpu::Device, queue: Option<&wgpu::Queue>, models: &Models) -> Result<Self, Error> {
+  let limits = d.limits();
+  let binding_bytes = u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
+  if limits.max_storage_buffers_per_shader_stage < 6
+      || limits.max_storage_textures_per_shader_stage < 2
+      || limits.max_compute_invocations_per_workgroup < 128
+      || limits.max_compute_workgroup_size_x < 128
+      || binding_bytes < SHADOW_BYTES
+  {
+      return Err("device limits too small for packed point forest".into());
+  }
   if models.point_paths.len()>128||!models.point_enabled(){return Err("packed model collection unavailable or exceeds owner encoding".into());}
-  let budget=env("IGOR_GPU_BUDGET_MIB",4096u64).saturating_mul(1048576);
+  let (source_points, source_blocks) = models.prebuilt_page_limits
+      .unwrap_or((packed_cache::MAX_POINTS, packed_cache::MAX_BLOCKS));
+  let max_points = source_points.min((binding_bytes / size_of::<u32>() as u64) as usize);
+  let max_blocks = source_blocks
+      .min((binding_bytes / size_of::<crate::dense_points::Block>() as u64) as usize)
+      .min(limits.max_compute_workgroups_per_dimension as usize);
+  // Leave roughly 6 GiB of the RX 6750 XT for the rest of the game and driver.
+  let default_budget_mib: u64 = if models.prebuilt_page_limits.is_some() { 6144 } else { 4096 };
+  let budget = env("IGOR_GPU_BUDGET_MIB", default_budget_mib).saturating_mul(1048576u64);
   let estimated=models.point_count as u64*models.point_paths.len() as u64*4;
-  if estimated>budget{return Err("full-density model points alone exceed IGOR_GPU_BUDGET_MIB; lower IGOR_DENSE_POINTS".into());}
+  if estimated>budget{return Err("full-density model points alone exceed IGOR_GPU_BUDGET_MIB".into());}
   // Preflight the actual serialized payload before allocating model buffers.
   let disk_bytes=models.point_paths.iter().try_fold(0u64,|total,path|std::fs::metadata(path).map(|m|total.saturating_add(m.len())))?;
-  if disk_bytes.saturating_add(SHADOW_BYTES)>budget{return Err("packed cache exceeds GPU budget; lower IGOR_DENSE_POINTS".into());}
+  if disk_bytes.saturating_add(SHADOW_BYTES)>budget{return Err("packed cache exceeds IGOR_GPU_BUDGET_MIB".into());}
   let mut pages=Vec::new();let mut templates=Vec::new();let mut colors=Vec::<u32>::new();let mut static_bytes=SHADOW_BYTES+models.point_paths.len() as u64*1024;
   for (id,path) in models.point_paths.iter().enumerate(){
    let mut levels=Vec::<Vec<usize>>::new();
-   let (spacing,counts)=packed_cache::load(path,models.point_count,packed_cache::MAX_POINTS,packed_cache::MAX_BLOCKS,|level,pts,blocks,pal|{
+   let (spacing,counts)=packed_cache::load(path,models.point_count,max_points,max_blocks,|level,pts,blocks,pal|{
     let bytes=pts.len() as u64*4+blocks.len() as u64*32;
     if static_bytes+bytes>budget{return Err("point pages exceed budget".into());}
     if colors.len()==id*256{colors.extend_from_slice(pal);}
@@ -106,10 +132,19 @@ impl PointRenderer{
     levels[level].push(pages.len());
     pages.push(Page{points:upload(d,"Igor XYZ8 palette8",bytemuck::cast_slice(pts)),blocks:upload(d,"Igor point blocks",bytemuck::cast_slice(blocks)),n:blocks.len() as u32});
     static_bytes+=bytes;Ok(())
-   })?;
+   }).map_err(|error| format!("{}: {error}", path.display()))?;
+   if let Some(queue) = queue {
+    // Retire startup staging buffers per model before allocating the next.
+    let submission = queue.submit([]);
+    d.poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None })?;
+   }
    templates.push(Template{levels,counts,spacing});
   }
-  eprintln!("Igor packed forest: {} models, {} pages, {:.1} MiB static",templates.len(),pages.len(),static_bytes as f64/1048576.0);
+  eprintln!(
+      "Igor packed forest: {} models x {} full-detail points, {} pages, {:.1} MiB static / {:.0} MiB budget",
+      templates.len(), models.point_count, pages.len(), static_bytes as f64 / 1048576.0,
+      budget as f64 / 1048576.0,
+  );
   let palette=upload(d,"Igor point palettes",bytemuck::cast_slice(&colors));
   let sun_depth=buf(d,"Igor point sun maps",SHADOW_BYTES,wgpu::BufferUsages::STORAGE);
   let c=wgpu::ShaderStages::COMPUTE;

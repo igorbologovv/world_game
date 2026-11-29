@@ -6,6 +6,7 @@ mod ground_cover;
 mod hybrid;
 mod library;
 mod lod;
+mod packed_models;
 mod palm;
 mod placement;
 mod streaming;
