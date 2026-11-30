@@ -4,13 +4,13 @@ The default point-forest path uses the upstream PROC4 shared recipe builder,
 thresholded texture alpha masks, and RGB565 owner color. The host retains its
 planetary quaternion transforms, floating origin, camera projection/jitter,
 reverse-Z depth composition, chunk streaming and existing Hi-Z traversal.
-Directional IDX/seed traversal from the standalone viewer is not included.
+Directional IDX/seed traversal was subsequently added (see below).
 
 Each original or authored library model gets a single shared descriptor table
 (256 palette entries followed by recipes), referenced by all its LODs and pages.
 Tables are per model to stay within storage binding limits as the catalog grows.
 The source is sampled on the GPU; no dense per-model point binaries are created
-in PROC4. The 60 authored GLBs contain independently generated skeletons, so this
+in PROC4. Compact recipe and virtual page files are now cached (see below). The 60 authored GLBs contain independently generated skeletons, so this
 shares recipes across instances and LODs, not geometric branches across species.
 The existing 13 stock + 60 library variants, climate rules, placement and source
 geometry are retained. The renderer still imports mesh source assets; PROC4
@@ -120,3 +120,25 @@ No extra point budget, geometry or shadow changes. Compare stationary and
 moving cameras, 60M budget, adaptive max 1 vs 3; larger footprints can blur fine
 silhouettes or increase resolve cost. Unit tests cover alternating requests and
 sudden pressure. Visual stability and performance require GPU testing.
+
+## Persistent PROC4 model cache
+All original and library models use the same persistent cache path in PROC4.
+On first use, shared recipes, palette, LOD spacing, virtual pages and block
+bounds are generated and saved to .igor-cache/planet-proc4/proc4-v1-nCOUNT/
+(one .igp4 file per model). IGOR_POINT_CACHE_DIR can override the base directory.
+A cache key includes normalized geometry, texture pixels/material indices,
+source builder versions, target architecture/endianness, model ID, density
+and page limits. Different densities can coexist. Frame point budget and
+camera settings do not affect the cache. Temporary files are synced and then
+renamed, and payloads are validated with bounded lengths, descriptor and
+segment checks, LOD counts and a checksum. Invalid files are rebuilt; disk
+errors fall back to in-memory generation instead of disabling point rendering.
+The cache does not contain billions of expanded samples. Source GLBs/stock
+meshes and material atlas still load so model IDs/materials remain valid;
+IDX4 is still built from cached block bounds on GPU initialization, and alpha
+masks are rebuilt. GPU resources must be uploaded on every process start.
+This change targets startup time, not FPS. The existing gitignore excludes
+.igor-cache. Test cold and warm starts with identical model densities; expect
+one 'Igor PROC4 cache saved' per newly built model and 'cache hit' on next run.
+A unit test compares every serialized page and descriptor against its source
+and rejects wrong density, corrupt checksum and truncation.

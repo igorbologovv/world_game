@@ -106,8 +106,8 @@ impl Models {
         self.finish_model(scale, false)
     }
 
-    /// Load exact authored geometry without generating a persistent binary.
-    /// PROC4 builds shared recipes; legacy mode keeps packed pages in memory.
+    /// Load exact authored geometry. PROC4 restores or caches shared recipes;
+    /// legacy packed mode keeps library pages in memory.
     /// IGOR_LIBRARY_DENSE_POINTS controls library density independently.
     pub fn load_transient_points(&mut self, path: &Path) -> Result<Model, Box<dyn Error>> {
         let scale = self.geometry.load_model(path)?;
@@ -132,7 +132,7 @@ impl Models {
                     let count = if transient {
                         env("IGOR_LIBRARY_DENSE_POINTS", self.point_count).clamp(1, 100_000_000)
                     } else { self.point_count };
-                    packed_cache::Source::procedural(geometry, self.draws.len(), count)
+                    packed_cache::Source::procedural_cached(geometry, self.draws.len(), count)
                 } else if transient {
                     let count = env("IGOR_LIBRARY_DENSE_POINTS", self.point_count.min(1_000_000usize))
                         .clamp(1, 100_000_000);
