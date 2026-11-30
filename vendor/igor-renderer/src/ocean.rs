@@ -1,4 +1,4 @@
-//! Screen-space point generation for a procedural ocean on a curved planet.
+//! Spatial point generation for a procedural ocean on a curved planet.
 
 use std::{collections::HashMap, error::Error, mem::size_of};
 
@@ -9,7 +9,6 @@ use wgpu::util::DeviceExt;
 use crate::PipelineKey;
 
 const TILE: u32 = 8;
-const SPRAY_GROUPS: u32 = 12;
 const SURFACE: &str = include_str!("ocean.wgsl");
 const DRAW: &str = include_str!("ocean_present.wgsl");
 
@@ -276,7 +275,7 @@ fn storage(read_only: bool) -> wgpu::BindingType {
 
 struct Compute {
     layout: wgpu::BindGroupLayout,
-    spray: wgpu::ComputePipeline,
+    samples: wgpu::ComputePipeline,
     surface: wgpu::ComputePipeline,
 }
 
@@ -286,11 +285,11 @@ struct Targets {
     depth: wgpu::TextureView,
     tiles: wgpu::Buffer,
     indirect: wgpu::Buffer,
-    spray: wgpu::Buffer,
+    samples: wgpu::Buffer,
     draw: wgpu::BindGroup,
 }
 
-/// Generates at most one water or spray point per visible viewport pixel.
+/// Resolves spatial water samples into at most one point per visible viewport pixel.
 pub struct OceanRenderer {
     atlas: wgpu::TextureView,
     shelf: wgpu::TextureView,
@@ -406,11 +405,11 @@ impl OceanRenderer {
                 cache: None,
             })
         };
-        let spray = make("generate_spray");
+        let samples = make("generate_surface_points");
         let surface = make("generate_ocean");
         Compute {
             layout,
-            spray,
+            samples,
             surface,
         }
     }
@@ -439,9 +438,9 @@ impl OceanRenderer {
             u64::from(size[0].div_ceil(TILE)) * u64::from(size[1].div_ceil(TILE)) * 4,
             wgpu::BufferUsages::STORAGE,
         );
-        let spray = buffer(
+        let samples = buffer(
             device,
-            "Igor nearest spray",
+            "Igor nearest spatial water sample",
             u64::from(size[0]) * u64::from(size[1]) * 4,
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         );
@@ -476,12 +475,12 @@ impl OceanRenderer {
             depth,
             tiles,
             indirect,
-            spray,
+            samples,
             draw,
         }
     }
 
-    /// Encode spray projection and surface intersection against the scene textures.
+    /// Encode spatial surface generation and depth-aware resolve against scene textures.
     pub fn prepare(
         &mut self,
         device: &wgpu::Device,
@@ -497,7 +496,7 @@ impl OceanRenderer {
         if u64::from(size[0]) * u64::from(size[1]) * 4
             > u64::from(limits.max_storage_buffer_binding_size)
         {
-            return Err("ocean viewport exceeds the spray storage binding size".into());
+            return Err("ocean viewport exceeds the point depth storage binding size".into());
         }
         if self
             .targets
@@ -507,6 +506,8 @@ impl OceanRenderer {
             self.targets = Some(self.targets(device, size));
         }
         let target = self.targets.as_ref().unwrap();
+        let focal = 0.5 * (size[1] as f32 * view.projection[1].abs())
+            .max(size[0] as f32 * view.projection[0].abs());
         queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&Params::new(view)));
         let compute = self
             .compute
@@ -554,20 +555,24 @@ impl OceanRenderer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 9,
-                    resource: target.spray.as_entire_binding(),
+                    resource: target.samples.as_entire_binding(),
                 },
             ],
         });
         encoder.clear_buffer(&target.indirect, 0, Some(4));
-        encoder.clear_buffer(&target.spray, 0, None);
+        encoder.clear_buffer(&target.samples, 0, None);
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("Igor ocean geometry and optics"),
                 timestamp_writes: None,
             });
             pass.set_bind_group(0, &bindings, &[]);
-            pass.set_pipeline(&compute.spray);
-            pass.dispatch_workgroups(SPRAY_GROUPS, SPRAY_GROUPS, 2);
+            pass.set_pipeline(&compute.samples);
+            // Density follows screen resolution, without storing a mesh or a point cloud.
+            let angular = (focal * std::f32::consts::TAU * 1.25)
+                .ceil().clamp(2048.0, 8192.0) as u32;
+            let radial = (focal * 4.0).ceil().clamp(1024.0, 4096.0) as u32;
+            pass.dispatch_workgroups(angular.div_ceil(TILE), radial.div_ceil(TILE), 1);
             pass.set_pipeline(&compute.surface);
             pass.dispatch_workgroups(size[0].div_ceil(TILE), size[1].div_ceil(TILE), 1);
         }
