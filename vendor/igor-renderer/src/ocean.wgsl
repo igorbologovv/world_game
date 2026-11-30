@@ -32,7 +32,7 @@ struct Params {
 
 const TAU: f32 = 6.28318530718;
 const WAVE_BOUND: f32 = 5.0;
-const GEOMETRY_END: f32 = 2.5;
+const GEOMETRY_END: f32 = 6.0;
 
 fn unit(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
     let length2 = dot(v, v);
@@ -166,13 +166,15 @@ fn smooth_derivative(x: f32, a: f32, b: f32) -> f32 {
 }
 fn waves(base: vec3<f32>, up: vec3<f32>, bed: Bed) -> Surface {
     let depth = max(-bed.height, 0.0);
-    let scale = smoothstep(0.0, 7.0, depth);
-    let scale_gradient = -bed.slope * smooth_derivative(depth, 0.0, 7.0);
+    // Even the shallow surf retains an incoming bore; the terrain depth
+    // test determines where the moving water actually reaches dry sand.
+    let scale = 0.18 + 0.82 * smoothstep(0.0, 5.0, depth);
+    let scale_gradient = -0.82 * bed.slope * smooth_derivative(depth, 0.0, 5.0);
     let footprint = length(base) * pixel_angle();
-    let band = 1.0 - smoothstep(1.0, GEOMETRY_END, footprint);
+    let band = 1.0 - smoothstep(2.5, GEOMETRY_END, footprint);
     let tangent_distance = base - up * dot(base, up);
     let band_gradient = -tangent_distance / max(length(base), 0.01)
-        * pixel_angle() * smooth_derivative(footprint, 1.0, GEOMETRY_END);
+        * pixel_angle() * smooth_derivative(footprint, 2.5, GEOMETRY_END);
     var result = Surface(0.0, vec3<f32>(0.0));
     // Long waves only. Short waves belong to optical detail, not geometry.
     for (var i = 0u; i < 6u; i++) {
@@ -189,6 +191,27 @@ fn waves(base: vec3<f32>, up: vec3<f32>, bed: Bed) -> Surface {
     }
     return result;
 }
+// Optical normals retain the traveling wave spectrum even after distant
+// geometric displacement is faded. Filter each wavelength individually.
+fn optical_gradient(base: vec3<f32>, up: vec3<f32>, bed: Bed) -> vec3<f32> {
+    let depth = max(-bed.height, 0.0);
+    let scale = 0.18 + 0.82 * smoothstep(0.0, 5.0, depth);
+    let scale_gradient = -0.82 * bed.slope * smooth_derivative(depth, 0.0, 5.0);
+    let footprint = max(length(base) * pixel_angle(), 0.025);
+    var gradient = vec3<f32>(0.0);
+    for (var i = 0u; i < 8u; i++) {
+        let w = p.waves[i];
+        let k = w.direction.w;
+        let phase = dot(base, w.direction.xyz) * k + w.phase.y;
+        let tangent = (w.direction.xyz - up * dot(w.direction.xyz, up)) * k;
+        let band = 1.0 - smoothstep(0.65, 2.0, k * footprint);
+        let strength = select(1.0, 1.8, i >= 6u);
+        gradient += w.phase.x * band * strength
+            * (-sin(phase) * tangent * scale + cos(phase) * scale_gradient);
+    }
+    return gradient;
+}
+
 fn mean_position(at: vec3<f32>) -> vec3<f32> {
     return at - radial(at) * elevation(at);
 }
@@ -202,7 +225,7 @@ fn distant_depth(ray: vec3<f32>, ray_length: f32, opaque_z: f32) -> f32 {
         || t * pixel_angle() < GEOMETRY_END { return 0.0; }
     let at = ray * t;
     let bed = seabed(at, radial(at));
-    if bed.ocean < 0.025 { return 0.0; }
+    if bed.ocean < 0.025 || bed.height > 0.0 { return 0.0; }
     return p.forward.w * ray_length / t;
 }
 
@@ -248,6 +271,7 @@ fn generate_surface_points(
     let bed = seabed(base, outward);
     if bed.ocean < 0.025 { return; }
     let s = waves(base, outward, bed);
+    if s.height <= bed.height + 0.005 { return; }
     let at = base + outward * s.height;
     let z = dot(at, p.forward.xyz);
     if z <= p.forward.w { return; }
@@ -379,7 +403,7 @@ fn generate_ocean(
             let residual = abs(elevation(at) - s.height);
             let tolerance = max(0.08, length(at) * pixel_angle() * 0.8);
             if bed.ocean < 0.025 || p.forward.w / d >= opaque_z
-                || (missing && residual > tolerance) { d = 0.0; }
+                || (missing && (residual > tolerance || elevation(at) <= bed.height + 0.005)) { d = 0.0; }
         }
         if d == 0.0 { d = distant_depth(ray, ray_length, opaque_z); }
         if d > 0.0 {
@@ -388,8 +412,7 @@ fn generate_ocean(
             let base = mean_position(at);
             let up = radial(base);
             let bed = seabed(base, up);
-            let s = waves(base, up, bed);
-            var normal = normalize(up - s.gradient);
+            var normal = normalize(up - optical_gradient(base, up, bed));
             if dot(normal, ray) > 0.0 { normal = -normal; }
             color = shade(pixel, at, ray, up, normal, bed, 0.0, z);
         }

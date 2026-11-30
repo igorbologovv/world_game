@@ -54,6 +54,7 @@ struct OceanSources {
     shelf: Option<Arc<Shelf>>,
     dry_anchor: Option<DVec3>,
     wind: Option<(DVec3, DVec3)>,
+    wind_anchor: Option<DVec3>,
     calm: bool,
     strength: Option<f32>,
 }
@@ -156,6 +157,15 @@ fn stream(
         .and_then(|task| block_on(poll_once(task)))
     {
         sources.shelf_task = None;
+        let anchor = DVec3::from_array(shelf.frame.anchor);
+        // Keep a fixed world-space spectrum while moving along the same coast.
+        // Re-select only on the first resolved coast or a substantial relocation.
+        if sources.wind_anchor.is_none_or(|old| old.distance_squared(anchor) > 1600.0f64.powi(2)) {
+            if let Some(onshore) = shore_direction(&shelf) {
+                sources.wind = Some((onshore, anchor.normalize()));
+                sources.wind_anchor = Some(anchor);
+            }
+        }
         sources.shelf = Some(Arc::new(shelf));
     }
     if keys.is_some_and(|keys| keys.just_pressed(KeyCode::F7)) {
@@ -221,6 +231,52 @@ fn stream(
         AsyncComputeTaskPool::get()
             .spawn(async move { build_shelf(&heights, anchor, east, north, revision) }),
     );
+}
+
+// Estimate a stable sea-to-land direction from actual connected-ocean
+// shoreline crossings, not from an arbitrary gradient at the spawn position.
+fn shore_direction(shelf: &Shelf) -> Option<DVec3> {
+    let n = SHELF_SIZE as usize;
+    let offset = n * n;
+    let step = f64::from(shelf.frame.steps[1]);
+    let east = DVec3::from_array(shelf.frame.east.map(f64::from));
+    let north = DVec3::from_array(shelf.frame.north.map(f64::from));
+    let mut edges = Vec::new();
+    for y in 0..n {
+        for x in 0..n {
+            let a = shelf.texels[offset + y * n + x];
+            for (dx, dy, direction) in [(1usize, 0usize, east), (0, 1, north)] {
+                if x + dx >= n || y + dy >= n {
+                    continue;
+                }
+                let b = shelf.texels[offset + (y + dy) * n + x + dx];
+                let a_wet = a[1] > 0.5 && a[0] < -0.02;
+                let b_wet = b[1] > 0.5 && b[0] < -0.02;
+                let onshore = if a_wet && b[0] >= 0.0 {
+                    direction
+                } else if b_wet && a[0] >= 0.0 {
+                    -direction
+                } else {
+                    continue;
+                };
+                let fraction = (f64::from(-a[0]) / f64::from(b[0] - a[0])).clamp(0.0, 1.0);
+                let px = (x as f64 + dx as f64 * fraction - (n / 2) as f64) * step;
+                let py = (y as f64 + dy as f64 * fraction - (n / 2) as f64) * step;
+                edges.push((DVec2::new(px, py), onshore));
+            }
+        }
+    }
+    let &(nearest, fallback) = edges.iter().min_by(|a, b| {
+        a.0.length_squared().total_cmp(&b.0.length_squared())
+    })?;
+    let mut sum = DVec3::ZERO;
+    for (position, direction) in edges {
+        let d2 = position.distance_squared(nearest);
+        if d2 <= 160.0f64.powi(2) {
+            sum += direction / (1.0 + d2 / 70.0f64.powi(2));
+        }
+    }
+    Some(sum.try_normalize().unwrap_or(fallback))
 }
 
 fn build_shelf(
