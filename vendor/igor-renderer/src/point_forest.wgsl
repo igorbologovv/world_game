@@ -95,8 +95,9 @@ fn covered(b:Block)->bool{
  }
  // Bounding rectangle of projected centers, including the baseline's padding.
  let upper=vec2<f32>(padded()-1u);
- let a=vec2<u32>(clamp(floor(lo-1.0),vec2<f32>(0.0),upper));
- let e=vec2<u32>(clamp(ceil(hi+1.0),vec2<f32>(0.0),upper));
+ let halo=f32(p.flags.z)+1.0;
+ let a=vec2<u32>(clamp(floor(lo-halo),vec2<f32>(0.0),upper));
+ let e=vec2<u32>(clamp(ceil(hi+halo),vec2<f32>(0.0),upper));
  let ca=a/16u;let ce=e/16u;
  // Bound cost for large blocks. Failure means render, never discard.
  if (ce.x-ca.x+1u)*(ce.y-ca.y+1u)>64u{return false;}
@@ -387,6 +388,16 @@ fn owner_rgb(o:u32)->vec3<f32>{
  return unpack4x8unorm(palette[((o>>24u)&127u)*256u+(o&255u)]).rgb;
 }
 struct Sample { d:u32, owner:u32 }
+// Per-placement world spacing is uploaded into the existing visibility
+// buffer after the Hi-Z arrays. No extra storage binding is needed.
+fn sample_radius(s:Sample)->f32{
+ if s.d==EMPTY||s.owner==EMPTY{return 0.0;}
+ let base=coarse_base()+coarse_dims().x*coarse_dims().y;
+ let spacing=bitcast<f32>(atomicLoad(&pixels[base+owner_tree(s.owner)]));
+ let projected=spacing*p.screen.z/max(bitcast<f32>(s.d),0.05);
+ return clamp(projected*0.85,f32(p.flags.w),f32(p.flags.z));
+}
+fn covers_pixel(radius:f32,d2:i32)->bool{return f32(d2)<=radius*radius+0.001;}
 fn sample_at(q:vec2<i32>)->Sample{
  if any(q<vec2<i32>(0))||any(q>=vec2<i32>(padded())){return Sample(EMPTY,EMPTY);}
  let i=index(vec2<u32>(q));return Sample(atomicLoad(&pixels[i]),atomicLoad(&pixels[count()+i]));
@@ -426,8 +437,8 @@ fn resolve(@builtin(global_invocation_id) id:vec3<u32>){
     for(var y=-r;y<=r;y++){for(var x=-r;x<=r;x++){
         if x*x+y*y>r*r{continue;}
         let s=sample_at(center+vec2<i32>(x,y));let d=s.d;
-        if d==EMPTY||d>z||s.owner==EMPTY{continue;}
-        // Keep baseline footprint; bridges only fill remaining holes.
+        if d==EMPTY||d>z||s.owner==EMPTY||!covers_pixel(sample_radius(s),x*x+y*y){continue;}
+        // Select nearest measured sample whose adaptive footprint covers pixel.
         if d<z||(d==z&&s.owner<color){z=d;color=s.owner;winner_q=center+vec2<i32>(x,y);}
     }}
     var rgb=vec3<f32>(0.545,0.702,0.831);
@@ -553,11 +564,12 @@ fn finish_pixel(id:vec2<u32>,center:vec2<i32>,depth_key:u32,base_rgb:vec3<f32>,o
 
 // 8x8 output tile plus the existing radius halo (maximum radius 12).
 // Load each center/depth pair once into shared memory; no extra global search.
-var<workgroup> resolve_tile:array<vec2<u32>,1024>;
+var<workgroup> resolve_tile:array<vec3<u32>,1024>;
 fn tile_sample(q:vec2<i32>,side:u32)->Sample{
  let v=resolve_tile[u32(q.x)+u32(q.y)*side];
  return Sample(v.x,v.y);
 }
+fn tile_radius(q:vec2<i32>,side:u32)->f32{return bitcast<f32>(resolve_tile[u32(q.x)+u32(q.y)*side].z);}
 @compute @workgroup_size(8,8)
 fn resolve_smooth(@builtin(workgroup_id) group:vec3<u32>,
                   @builtin(local_invocation_id) local:vec3<u32>,
@@ -566,7 +578,7 @@ fn resolve_smooth(@builtin(workgroup_id) group:vec3<u32>,
  let base=group.xy*8u;
  for(var k=lane;k<side*side;k+=64u){
   let q=base+vec2<u32>(k%side,k/side);
-  let v=sample_at(vec2<i32>(q));resolve_tile[k]=vec2<u32>(v.d,v.owner);
+  let v=sample_at(vec2<i32>(q));resolve_tile[k]=vec3<u32>(v.d,v.owner,bitcast<u32>(sample_radius(v)));
  }
  workgroupBarrier();
  let id=base+local.xy;
@@ -576,7 +588,7 @@ fn resolve_smooth(@builtin(workgroup_id) group:vec3<u32>,
  for(var y=-r;y<=r;y++){for(var x=-r;x<=r;x++){
   if x*x+y*y>r*r{continue;}
   let s=tile_sample(center+vec2<i32>(x,y),side);
-  if s.d==EMPTY||s.owner==EMPTY{continue;}
+  if s.d==EMPTY||s.owner==EMPTY||!covers_pixel(tile_radius(center+vec2<i32>(x,y),side),x*x+y*y){continue;}
   if s.d<z||(s.d==z&&s.owner<owner_id){z=s.d;owner_id=s.owner;winner_q=vec2<i32>(id)+vec2<i32>(r)+vec2<i32>(x,y);}
  }}
  var rgb=vec3<f32>(0.545,0.702,0.831);
@@ -592,7 +604,7 @@ fn resolve_smooth(@builtin(workgroup_id) group:vec3<u32>,
    let d2=x*x+y*y;
    if d2>r*r{continue;}
    let s=tile_sample(center+vec2<i32>(x,y),side);
-   if s.d==EMPTY||s.owner==EMPTY||owner_tree(s.owner)!=tree{continue;}
+   if s.d==EMPTY||s.owner==EMPTY||owner_tree(s.owner)!=tree||!covers_pixel(tile_radius(center+vec2<i32>(x,y),side),d2){continue;}
    let dz=abs(bitcast<f32>(s.d)-depth);
    if dz>=tolerance{continue;}
    let c=owner_rgb(s.owner);

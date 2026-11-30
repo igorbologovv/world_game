@@ -10,6 +10,8 @@ use wgpu::util::DeviceExt;
 type Error=Box<dyn std::error::Error>;
 const SHADOW_RES:u32=1024;
 const SHADOW_BYTES:u64=2*1024*1024*4;
+const SPACING_BYTES:u64=65536*4;
+type TreeKey=[i64;4];
 
 // Use the host's existing compute workers. Ordered results preserve instance IDs.
 fn planner_workers()->usize{
@@ -61,7 +63,7 @@ struct Job{
 struct Page{points:wgpu::Buffer,blocks:wgpu::Buffer,n:u32,model:usize,index:Option<DirectionalIndex>}
 struct Template{levels:Vec<Vec<usize>>,counts:Vec<usize>,spacing:f32}
 struct Batch{page:usize,band:u32,start:u32,len:u32,width:u32,seed:bool}
-struct Candidate{model:usize,translation:Vec3,rotation:Quat,scale:f32,lo:Vec3,hi:Vec3,near:f32,motion:[f32;4],visible:bool}
+struct Candidate{key:TreeKey,model:usize,translation:Vec3,rotation:Quat,scale:f32,lo:Vec3,hi:Vec3,near:f32,motion:[f32;4],visible:bool}
 /// One resident chunk with its stable planetary frame and view.
 pub struct PointRegion<'a>{
     pub region:&'a Region,
@@ -92,9 +94,9 @@ fn tex(d:&wgpu::Device,w:u32,h:u32,format:wgpu::TextureFormat)->wgpu::TextureVie
 }
 fn pixel_bytes(w:u32,h:u32,r:u32)->u64{
  let w=u64::from(w+2*r);let h=u64::from(h+2*r);
- w*h*8+16+4*(w.div_ceil(4)*h.div_ceil(4)+w.div_ceil(16)*h.div_ceil(16))
+ w*h*8+16+4*(w.div_ceil(4)*h.div_ceil(4)+w.div_ceil(16)*h.div_ceil(16))+SPACING_BYTES
 }
-struct Targets{width:u32,height:u32,radius:u32,job_capacity:u64,uniform_capacity:u64,jobs:wgpu::Buffer,uniform:wgpu::Buffer,binds:Vec<wgpu::BindGroup>,present:wgpu::BindGroup}
+struct Targets{width:u32,height:u32,radius:u32,job_capacity:u64,uniform_capacity:u64,jobs:wgpu::Buffer,uniform:wgpu::Buffer,pixels:wgpu::Buffer,binds:Vec<wgpu::BindGroup>,present:wgpu::BindGroup}
 /// CPU-side submission counters; GPU culling can reject more blocks.
 #[derive(Clone,Copy,Debug,Default)]
 pub struct PointWork {
@@ -103,6 +105,7 @@ pub struct PointWork {
  pub lods:[usize;32],pub plan_ms:f32,pub index_mode:u32,
  pub workers:usize,pub cull_ms:f32,pub index_ms:f32,pub merge_ms:f32,
  pub requested:u64,pub minimum:u64,pub sample_budget:u64,pub degraded:usize,pub omitted:usize,pub shadow_samples:u64,
+ pub lod_changes:usize,pub lod_held:usize,pub max_radius:u32,
 }
 /// Packed point renderer using a single shared visibility buffer across streamed chunks.
 pub struct PointRenderer{
@@ -113,6 +116,7 @@ pub struct PointRenderer{
  targets:Option<Targets>,stride:u64,static_bytes:u64,budget:u64,radius:u32,
  dirs:Vec<Vec3>,index_mode:u32,adaptive:bool,work:PointWork,
  receiver:crate::shadow_receiver::Receiver,
+ base_radius:u32,lod_history:HashMap<TreeKey,point_budget::History>,frame_number:u64,
 }
 const COMPOSITE:&str=r#"
 struct Params { origin:vec4<f32>,forward:vec4<f32>,right:vec4<f32>,up:vec4<f32>,screen:vec4<f32>,flags:vec4<u32>,wind:vec4<f32>,sun:vec4<f32>,shadow0:vec4<f32>,shadow1:vec4<f32>,lighting:vec4<f32>,atmosphere:vec4<f32>,clip:mat4x4<f32> }
@@ -210,7 +214,9 @@ impl PointRenderer{
   let composite_pl=d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor{label:None,bind_group_layouts:&[Some(&composite_layout)],immediate_size:0});
   let composite_shader=d.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("Igor point depth composite"),source:wgpu::ShaderSource::Wgsl(COMPOSITE.into())});
   let stride=(size_of::<Params>() as u64).div_ceil(u64::from(limits.min_uniform_buffer_offset_alignment).max(1))*u64::from(limits.min_uniform_buffer_offset_alignment).max(1);
-  Ok(Self{pages,templates,palettes,sun_depth,materials,atlas,atlas_sampler,alpha_masks,procedural,submitted:[0;128],dirs,index_mode,adaptive:false,work:PointWork::default(),receiver:crate::shadow_receiver::Receiver::new(d),layout,composite_layout,composite_pl,composite_shader,pipelines:HashMap::new(),compute,targets:None,stride,static_bytes,budget,radius:env("IGOR_SPLAT_RADIUS",1u32).min(12)})
+  let base_radius=env("IGOR_SPLAT_RADIUS",1u32).min(12);
+  let radius=env("IGOR_ADAPTIVE_SPLAT_MAX",3u32).clamp(base_radius,12);
+  Ok(Self{pages,templates,palettes,sun_depth,materials,atlas,atlas_sampler,alpha_masks,procedural,submitted:[0;128],dirs,index_mode,adaptive:false,work:PointWork::default(),receiver:crate::shadow_receiver::Receiver::new(d),layout,composite_layout,composite_pl,composite_shader,pipelines:HashMap::new(),compute,targets:None,stride,static_bytes,budget,radius,base_radius,lod_history:HashMap::new(),frame_number:0})
  }
  fn ensure_targets(&mut self,d:&wgpu::Device,w:u32,h:u32,jobs:u64,uniforms:u64)->Result<(),Error>{
   let r=self.radius;
@@ -220,7 +226,7 @@ impl PointRenderer{
   if pb.max(jb)>d.limits().max_storage_buffer_binding_size as u64||ub>d.limits().max_buffer_size||self.static_bytes+jb+ub+pb+u64::from(w)*u64::from(h)*8>self.budget{return Err("point frame buffers exceed device or GPU budget".into());}
   let jobs=buf(d,"Igor frame point jobs",jb,wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_DST);
   let uniform=buf(d,"Igor point parameters",ub,wgpu::BufferUsages::UNIFORM|wgpu::BufferUsages::COPY_DST);
-  let pixels=buf(d,"Igor point depth owner Hi-Z",pb,wgpu::BufferUsages::STORAGE);
+  let pixels=buf(d,"Igor point depth owner Hi-Z spacing",pb,wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_DST);
   let image=tex(d,w,h,wgpu::TextureFormat::Rgba8Unorm);
   let depth=tex(d,w,h,wgpu::TextureFormat::R32Float);
   let uniform_binding=||wgpu::BindingResource::Buffer(wgpu::BufferBinding{buffer:&uniform,offset:0,size:wgpu::BufferSize::new(size_of::<Params>() as u64)});
@@ -244,7 +250,7 @@ impl PointRenderer{
    wgpu::BindGroupEntry{binding:1,resource:wgpu::BindingResource::TextureView(&depth)},
    wgpu::BindGroupEntry{binding:2,resource:uniform_binding()},
   ]});
-  self.targets=Some(Targets{width:w,height:h,radius:r,job_capacity:jb,uniform_capacity:ub,jobs,uniform,binds,present});
+  self.targets=Some(Targets{width:w,height:h,radius:r,job_capacity:jb,uniform_capacity:ub,jobs,uniform,pixels,binds,present});
   Ok(())
  }
  fn pipeline(&mut self,d:&wgpu::Device,key:PipelineKey){
@@ -338,12 +344,15 @@ impl PointRenderer{
      let bend=(wind_dir*sway+side*((phase*1.21+across).sin()*0.35))*(wind_strength*gust*fade);
      [bend.x,bend.z,time*2.2+along+across,flutter*leaf_fade]
     }else{[0.0;4]};
-    candidates.push(Candidate{model,translation,rotation,scale,lo,hi,near,motion,visible});
+    // Quantized planetary-space center and model, independent of floating
+    // origin and per-frame sorting. Distinct placements are metres apart.
+    let key=[(phase_pos.x*100.0).round() as i64,(phase_pos.y*100.0).round() as i64,(phase_pos.z*100.0).round() as i64,model as i64];
+    candidates.push(Candidate{key,model,translation,rotation,scale,lo,hi,near,motion,visible});
    }
   }
    candidates
   }).into_iter().flatten().collect();
-  candidates.sort_unstable_by(|a,b|a.near.total_cmp(&b.near));
+  candidates.sort_unstable_by(|a,b|a.near.total_cmp(&b.near).then_with(||a.key.cmp(&b.key)));
   // Owner encoding uses 16 instance bits and 7 model bits. Never alias IDs.
   candidates.truncate(65535);
   let cull_ms=cull_start.elapsed().as_secs_f32()*1000.0;
@@ -362,11 +371,24 @@ impl PointRenderer{
    let weight=if t.near<16.0{4}else if t.near<48.0{2}else{1};
    Request{counts:&m.counts,desired,weight}
   }).collect();
-  let allocation=point_budget::allocate(&requests,budget);
+  let mut allocation=point_budget::allocate(&requests,budget);
+  self.frame_number=self.frame_number.wrapping_add(1);
+  let frame_number=self.frame_number;
+  let history=&mut self.lod_history;
+  // Delayed upgrades eliminate oscillation without exceeding the hard cap.
+  // If pressure forces a downgrade, apply immediately; reuse freed quota for
+  // a previous finer level when it still fits. Do not retain offscreen jobs.
+  let mut previous:Vec<_>=visible_ids.iter().map(|&id|history.get(&candidates[id].key).copied()).collect();
+  let (lod_changes,lod_held)=point_budget::stabilize(&requests,budget,&mut allocation,&mut previous,frame_number);
+  for (&id,state) in visible_ids.iter().zip(previous){
+   if let Some(state)=state{history.insert(candidates[id].key,state);}else{history.remove(&candidates[id].key);}
+  }
+  if frame_number%60==0{history.retain(|_,v|frame_number.saturating_sub(v.last_seen)<=120);}
   let mut work=PointWork{index_mode:self.index_mode,workers:planner_workers(),cull_ms,
    requested:allocation.requested,minimum:allocation.minimum,selected:allocation.selected,
-   sample_budget:budget,degraded:allocation.degraded,omitted:allocation.omitted,..Default::default()};
+   sample_budget:budget,degraded:allocation.degraded,omitted:allocation.omitted,lod_changes,lod_held,max_radius:self.radius,..Default::default()};
   let mut plans=vec![None;candidates.len()];
+  let mut spacings=vec![0.0f32;candidates.len()];
   let mut load=0u64;
   for (&id,level) in visible_ids.iter().zip(allocation.levels){
    let Some(level)=level else{continue;};
@@ -377,6 +399,8 @@ impl PointRenderer{
    work.lods[level.min(31)]+=1;
    // Full LOD counts are exact, unlike per-block stride estimates.
    plans[id]=Some((level,1u32,band));
+   // Model-local sample spacing scaled to the selected LOD and world instance.
+   spacings[id]=m.spacing*t.scale*(m.counts[0] as f32/m.counts[level].max(1) as f32).sqrt();
    load+=m.levels[level].iter().map(|&p|u64::from(self.pages[p].n)).sum::<u64>();
   }
   // Adaptive seed follows the allocated workload, not unconstrained demand.
@@ -475,8 +499,9 @@ impl PointRenderer{
   let target=self.targets.as_ref().unwrap();
   let clip=cam.clip_from_local*(cam.origin+cam.forward).extend(1.0);
   let jitter=[clip.x/clip.w*w as f32*0.5,-clip.y/clip.w*h as f32*0.5];
-  let p=Params{origin:cam.origin.extend(0.0).to_array(),forward:cam.forward.extend(0.0).to_array(),right:cam.right.extend(0.0).to_array(),up:cam.up.extend(1.0).to_array(),screen:[w as f32,h as f32,focal,env("IGOR_SMOOTH_STRENGTH",0.85f32).clamp(0.0,1.0)],flags:[0,1,self.radius,0],wind:[wind_dir.x,wind_dir.z,0.0,0.0],sun:sun.extend(shadow_on as u32 as f32).to_array(),shadow0:centers[0].extend(spans[0]).to_array(),shadow1:centers[1].extend(spans[1]).to_array(),lighting:[lighting as u32 as f32,ao as u32 as f32,0.0,if self.procedural{4.0}else{0.0}],atmosphere:[cam.exposure_scale,0.0,jitter[0],jitter[1]],clip:cam.clip_from_local.to_cols_array_2d()};
+  let p=Params{origin:cam.origin.extend(0.0).to_array(),forward:cam.forward.extend(0.0).to_array(),right:cam.right.extend(0.0).to_array(),up:cam.up.extend(1.0).to_array(),screen:[w as f32,h as f32,focal,env("IGOR_SMOOTH_STRENGTH",0.85f32).clamp(0.0,1.0)],flags:[0,1,self.radius,self.base_radius],wind:[wind_dir.x,wind_dir.z,0.0,0.0],sun:sun.extend(shadow_on as u32 as f32).to_array(),shadow0:centers[0].extend(spans[0]).to_array(),shadow1:centers[1].extend(spans[1]).to_array(),lighting:[lighting as u32 as f32,ao as u32 as f32,0.0,if self.procedural{4.0}else{0.0}],atmosphere:[cam.exposure_scale,0.0,jitter[0],jitter[1]],clip:cam.clip_from_local.to_cols_array_2d()};
   if !jobs.is_empty(){q.write_buffer(&target.jobs,0,bytemuck::cast_slice(&jobs));}
+  if !spacings.is_empty(){q.write_buffer(&target.pixels,pixel_bytes(w,h,self.radius)-SPACING_BYTES,bytemuck::cast_slice(&spacings));}
   let mut uniforms=vec![0u8;self.stride as usize*(n+1)];
   uniforms[..size_of::<Params>()].copy_from_slice(bytemuck::bytes_of(&p));
   for (i,b) in batches.iter().chain(shadow_batches.iter()).enumerate(){let mut bparams=p;bparams.flags[0]=b.start;bparams.flags[1]=if work.seed_blocks>0{2}else{1};if b.seed{bparams.flags[1]|=4;}let offset=(i+1)*self.stride as usize;uniforms[offset..offset+size_of::<Params>()].copy_from_slice(bytemuck::bytes_of(&bparams));}

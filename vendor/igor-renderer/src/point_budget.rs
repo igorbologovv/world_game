@@ -75,6 +75,59 @@ pub(super) fn allocate(requests:&[Request<'_>],budget:u64)->Allocation{
  out
 }
 
+/// Per-placement state, independent of the frame-local owner ID.
+#[derive(Clone,Copy,Debug)]
+pub(super) struct History{
+ pub level:usize,
+ pub pending:usize,
+ pub streak:u8,
+ pub last_seen:u64,
+}
+/// Stabilize allocation while preserving the original hard budget. A new
+/// finer level must be requested for six consecutive frames. Coarsening is
+/// immediate if needed to fit, but retain the previous level if slack allows.
+pub(super) fn stabilize(requests:&[Request<'_>],budget:u64,a:&mut Allocation,history:&mut [Option<History>],frame:u64)->(usize,usize){
+ let targets=a.levels.clone();
+ let mut held=0;let mut changed=0;
+ for ((r,level),prev) in requests.iter().zip(a.levels.iter_mut()).zip(history.iter_mut()){
+  let Some(target)=*level else{*prev=None;continue;};
+  let Some(old)=*prev else{continue;};
+  if old.level>=r.counts.len()||old.last_seen.saturating_add(1)!=frame{*prev=None;continue;}
+  if target<old.level{
+   let streak=if old.pending==target{old.streak.saturating_add(1)}else{1};
+   if streak<6{
+    let keep=old.level;
+    a.selected-=count(r,target)-count(r,keep);
+    *level=Some(keep);held+=1;
+   }
+  }
+ }
+ // Reuse slack left by delayed upgrades to avoid unnecessary downgrades.
+ // Never violate budget and never reinsert omitted trees.
+ for ((r,level),prev) in requests.iter().zip(a.levels.iter_mut()).zip(history.iter()){
+  let (Some(target),Some(old))=(*level,*prev) else{continue;};
+  if old.level<target&&old.level>=r.desired&&target-old.level==1{
+   let cost=count(r,old.level)-count(r,target);
+   if budget==0||cost<=budget.saturating_sub(a.selected){
+    a.selected+=cost;*level=Some(old.level);held+=1;
+   }
+  }
+ }
+ for (((level,target),prev),r) in a.levels.iter().zip(targets).zip(history.iter_mut()).zip(requests){
+  let (Some(level),Some(target))=(*level,target) else{*prev=None;continue;};
+  let old=*prev;
+  if old.is_some_and(|o|o.level!=level){changed+=1;}
+  let streak=if target<level{
+   old.filter(|o|o.pending==target).map_or(1,|o|o.streak.saturating_add(1))
+  }else{0};
+  debug_assert!(level<r.counts.len());
+  *prev=Some(History{level,pending:target,streak,last_seen:frame});
+ }
+ a.degraded=requests.iter().zip(&a.levels).filter(|(r,l)|l.is_some_and(|l|l>r.desired)).count();
+ debug_assert!(budget==0||a.selected<=budget);
+ (changed,held)
+}
+
 #[cfg(test)]
 mod tests{
  use super::*;
@@ -104,6 +157,27 @@ mod tests{
   let dense=[60_000_000,30_000_000,15_000_000,7_500_000,1_000_000,1000,250];
   let r:Vec<_>=(0..13500).map(|i|if i<8{Request{counts:&dense,desired:0,weight:4}}else{req(i%5,1)}).collect();
   let a=allocate(&r,20_000_000);check(&a,&r,20_000_000);assert_eq!(a.omitted,0);
+ }
+ #[test]fn alternating_upgrades_do_not_flicker(){
+  let r=[req(0,1)];let mut h=[None];
+  let mut a=allocate(&r,400);stabilize(&r,400,&mut a,&mut h,1);
+  assert_eq!(a.levels,vec![Some(2)]);
+  for frame in 2..20{
+   let cap=if frame%2==0{800}else{400};
+   let mut a=allocate(&r,cap);stabilize(&r,cap,&mut a,&mut h,frame);
+   assert_eq!(a.levels,vec![Some(2)]);check(&a,&r,cap);
+  }
+  for frame in 20..26{
+   let mut a=allocate(&r,800);stabilize(&r,800,&mut a,&mut h,frame);
+   check(&a,&r,800);
+   if frame==25{assert_eq!(a.levels,vec![Some(1)]);}
+  }
+ }
+ #[test]fn sudden_pressure_keeps_hard_cap(){
+  let r=[req(0,4),req(0,1)];let mut h=[None,None];
+  let mut a=allocate(&r,3200);stabilize(&r,3200,&mut a,&mut h,1);
+  let mut a=allocate(&r,400);stabilize(&r,400,&mut a,&mut h,2);check(&a,&r,400);
+  assert_eq!(a.omitted,0);
  }
  #[test]fn exact_minimum_and_empty(){
   let r=[req(0,4),req(0,1)];let a=allocate(&r,200);assert_eq!(a.levels,vec![Some(4),Some(4)]);check(&a,&r,200);

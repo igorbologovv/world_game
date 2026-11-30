@@ -100,3 +100,23 @@ Adaptive seed uses the actual allocated block workload. F8 reports requested
 samples, selected/budget, minimum coverage, degraded/omitted trees and shadow
 samples. Run the point_budget tests and compare fixed-camera screenshots
 with IGOR_POINT_BUDGET=0, 20000000 and 40000000.
+
+## Stable budget LOD and adaptive coverage
+A stable placement key uses centimeter-quantized planetary-space tree center
+and model ID, independent of floating origin and frame-local sorting. A finer
+LOD must be requested for six consecutive frames before changing; a necessary
+coarsening is immediate to honor the hard cap, but a one-step previous finer
+LOD is retained when spare budget permits. History expires after 120 frames
+and is not reused after a visibility gap. This is hysteresis, not temporal
+reprojection or cross-fading. F8 reports changes and held transitions.
+Each selected tree uploads world-space sample spacing (base spacing scaled by
+sqrt(base count / LOD count) and instance scale). Resolve projects that spacing
+at each measured sample depth and uses a bounded circular radius (0.85 times
+projected spacing, at least IGOR_SPLAT_RADIUS and at most IGOR_ADAPTIVE_SPLAT_MAX,
+default 3 pixels). Both resolve paths use the same rule, and Hi-Z expands its
+occlusion test by the maximum radius. No synthetic centers feed the depth/owner
+passes. The shared tile caches the radius to avoid repeated storage lookups.
+No extra point budget, geometry or shadow changes. Compare stationary and
+moving cameras, 60M budget, adaptive max 1 vs 3; larger footprints can blur fine
+silhouettes or increase resolve cost. Unit tests cover alternating requests and
+sudden pressure. Visual stability and performance require GPU testing.
