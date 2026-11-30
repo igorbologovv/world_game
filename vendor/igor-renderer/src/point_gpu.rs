@@ -127,7 +127,7 @@ pub struct PointRenderer{
  dirs:Vec<Vec3>,index_mode:u32,adaptive:bool,work:PointWork,
  receiver:crate::shadow_receiver::Receiver,
 }
-fn native_view()->bool{env("IGOR_NATIVE_VIEW",1u32)!=0&&env("IGOR_POINT_FOREST",1u32)!=0}
+fn native_view()->bool{std::env::var("IGOR_NATIVE_VIEW").as_deref()==Ok("1")&&env("IGOR_POINT_FOREST",1u32)!=0}
 const COMPOSITE:&str=r#"
 struct Params { eye_near:vec4<f32>,forward:vec4<f32>,right:vec4<f32>,up:vec4<f32>,screen:vec4<f32>,flags:vec4<u32>,wind:vec4<f32>,sun:vec4<f32>,shadow0:vec4<f32>,shadow1:vec4<f32>,lighting:vec4<f32>,atmosphere:vec4<f32>,viewport:vec4<f32> }
 @group(0) @binding(0) var rgb:texture_2d<f32>;

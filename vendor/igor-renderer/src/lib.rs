@@ -8,6 +8,8 @@ mod procedural_points;
 mod directional_index;
 mod shadow_receiver;
 mod point_gpu;
+/// Procedural point ocean for caller-owned color and depth attachments.
+pub mod ocean;
 pub use point_gpu::{PointRenderer,PointRegion,PointView,PointWork};
 mod scene_canopy;
 mod shadow;

@@ -7707,6 +7707,7 @@ name = "world-water"
 version = "0.1.0"
 dependencies = [
  "bevy",
+ "igor_renderer",
  "image",
  "world-core",
 ]

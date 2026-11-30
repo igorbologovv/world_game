@@ -126,9 +126,6 @@ fn terrain_material_sweep() {
                 render_frame(&mut app);
             }
             assert_material_pipeline(&app, "shaders/spherical.wesl");
-            if site.name == "coastline" {
-                assert_material_pipeline(&app, "shaders/ocean.wesl");
-            }
             if matches!(site.name, "river-bank" | "lake-shore" | "wet-lowland") {
                 assert_material_pipeline(&app, "shaders/river_water.wesl");
             }

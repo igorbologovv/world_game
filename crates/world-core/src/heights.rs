@@ -283,6 +283,12 @@ impl SurfaceHeights {
         })
     }
 
+    /// Whether the ocean coverage mask reaches this radial direction.
+    /// This also includes dry coastline texels bordering connected ocean.
+    pub fn ocean_near_direction(&self, direction: DVec3) -> bool {
+        face_uv(direction).is_some_and(|(face, uv)| self.ocean_near(face, uv))
+    }
+
     fn lake_level(&self, direction: DVec3, face: usize, uv: DVec2) -> Option<f64> {
         self.inland.lake_level(face, uv).or_else(|| {
             if uv.min(DVec2::ONE - uv).min_element() > 0.000_002 {

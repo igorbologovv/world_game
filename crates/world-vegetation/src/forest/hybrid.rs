@@ -27,7 +27,7 @@ use bevy::{
 use igor_renderer::{
     Effects, Model, ModelDimensions, Models, PipelineKey, Region, Stats, Tree, PointRenderer, PointRegion, PointView,
 };
-use world_core::runtime::{GridCell, ReferenceFrames, WorldAssets, WorldCamera};
+use world_core::runtime::{GridCell, OpaquePointRendering, ReferenceFrames, WorldAssets, WorldCamera};
 
 use super::{
     generate_tree, library, packed_models,
@@ -43,7 +43,7 @@ use super::{
 struct IgorNative3d;
 
 fn native_view()->bool {
-    std::env::var("IGOR_NATIVE_VIEW").as_deref()!=Ok("0")
+    std::env::var("IGOR_NATIVE_VIEW").as_deref()==Ok("1")
         && std::env::var("IGOR_POINT_FOREST").as_deref()!=Ok("0")
 }
 fn select_native_camera(
@@ -93,6 +93,7 @@ pub(super) fn install(app: &mut App) {
                 Core3d,
                 draw_forest
                     .in_set(Core3dSystems::MainPass)
+                    .in_set(OpaquePointRendering)
                     // Bevy composites the atmosphere from the shared depth after opaques.
                     .after(main_opaque_pass_3d)
                     .before(main_transparent_pass_3d),

@@ -134,6 +134,10 @@ pub struct WorldMovement;
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, SystemSet)]
 pub struct CameraMotion;
 
+/// Opaque point rendering that updates scene color and depth before ocean optics.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, SystemSet)]
+pub struct OpaquePointRendering;
+
 /// Installs the floating origin and publishes shared planetary data in `WorldReady`.
 ///
 /// Disable Bevy's default `TransformPlugin` when using this plugin.
