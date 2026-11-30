@@ -72,6 +72,7 @@ pub struct PointRenderer{
  pipelines:HashMap<PipelineKey,wgpu::RenderPipeline>,compute:Vec<wgpu::ComputePipeline>,
  targets:Option<Targets>,stride:u64,static_bytes:u64,budget:u64,radius:u32,
  dirs:Vec<Vec3>,index_mode:u32,adaptive:bool,work:PointWork,
+ receiver:crate::shadow_receiver::Receiver,
 }
 const COMPOSITE:&str=r#"
 struct Params { origin:vec4<f32>,forward:vec4<f32>,right:vec4<f32>,up:vec4<f32>,screen:vec4<f32>,flags:vec4<u32>,wind:vec4<f32>,sun:vec4<f32>,shadow0:vec4<f32>,shadow1:vec4<f32>,lighting:vec4<f32>,atmosphere:vec4<f32>,clip:mat4x4<f32> }
@@ -169,7 +170,7 @@ impl PointRenderer{
   let composite_pl=d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor{label:None,bind_group_layouts:&[Some(&composite_layout)],immediate_size:0});
   let composite_shader=d.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("Igor point depth composite"),source:wgpu::ShaderSource::Wgsl(COMPOSITE.into())});
   let stride=(size_of::<Params>() as u64).div_ceil(u64::from(limits.min_uniform_buffer_offset_alignment).max(1))*u64::from(limits.min_uniform_buffer_offset_alignment).max(1);
-  Ok(Self{pages,templates,palettes,sun_depth,materials,atlas,atlas_sampler,alpha_masks,procedural,submitted:[0;128],dirs,index_mode,adaptive:false,work:PointWork::default(),layout,composite_layout,composite_pl,composite_shader,pipelines:HashMap::new(),compute,targets:None,stride,static_bytes,budget,radius:env("IGOR_SPLAT_RADIUS",1u32).min(12)})
+  Ok(Self{pages,templates,palettes,sun_depth,materials,atlas,atlas_sampler,alpha_masks,procedural,submitted:[0;128],dirs,index_mode,adaptive:false,work:PointWork::default(),receiver:crate::shadow_receiver::Receiver::new(d),layout,composite_layout,composite_pl,composite_shader,pipelines:HashMap::new(),compute,targets:None,stride,static_bytes,budget,radius:env("IGOR_SPLAT_RADIUS",1u32).min(12)})
  }
  fn ensure_targets(&mut self,d:&wgpu::Device,w:u32,h:u32,jobs:u64,uniforms:u64)->Result<(),Error>{
   let r=self.radius;
@@ -221,6 +222,7 @@ impl PointRenderer{
   let plan_start=std::time::Instant::now();
   self.work=PointWork{index_mode:self.index_mode,..Default::default()};
   self.submitted.fill(0);
+  self.receiver.disable();
   let Some(first)=regions.first() else{return Ok(Stats::default());};
   let cam=first.camera;let w=cam.width;let h=cam.height;
   let focal=h as f32*0.5/cam.tan_half_fov[1];
@@ -435,6 +437,9 @@ impl PointRenderer{
   drop(stage);
   work.dispatches=dispatches;
   self.work=work;
+  if shadow_on && work.shadow_kept>0 {
+   self.receiver.set_frame(cam.clip_from_local.inverse(),p.sun,p.shadow0,p.shadow1,[w as f32,h as f32]);
+  }
   Ok(stats)
  }
  /// Selected camera-pass instances by model, before GPU block and pixel culling.
@@ -442,6 +447,15 @@ impl PointRenderer{
  pub fn submitted_models(&self)->&[usize;128]{&self.submitted}
  /// Active procedural mode, 4 for shared recipes or 0 for packed points.
  pub fn procedural_mode(&self)->u32{if self.procedural{4}else{0}}
+ /// Build a receiver bind group for the host's opaque depth. The depth
+ /// must have TEXTURE_BINDING usage and must not be attached during this pass.
+ pub fn prepare_shadow_receiver(&mut self,d:&wgpu::Device,q:&wgpu::Queue,key:PipelineKey,depth:&wgpu::Texture,offset:[f32;2])->bool{
+  self.receiver.prepare(d,q,key,depth,&self.sun_depth,offset)
+ }
+ /// Apply point-caster shadows to previously rendered opaque surfaces.
+ pub fn draw_shadow_receiver(&self,pass:&mut wgpu::RenderPass<'_>,key:PipelineKey){
+  self.receiver.draw(pass,key);
+ }
  /// Composite measured point coverage into the host's reverse-Z color/depth attachments.
  pub fn draw(&self,pass:&mut wgpu::RenderPass<'_>,key:PipelineKey){
   if let Some(target)=&self.targets{

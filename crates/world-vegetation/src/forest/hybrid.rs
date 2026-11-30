@@ -7,7 +7,7 @@ use std::{
 
 use bevy::{
     camera::{Exposure, MainPassResolutionOverride, Viewport},
-    core_pipeline::{core_3d::main_opaque_pass_3d, schedule::Core3d, Core3dSystems},
+    core_pipeline::{core_3d::{main_opaque_pass_3d, main_transparent_pass_3d}, schedule::Core3d, Core3dSystems},
     math::{DQuat, DVec3},
     prelude::*,
     render::{
@@ -44,7 +44,8 @@ pub(super) fn install(app: &mut App) {
                 draw_forest
                     .in_set(Core3dSystems::MainPass)
                     // Bevy composites the atmosphere from the shared depth after opaques.
-                    .before(main_opaque_pass_3d),
+                    .after(main_opaque_pass_3d)
+                    .before(main_transparent_pass_3d),
             );
         app.init_resource::<ModelLoading>()
             .add_systems(Startup, request_models)
@@ -455,6 +456,24 @@ fn draw_forest(
                     }
                     *frame.stats.1.lock().unwrap()=summary;
                     let recorder=ctx.diagnostic_recorder();
+                    let diagnostics=recorder.as_deref();
+                    let offset=viewport.as_ref().map_or([0.0,0.0],|v|v.physical_position.as_vec2().to_array());
+                    if point.prepare_shadow_receiver(gpu,&queue,key,depth.texture(),offset){
+                        let mut pass=ctx.command_encoder().begin_render_pass(&RenderPassDescriptor{
+                            label:Some("igor_ground_shadows"),
+                            color_attachments:&[Some(color.get_color_attachment())],
+                            depth_stencil_attachment:None,
+                            ..default()
+                        });
+                        if let Some(viewport)=&viewport{
+                            let pos=viewport.physical_position.as_vec2();
+                            let size=viewport.physical_size.as_vec2();
+                            pass.set_viewport(pos.x,pos.y,size.x,size.y,viewport.depth.start,viewport.depth.end);
+                        }
+                        let timer=diagnostics.pass_span(&mut pass,"igor_ground_shadows");
+                        point.draw_shadow_receiver(&mut pass,key);
+                        timer.end(&mut pass);
+                    }
                     let mut pass=ctx.command_encoder().begin_render_pass(&RenderPassDescriptor{
                         label:Some("igor_packed_point_forest"),
                         color_attachments:&[Some(color.get_color_attachment())],

@@ -56,3 +56,16 @@ GPU measurements are available only when supported by the host device; the CPU
 plan time is not GPU time. Compare stationary same-camera runs with shadows on,
 identical point counts, pixel step and resolution. No performance gain asserted
 until measured. Run cargo check and vendor tests before GPU validation.
+
+## Opaque shadow receiver
+The point forest now executes after host opaque geometry and before transparency.
+The camera depth texture is sampleable. The receiver reconstructs the local point
+frame from reverse-Z depth and the inverse jittered camera matrix, then samples
+the existing two point shadow cascades. It darkens opaque color before the forest
+is composited with depth, so trees keep their own lighting and are not darkened
+twice. This is a screen-space opaque receiver, not native Bevy directional-light
+shadow integration; transparent water is not a receiver. It also affects opaque
+meshes and attenuates their combined lighting approximately. IGOR_GROUND_SHADOWS=0
+provides a matched baseline; IGOR_GROUND_SHADOW_STRENGTH defaults to 0.65.
+The GPU diagnostic label is igor_ground_shadows. Verify with a fixed sun/camera,
+shadows on/off, MSAA on/off, terrain contact, and floating origin crossing.

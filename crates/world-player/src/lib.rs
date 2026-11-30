@@ -8,7 +8,7 @@ mod trip;
 use bevy::{
     camera::Exposure, core_pipeline::tonemapping::Tonemapping,
     light::AtmosphereEnvironmentMapLight, pbr::AtmosphereSettings, post_process::bloom::Bloom,
-    prelude::*, transform::TransformSystems,
+    prelude::*, render::render_resource::TextureUsages, transform::TransformSystems,
 };
 use big_space::prelude::FloatingOrigin;
 use camera::{camera_controller, DebugCameraController};
@@ -95,7 +95,10 @@ fn spawn(
     root.spawn(
         &mut commands,
         (
-            Camera3d::default(),
+            Camera3d {
+                depth_texture_usages: (TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING).into(),
+                ..default()
+            },
             // Physical sky, aerial perspective and sky-derived image-based lighting.
             AtmosphereSettings::default(),
             AtmosphereEnvironmentMapLight::default(),
