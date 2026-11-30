@@ -2,7 +2,7 @@
 use bevy::{math::DVec3, prelude::*};
 use world_core::{planet::RADIUS, SurfaceHeights};
 
-use super::{library, tree_height, tree_site, ForestClearing, Random, Species};
+use super::{library, tree_site, ForestClearing, Random, Species};
 
 pub(super) const PATCH_METERS: f64 = 145.0;
 const ANGLE: f64 = PATCH_METERS / RADIUS;
@@ -28,8 +28,8 @@ pub(super) struct Site {
 }
 
 impl Site {
-    pub fn height(self) -> f32 {
-        tree_height(self.species, self.variant as u64) * self.scale
+    pub fn source_scale(self, dimensions: igor_renderer::ModelDimensions) -> f32 {
+        self.scale * dimensions.source_scale
     }
 
     pub fn rotation(self) -> Quat {

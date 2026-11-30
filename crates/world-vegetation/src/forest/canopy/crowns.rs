@@ -10,7 +10,7 @@ use bevy::{
 
 use crate::forest::{placement::Site, Species};
 
-use super::half_width;
+use super::crown_radius;
 
 const SIDE: usize = 1024;
 const MIP_TEXELS: usize = (SIDE * SIDE * 4 - 1) / 3;
@@ -49,10 +49,16 @@ impl CrownRaster {
         }
     }
 
-    pub(super) fn add(&mut self, site: Site, square: DVec2, orientation: Vec2) {
+    pub(super) fn add(
+        &mut self,
+        site: Site,
+        dimensions: igor_renderer::ModelDimensions,
+        square: DVec2,
+        orientation: Vec2,
+    ) {
         let center = (square.as_vec2() * 0.5 + 0.5) * SIDE as f32 - 0.5;
-        let height = site.height();
-        let radius = half_width(site.species, site.variant) * height * self.pixels_per_meter;
+        let height = dimensions.height * site.scale;
+        let radius = crown_radius(site, dimensions) * self.pixels_per_meter;
         let reach = Vec2::splat(radius * 1.28 + 0.65);
         let lo = (center - reach).ceil().as_ivec2().max(IVec2::ZERO);
         let hi = (center + reach)
@@ -167,6 +173,10 @@ mod tests {
     #[test]
     fn a_crown_has_varied_relief_and_a_non_circular_footprint() {
         let mut raster = CrownRaster::new(512.0);
+        let dimensions = igor_renderer::ModelDimensions::measure_positions([
+            [-11.0, 0.0, -11.0],
+            [11.0, 25.82, 11.0],
+        ]).unwrap();
         raster.add(
             Site {
                 position: DVec3::Y,
@@ -175,13 +185,14 @@ mod tests {
                 scale: 1.0,
                 yaw: 0.0,
             },
+            dimensions,
             DVec2::ZERO,
             Vec2::X,
         );
         let pixel = |x, y| raster.pixels[(SIDE / 2 + y) * SIDE + SIDE / 2 + x];
         assert_eq!(pixel(0, 0)[0], 255);
-        assert!(pixel(0, 0)[1] > pixel(8, 0)[1]);
-        assert!(pixel(17, 0)[0] > pixel(0, 17)[0]);
-        assert_eq!(pixel(32, 0), [0; 4]);
+        assert!(pixel(0, 0)[1] > pixel(5, 0)[1]);
+        assert!(pixel(10, 0)[0] > pixel(0, 10)[0]);
+        assert_eq!(pixel(20, 0), [0; 4]);
     }
 }

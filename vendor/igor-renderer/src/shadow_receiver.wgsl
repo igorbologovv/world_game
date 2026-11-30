@@ -37,7 +37,8 @@ fn blocked(s:vec3<f32>,k:u32)->f32{
  return hits/weight;
 }
 @fragment fn fs(@builtin(position) pos:vec4<f32>)->@location(0) vec4<f32>{
- let depth=textureLoad(scene_depth,vec2<i32>(pos.xy),0);
+ let viewport_depth=textureLoad(scene_depth,vec2<i32>(pos.xy),0);
+ let depth=(viewport_depth-p.settings.y)*p.settings.z;
  if depth<=0.0{discard;}
  let uv=(pos.xy-p.viewport.xy)/p.viewport.zw;
  let ndc=vec4<f32>(uv*vec2<f32>(2.0,-2.0)+vec2<f32>(-1.0,1.0),depth,1.0);

@@ -1,6 +1,7 @@
 //! Bridges canonical world placements and Bevy's 3D pass to Igor_renderer.
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
+    io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -24,7 +25,7 @@ use bevy::{
     tasks::{block_on, poll_once, AsyncComputeTaskPool, Task},
 };
 use igor_renderer::{
-    Effects, Model, Models, PipelineKey, Region, RegionDraw, Renderer, Stats, Tree, PointRenderer, PointRegion,
+    Effects, Model, ModelDimensions, Models, PipelineKey, Region, Stats, Tree, PointRenderer, PointRegion, PointView,
 };
 use world_core::runtime::{GridCell, ReferenceFrames, WorldAssets, WorldCamera};
 
@@ -112,7 +113,46 @@ pub(super) struct ModelLoading {
 pub(super) struct ForestModels {
     gpu: Models,
     families: [Vec<Model>; Species::ALL.len()],
+    pub dimensions: Arc<TreeDimensions>,
     effects: Effects,
+}
+
+pub(super) struct TreeDimensions([Vec<ModelDimensions>; Species::ALL.len()]);
+
+impl TreeDimensions {
+    pub fn at(&self, site: Site) -> ModelDimensions {
+        self.0[site.species as usize][site.variant]
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &ModelDimensions> {
+        self.0.iter().flatten()
+    }
+
+    pub fn measure(root: &Path) -> io::Result<Self> {
+        let mut families = std::array::from_fn(|_| Vec::new());
+        for species in Species::ALL {
+            let family = &mut families[species as usize];
+            for variant in 0..species.variants() {
+                if let Some(path) = tree_asset(root, species, variant) {
+                    match ModelDimensions::measure_glb(&path) {
+                        Ok(dimensions) => {
+                            family.push(dimensions);
+                            continue;
+                        }
+                        Err(error) if library::asset(species, variant).is_some() => {
+                            return Err(io::Error::other(format!("{}: {error}", path.display())));
+                        }
+                        Err(_) => {}
+                    }
+                }
+                let (wood, leaves) = generate_tree(species, variant as u64);
+                let dimensions = ModelDimensions::measure_positions(wood.positions.into_iter().chain(leaves.positions))
+                    .map_err(|error| io::Error::other(error.to_string()))?;
+                family.push(dimensions);
+            }
+        }
+        Ok(Self(families))
+    }
 }
 
 fn request_models(mut loading: ResMut<ModelLoading>, assets: Res<WorldAssets>) {
@@ -180,9 +220,13 @@ fn load_models(root: &Path) -> ForestModels {
         family
     });
     info!("Igor forest model templates are ready: {} stock, {} library", Species::ALL.into_iter().map(Species::stock_variants).sum::<usize>(), library::ASSETS.len());
+    let dimensions = TreeDimensions(std::array::from_fn(|i| {
+        families[i].iter().map(|model| model.dimensions()).collect()
+    }));
     ForestModels {
         gpu,
         families,
+        dimensions: Arc::new(dimensions),
         effects: Effects::default(),
     }
 }
@@ -262,13 +306,13 @@ impl RenderChunk {
     ) -> igor_renderer::Camera {
         let inverse = self.rotation.inverse();
         let origin = (inverse * (frame.eye - self.origin)).as_vec3();
-        let rotation = inverse.as_quat() * view.world_from_view.rotation();
-        let view_from_local = Mat4::from_rotation_translation(rotation, origin).inverse();
+        let rotation = (inverse * view.world_from_view.rotation().as_dquat()).normalize();
+        let view_from_local = Mat4::from_rotation_translation(rotation.as_quat(), origin).inverse();
         igor_renderer::Camera {
             origin: origin.to_array().into(),
-            forward: (rotation * Vec3::NEG_Z).to_array().into(),
-            right: (rotation * Vec3::X).to_array().into(),
-            up: (rotation * Vec3::Y).to_array().into(),
+            forward: (rotation * DVec3::NEG_Z).as_vec3().to_array().into(),
+            right: (rotation * DVec3::X).as_vec3().to_array().into(),
+            up: (rotation * DVec3::Y).as_vec3().to_array().into(),
             width: size.x,
             height: size.y,
             clip_from_local: igor_renderer::glam::Mat4::from_cols_array_2d(
@@ -342,7 +386,6 @@ impl ForestRenderStats {
 struct ForestFrame {
     camera: Option<Entity>,
     eye: DVec3,
-    elapsed: f32,
     time: f32,
     band: Vec2,
     sun: Option<Vec3>,
@@ -373,7 +416,6 @@ fn extract(
     };
     frame.camera = Some(render_entity);
     frame.eye = grid.grid_position_double(cell, transform);
-    frame.elapsed = time.delta_secs();
     frame.time = time.elapsed_secs();
     frame.band = settings.forest_band();
     frame.sun = sun_direction(&lights);
@@ -383,10 +425,8 @@ fn extract(
 
 #[derive(Default)]
 struct DrawState {
-    renderer: Option<Renderer>,
     point: Option<PointRenderer>,
     point_failed: bool,
-    draws: HashMap<PatchKey, (Arc<RenderChunk>, RegionDraw)>,
 }
 
 fn draw_forest(
@@ -413,17 +453,15 @@ fn draw_forest(
     let size = viewport
         .as_ref()
         .map_or(view.viewport.zw(), |v| v.physical_size);
+    let viewport_origin = viewport
+        .as_ref()
+        .map_or(view.viewport.xy(), |v| v.physical_position);
+    let depth_range = viewport.as_ref().map_or([0.0, 1.0], |v| [v.depth.start, v.depth.end]);
     if size.min_element() == 0 {
         return;
     }
 
     let state = &mut *state;
-    state.draws.retain(|key, (loaded, _)| {
-        frame
-            .chunks
-            .get(key)
-            .is_some_and(|chunk| Arc::ptr_eq(chunk, loaded))
-    });
     let Some(models) = &frame.models else {
         *frame.stats.1.lock().unwrap() = PointSummary { mode: "Loading models", ..Default::default() };
         return;
@@ -437,22 +475,7 @@ fn draw_forest(
     }
     // Igor's authored lighting is calibrated at the world camera's original EV100.
     let exposure_scale = if native_view(){1.0}else{camera.exposure / (Exposure { ev100: 13.0 }).exposure()};
-    let visible: Vec<_> = frame
-        .chunks
-        .iter()
-        .filter_map(|(&key, chunk)| {
-            let camera = chunk.camera(&frame, view, clip, size, exposure_scale);
-            if chunk.region.visible(camera, frame.band.y) {
-                Some((key, chunk, camera))
-            } else {
-                if let Some((_, draw)) = state.draws.get_mut(&key) {
-                    draw.hide();
-                }
-                None
-            }
-        })
-        .collect();
-    if visible.is_empty() {
+    if frame.chunks.is_empty() {
         *frame.stats.1.lock().unwrap() = PointSummary { mode: "No visible regions", ..Default::default() };
         *frame.stats.0.lock().unwrap() = Stats::default();
         return;
@@ -465,14 +488,19 @@ fn draw_forest(
     // In point mode a failure must never silently replace the forest with mesh geometry.
     let point_requested = std::env::var("IGOR_POINT_FOREST").ok()
         .and_then(|value| value.parse::<u32>().ok()).unwrap_or(1) != 0;
-    *frame.stats.1.lock().unwrap() = PointSummary { mode: if point_requested { "Point unavailable" } else { "Mesh baseline" }, ..Default::default() };
-    if point_requested && !models.gpu.point_enabled() {
+    if !point_requested {
+        *frame.stats.1.lock().unwrap() = PointSummary { mode: "Points disabled", ..Default::default() };
+        *frame.stats.0.lock().unwrap() = Stats::default();
+        return;
+    }
+    *frame.stats.1.lock().unwrap() = PointSummary { mode: "Point unavailable", ..Default::default() };
+    if !models.gpu.point_enabled() {
         if !state.point_failed { error!("Igor point forest models unavailable; no mesh fallback"); }
         state.point_failed = true;
         *frame.stats.0.lock().unwrap() = Stats::default();
         return;
     }
-    if point_requested && !state.point_failed {
+    if !state.point_failed {
         if state.point.is_none() {
             match PointRenderer::new(gpu, &queue, &models.gpu) {
                 Ok(point) => state.point=Some(point),
@@ -480,18 +508,25 @@ fn draw_forest(
             }
         }
         if let Some(point)=state.point.as_mut() {
-            // Anchor the shared point view in the nearest visible chunk, but
-            // include off-camera resident chunks for sun-space casters.
-            let first=visible.iter().min_by(|a,b|a.2.origin.length_squared().total_cmp(&b.2.origin.length_squared())).unwrap();
-            let mut regions=vec![PointRegion{region:&first.1.region,camera:first.2,anchor:first.1.origin.to_array(),rotation:first.1.rotation.to_array()}];
+            // Choose the reference axes independently of frustum culling.
+            // The point planner applies the viewport and includes sun-space casters.
+            let (&first_key,first)=frame.chunks.iter().min_by(|(_,a),(_,b)|{
+                frame.eye.distance_squared(a.origin).total_cmp(&frame.eye.distance_squared(b.origin))
+            }).unwrap();
+            let point_view=PointView{
+                camera:first.camera(&frame,view,clip,size,exposure_scale),
+                eye:frame.eye.to_array(),
+                clip_from_view:igor_renderer::glam::Mat4::from_cols_array_2d(&clip.to_cols_array_2d()),
+                viewport_origin:viewport_origin.to_array(),
+            };
+            let mut regions=vec![PointRegion{region:&first.region,anchor:first.origin.to_array(),rotation:first.rotation.to_array()}];
             for (chunk_key,chunk) in &frame.chunks{
-                if *chunk_key==first.0{continue;}
-                let camera=chunk.camera(&frame,view,clip,size,exposure_scale);
-                regions.push(PointRegion{region:&chunk.region,camera,anchor:chunk.origin.to_array(),rotation:chunk.rotation.to_array()});
+                if *chunk_key==first_key{continue;}
+                regions.push(PointRegion{region:&chunk.region,anchor:chunk.origin.to_array(),rotation:chunk.rotation.to_array()});
             }
             let recorder=ctx.diagnostic_recorder();
             let diagnostics=recorder.as_deref();
-            match point.prepare(gpu,&queue,ctx.command_encoder(),key,&regions,frame.time,|encoder,name,commands|{
+            match point.prepare(gpu,&queue,ctx.command_encoder(),key,&regions,point_view,frame.time,|encoder,name,commands|{
                 let timer=diagnostics.time_span(encoder,name);
                 commands(encoder);
                 timer.end(encoder);
@@ -509,8 +544,8 @@ fn draw_forest(
                     *frame.stats.1.lock().unwrap()=summary;
                     let recorder=ctx.diagnostic_recorder();
                     let diagnostics=recorder.as_deref();
-                    let offset=viewport.as_ref().map_or([0.0,0.0],|v|v.physical_position.as_vec2().to_array());
-                    if !native_view()&&point.prepare_shadow_receiver(gpu,&queue,key,depth.texture(),offset){
+                    let offset=viewport_origin.as_vec2().to_array();
+                    if !native_view()&&point.prepare_shadow_receiver(gpu,&queue,key,depth.texture(),offset,depth_range){
                         let mut pass=ctx.command_encoder().begin_render_pass(&RenderPassDescriptor{
                             label:Some("igor_ground_shadows"),
                             color_attachments:&[Some(color.get_color_attachment())],
@@ -548,77 +583,5 @@ fn draw_forest(
         }
         if state.point_failed {state.point=None;}
     }
-    if point_requested {
-        *frame.stats.0.lock().unwrap() = Stats::default();
-        return;
-    }
-    let renderer = state
-        .renderer
-        .get_or_insert_with(|| Renderer::new(gpu, &queue, &models.gpu));
-    let key = PipelineKey {
-        color: color.main_texture_format(),
-        depth: depth.texture().format(),
-        samples: msaa.samples(),
-    };
-    renderer.prepare_pipeline(gpu, key);
-
-    let mut stats = Stats::default();
-    for (key, chunk, camera) in &visible {
-        let (_, draw) = state.draws.entry(*key).or_insert_with(|| {
-            (
-                Arc::clone(chunk),
-                renderer.add_region(gpu, &queue, &chunk.region),
-            )
-        });
-        let region = draw.prepare(
-            &queue,
-            &models.gpu,
-            &chunk.region,
-            *camera,
-            msaa.samples(),
-            frame.elapsed,
-            frame.time,
-        );
-        for (total, count) in stats.levels.iter_mut().zip(region.levels) {
-            *total += count;
-        }
-        for (total, count) in stats.transitions.iter_mut().zip(region.transitions) {
-            *total += count;
-        }
-        stats.triangles += region.triangles;
-    }
-    *frame.stats.0.lock().unwrap() = stats;
-    if stats.triangles == 0 {
-        return;
-    }
-
-    let draws: Vec<_> = visible
-        .iter()
-        .map(|(key, _, _)| &state.draws[key].1)
-        .collect();
-    let recorder = ctx.diagnostic_recorder();
-    let diagnostics = recorder.as_deref();
-    let mut pass = ctx
-        .command_encoder()
-        .begin_render_pass(&RenderPassDescriptor {
-            label: Some("igor_hybrid_forest"),
-            color_attachments: &[Some(color.get_color_attachment())],
-            depth_stencil_attachment: Some(depth.get_attachment(StoreOp::Store)),
-            ..default()
-        });
-    if let Some(viewport) = viewport {
-        let pos = viewport.physical_position.as_vec2();
-        let size = viewport.physical_size.as_vec2();
-        pass.set_viewport(
-            pos.x,
-            pos.y,
-            size.x,
-            size.y,
-            viewport.depth.start,
-            viewport.depth.end,
-        );
-    }
-    let timer = diagnostics.pass_span(&mut pass, "igor_hybrid_forest");
-    renderer.draw(&mut pass, key, &draws);
-    timer.end(&mut pass);
+    *frame.stats.0.lock().unwrap() = Stats::default();
 }

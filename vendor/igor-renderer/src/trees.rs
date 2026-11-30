@@ -2,7 +2,46 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use std::{error::Error, path::Path};
 
-use crate::tree_texture::{TextureAtlas, TextureRect};
+use crate::{
+    Bounds, ModelDimensions,
+    tree_texture::{TextureAtlas, TextureRect},
+};
+
+pub(crate) fn measure_glb(path: &Path) -> Result<ModelDimensions, Box<dyn Error>> {
+    let gltf = gltf::Gltf::open(path)?;
+    let blob = gltf.blob.as_deref().ok_or("missing GLB geometry buffer")?;
+    let scene = gltf.default_scene().or_else(|| gltf.scenes().next()).ok_or("missing tree scene")?;
+    let mut bounds = Bounds::empty();
+    for node in scene.nodes() {
+        measure_node(node, Mat4::IDENTITY, blob, &mut bounds)?;
+    }
+    ModelDimensions::from_bounds(bounds.lo, bounds.hi)
+}
+
+fn measure_node(
+    node: gltf::Node<'_>,
+    parent: Mat4,
+    blob: &[u8],
+    bounds: &mut Bounds,
+) -> Result<(), Box<dyn Error>> {
+    let transform = parent * Mat4::from_cols_array_2d(&node.transform().matrix());
+    if let Some(mesh) = node.mesh() {
+        for primitive in mesh.primitives() {
+            let reader = primitive.reader(|buffer| match buffer.source() {
+                gltf::buffer::Source::Bin => Some(blob),
+                _ => None,
+            });
+            let positions = reader.read_positions().ok_or("missing tree positions")?;
+            for position in positions {
+                bounds.add(transform.transform_point3(Vec3::from_array(position)));
+            }
+        }
+    }
+    for child in node.children() {
+        measure_node(child, transform, blob, bounds)?;
+    }
+    Ok(())
+}
 
 /// Fine-cell-local disk center and radius, with a reference to its material
 /// coordinates. Packing uses 0.244 mm position and 0.015 mm radius increments.
@@ -245,12 +284,8 @@ impl TreeGeometry {
             hi = hi.max(v.pos);
         }
 
-        if !lo.is_finite() || !hi.is_finite() || lo == hi {
-            return Err("empty tree geometry".into());
-        }
-
         // Preserve proportions and make room for every disk inside its owner cell.
-        let scale = (15.52 / (hi - lo).max_element()).min(1.0);
+        let scale = ModelDimensions::from_bounds(lo, hi)?.source_scale;
         let center = (lo + hi) * 0.5;
         let root = Vec3::new(center.x, lo.y, center.z);
         // Keep the original indexed GLB geometry, with the same coordinate

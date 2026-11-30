@@ -239,7 +239,7 @@ fn load_proc(path:&Path,count:usize,materials:usize)->Result<Source,Error>{
  if counts.is_empty(){return Err("empty PROC4 cache".into());}
  for (i,&n) in counts.iter().enumerate(){
   if n!=expected||(expected<=256&&i+1!=counts.len()){return Err("invalid PROC4 LOD sequence".into());}
-  if expected>256{expected=expected.div_ceil(2);}
+  if expected>256{expected=expected.div_ceil(4);}
  }
  if counts.last().copied().unwrap_or(usize::MAX)>256||remaining!=8{return Err("incomplete PROC4 cache".into());}
  let checksum=r.hash;
@@ -359,7 +359,7 @@ mod tests{
    }
    Ok(())
   }).unwrap();
-  assert_eq!(counts,vec![1025,513,257,129]);assert_eq!(totals,counts);
+  assert_eq!(counts,vec![1025,257,65]);assert_eq!(totals,counts);
  }
  #[test]fn proc_cache_round_trip_and_corruption(){
   let mut geo=TreeGeometry::default();

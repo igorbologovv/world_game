@@ -37,11 +37,14 @@ impl Receiver {
   self.frame=Some(Params{inverse_clip:inverse_clip.to_cols_array_2d(),sun,near,far,
    viewport:[0.,0.,size[0],size[1]],settings:[crate::env("IGOR_GROUND_SHADOW_STRENGTH",0.65f32).clamp(0.,1.),0.,0.,0.]});
  }
- pub fn prepare(&mut self,d:&wgpu::Device,q:&wgpu::Queue,key:PipelineKey,depth:&wgpu::Texture,shadow:&wgpu::Buffer,offset:[f32;2])->bool{
+ pub fn prepare(&mut self,d:&wgpu::Device,q:&wgpu::Queue,key:PipelineKey,depth:&wgpu::Texture,shadow:&wgpu::Buffer,offset:[f32;2],depth_range:[f32;2])->bool{
   self.bind=None;
   let Some(mut p)=self.frame else{return false;};
   if crate::env("IGOR_GROUND_SHADOWS",1u32)==0||p.settings[0]<=0.0||!depth.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING){return false;}
+  let depth_span=depth_range[1]-depth_range[0];
+  if depth_span<=0.0{return false;}
   p.viewport[0]=offset[0];p.viewport[1]=offset[1];
+  p.settings[1]=depth_range[0];p.settings[2]=depth_span.recip();
   q.write_buffer(&self.uniform,0,bytemuck::bytes_of(&p));
   let pipeline=self.pipelines.entry(key).or_insert_with(||{
    let f=wgpu::ShaderStages::FRAGMENT;

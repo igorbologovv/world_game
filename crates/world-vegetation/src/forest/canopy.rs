@@ -24,6 +24,7 @@ use world_core::{
 };
 
 use super::{
+    hybrid::{ModelLoading, TreeDimensions},
     lod::VegetationSettings,
     placement::{NodeKey, PatchKey, Site, PATCH_METERS},
     streaming::{self, ForestStream},
@@ -43,6 +44,7 @@ const MAX_JOBS: usize = 3;
 struct AtlasStream {
     construction_revision: u64,
     renderer: bool,
+    globe_started: bool,
     jobs: [Option<Task<Layer>>; LAYERS],
     centers: [Option<DVec3>; CANOPY_CASCADES],
 }
@@ -111,9 +113,6 @@ pub(super) fn install(app: &mut App) {
 fn create(
     mut commands: Commands,
     mut images: ResMut<Assets<Image>>,
-    heights: Res<SurfaceHeights>,
-    assets: Res<WorldAssets>,
-    stream: Res<AtlasStream>,
 ) {
     let mut image = Image::new(
         Extent3d {
@@ -132,9 +131,6 @@ fn create(
     });
     image.sampler = ImageSampler::linear();
     let globe = globe::Globe::new(&mut images);
-    if stream.renderer {
-        globe.start(&assets, &heights);
-    }
     commands.insert_resource(ForestCanopy {
         atlas: images.add(image),
         globe: globe.image.clone(),
@@ -151,6 +147,9 @@ fn stream(
     settings: Res<VegetationSettings>,
     clearing: Option<Res<ForestClearing>>,
     forest: Res<ForestStream>,
+    models: Option<Res<ModelLoading>>,
+    assets: Res<WorldAssets>,
+    globe: Res<globe::Globe>,
     mut stream: ResMut<AtlasStream>,
     mut canopy: ResMut<ForestCanopy>,
     mut images: ResMut<Assets<Image>>,
@@ -186,6 +185,13 @@ fn stream(
     });
     if canopy.layout.clearing != clearing_uniform {
         canopy.layout.clearing = clearing_uniform;
+    }
+    let Some(models) = models.as_ref().and_then(|loading| loading.models.as_ref()) else {
+        return;
+    };
+    if stream.renderer && !stream.globe_started {
+        globe.start(&assets, &heights, Arc::clone(&models.dimensions));
+        stream.globe_started = true;
     }
     for index in 0..LAYERS {
         let weight = canopy.layout.cascades[index].center.w;
@@ -244,15 +250,16 @@ fn stream(
         }
         let frame = Frame::new(up, width);
         let heights = heights.clone();
+        let dimensions = Arc::clone(&models.dimensions);
         let cached = (index == 0).then(|| forest.cached_sites());
         stream.jobs[index] = Some(pool.spawn(async move {
             let (bytes, crowns) = match cached {
                 Some(cached) => {
                     let mut raster = CrownRaster::new(frame.half_width);
-                    let bytes = fine_layer(frame, &heights, clearing, cached, Some(&mut raster));
+                    let bytes = fine_layer(frame, &heights, &dimensions, clearing, cached, Some(&mut raster));
                     (bytes, Some(raster.finish()))
                 }
-                None => (coarse_local(frame, &heights, clearing), None),
+                None => (coarse_local(frame, &heights, &dimensions, clearing), None),
             };
             Layer {
                 bytes,
@@ -269,13 +276,13 @@ fn stream(
 
 // The estimated crown width describes the crown span of its actual species and variant.
 // Area-weighted RGB gives wider trees proportionally more influence on canopy color.
-fn crown(site: Site) -> Vec4 {
+fn crown(site: Site, dimensions: igor_renderer::ModelDimensions) -> Vec4 {
     let (area, albedo) =
         if let Some(index) = crate::forest::library::index(site.species, site.variant) {
             let asset = &crate::forest::library::ASSETS[index];
             // The terrain shader stacks two layers of coverage at zenith.
             // The measured projection already includes the full crown depth.
-            let area = crate::forest::library::ZENITH_AREAS[index] * site.scale * site.scale
+            let area = crate::forest::library::ZENITH_AREAS[index] * site.source_scale(dimensions).powi(2)
                 / bake::ZENITH_LAYER_COUNT;
             // The terrain shader applies aggregate self-shadowing. Calibrate its
             // diffuse response against the lit stand at the handoff.
@@ -284,7 +291,7 @@ fn crown(site: Site) -> Vec4 {
                 Vec3::from_array(asset.color) * bake::AUTHORED_COLOR_RESPONSE,
             )
         } else {
-            let radius = half_width(site.species, site.variant) * site.height();
+            let radius = crown_radius(site, dimensions);
             (
                 std::f32::consts::PI * radius * radius,
                 Vec3::from_array(site.species.colors().1),
@@ -312,6 +319,7 @@ fn encode(sample: Vec4) -> [u8; 4] {
 fn fine_layer(
     frame: Frame,
     heights: &SurfaceHeights,
+    dimensions: &TreeDimensions,
     clearing: Option<ForestClearing>,
     cached: HashMap<PatchKey, Arc<[Site]>>,
     mut crowns: Option<&mut CrownRaster>,
@@ -333,16 +341,17 @@ fn fine_layer(
             }
             let mut add = |site: Site| {
                 let square = frame.project(site.position.normalize());
+                let dimensions = dimensions.at(site);
                 if let Some(raster) = crowns.as_deref_mut() {
                     let axis = site.rotation() * Vec3::X;
                     let orientation = Vec2::new(axis.dot(east), axis.dot(north)).normalize();
-                    raster.add(site, square, orientation);
+                    raster.add(site, dimensions, square, orientation);
                 }
                 let xy = (square * 0.5 + 0.5) * f64::from(CANOPY_SIDE) - 0.5;
                 let low = xy.floor();
                 let blend = xy - low;
                 let low = low.as_ivec2();
-                let value = crown(site);
+                let value = crown(site, dimensions);
                 for (offset, weight) in [
                     (IVec2::ZERO, (1.0 - blend.x) * (1.0 - blend.y)),
                     (IVec2::X, blend.x * (1.0 - blend.y)),
@@ -371,15 +380,17 @@ fn fine_layer(
 fn coarse_local(
     frame: Frame,
     heights: &SurfaceHeights,
+    dimensions: &TreeDimensions,
     clearing: Option<ForestClearing>,
 ) -> Vec<u8> {
-    raster_coarse(heights, clearing, frame.meters_per_texel(), |pixel| {
+    raster_coarse(heights, dimensions, clearing, frame.meters_per_texel(), |pixel| {
         frame.direction((pixel + 0.5) * (2.0 / f64::from(CANOPY_SIDE)) - 1.0)
     })
 }
 
 fn raster_coarse(
     heights: &SurfaceHeights,
+    dimensions: &TreeDimensions,
     clearing: Option<ForestClearing>,
     texel_meters: f64,
     direction: impl Fn(DVec2) -> DVec3,
@@ -405,7 +416,7 @@ fn raster_coarse(
                     let area = patch.area().max(1.0) as f32;
                     let crowns = patch
                         .sample_sites(heights, clearing, stride)
-                        .map(crown)
+                        .map(|site| crown(site, dimensions.at(site)))
                         .sum::<Vec4>();
                     // Match the global cubemap baker: accumulate raw crown area
                     // before applying the nonlinear occupancy transfer function.
@@ -435,24 +446,26 @@ mod tests {
 
     #[test]
     fn near_canopy_uses_canonical_crowns_and_respects_clearings() {
-        let heights = SurfaceHeights::load(Path::new(concat!(
+        let assets = Path::new(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../assets"
-        )));
+        ));
+        let heights = SurfaceHeights::load(assets);
+        let dimensions = TreeDimensions::measure(&assets.join("models")).unwrap();
         let up = terrain_aligned_direction(world_regions::PALM_COAST_REGION.spawn.direction);
         let frame = Frame::new(up, 220.0);
-        let coverage = fine_layer(frame, &heights, None, HashMap::new(), None);
+        let coverage = fine_layer(frame, &heights, &dimensions, None, HashMap::new(), None);
         assert!(coverage.chunks_exact(4).any(|pixel| pixel[3] > 24));
         let mut raster = CrownRaster::new(frame.half_width);
         assert_eq!(
             coverage,
-            fine_layer(frame, &heights, None, HashMap::new(), Some(&mut raster))
+            fine_layer(frame, &heights, &dimensions, None, HashMap::new(), Some(&mut raster))
         );
         let clearing = ForestClearing {
             direction: up,
             radius: 400.0,
         };
-        let cleared = fine_layer(frame, &heights, Some(clearing), HashMap::new(), None);
+        let cleared = fine_layer(frame, &heights, &dimensions, Some(clearing), HashMap::new(), None);
         assert!(cleared.iter().all(|&value| value == 0));
 
         let patch = NodeKey::around(up, 1_200.0)
@@ -477,7 +490,13 @@ mod tests {
     }
 }
 
-pub(super) fn half_width(species: Species, variant: usize) -> f32 {
+fn crown_radius(site: Site, dimensions: igor_renderer::ModelDimensions) -> f32 {
+    half_width(site.species, site.variant)
+        * super::tree_height(site.species, site.variant as u64)
+        * site.source_scale(dimensions)
+}
+
+fn half_width(species: Species, variant: usize) -> f32 {
     if let Some(entry) = super::library::asset(species, variant) {
         return entry.width;
     }

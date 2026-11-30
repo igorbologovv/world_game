@@ -6,10 +6,9 @@ mod packed_points;
 mod packed_cache;
 mod procedural_points;
 mod directional_index;
-mod point_budget;
 mod shadow_receiver;
 mod point_gpu;
-pub use point_gpu::{PointRenderer,PointRegion,PointWork};
+pub use point_gpu::{PointRenderer,PointRegion,PointView,PointWork};
 mod scene_canopy;
 mod shadow;
 mod tree_texture;
@@ -69,6 +68,51 @@ pub struct Model {
 impl Model {
     /// Stable model index within its owning collection.
     pub fn id(self) -> usize { self.index }
+
+    /// Dimensions after model normalization, before per-instance variation.
+    pub fn dimensions(self) -> ModelDimensions {
+        ModelDimensions {
+            source_scale: self.scale,
+            height: self.bounds.hi.y - self.bounds.lo.y,
+        }
+    }
+}
+
+/// Uniform V4 normalization and resulting height for a tree template.
+#[derive(Clone, Copy)]
+pub struct ModelDimensions {
+    /// Multiplier for source-space lengths measured from the root.
+    pub source_scale: f32,
+    /// Root-to-top height in normalized model space, in meters.
+    pub height: f32,
+}
+
+impl ModelDimensions {
+    fn from_bounds(lo: Vec3, hi: Vec3) -> Result<Self, Box<dyn Error>> {
+        if !lo.is_finite() || !hi.is_finite() || lo == hi {
+            return Err("empty tree geometry".into());
+        }
+        let extent = hi - lo;
+        let source_scale = (15.52 / extent.max_element()).min(1.0);
+        Ok(Self {
+            source_scale,
+            height: extent.y * source_scale,
+        })
+    }
+
+    /// Measure a GLB using its scene node transforms, without decoding textures.
+    pub fn measure_glb(path: &Path) -> Result<Self, Box<dyn Error>> {
+        trees::measure_glb(path)
+    }
+
+    /// Measure procedural geometry in model space before normalization.
+    pub fn measure_positions(positions: impl IntoIterator<Item = [f32; 3]>) -> Result<Self, Box<dyn Error>> {
+        let mut bounds = Bounds::empty();
+        for position in positions {
+            bounds.add(Vec3::from_array(position));
+        }
+        Self::from_bounds(bounds.lo, bounds.hi)
+    }
 }
 
 impl Models {
@@ -192,7 +236,7 @@ pub struct Tree {
     pub root: Vec3,
     /// Rotation around the local up axis in radians.
     pub yaw: f32,
-    /// Scale relative to the original source asset dimensions.
+    /// Uniform instance variation applied to the normalized model.
     pub scale: f32,
 }
 
@@ -248,9 +292,7 @@ impl Region {
         let mut placed = Vec::with_capacity(trees.len());
         let mut bounds = Bounds::empty();
         for tree in trees {
-            // Invert only Igor's normalization of the source asset so world-client
-            // retains its authored tree scale and roots.
-            let scale = tree.scale / tree.model.scale;
+            let scale = tree.scale;
             let (s, c) = tree.yaw.sin_cos();
             let mut instance = Instance {
                 translation: Vec3::ZERO.extend(scale).to_array(),

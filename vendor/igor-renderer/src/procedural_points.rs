@@ -154,7 +154,7 @@ pub(crate) fn build(geo:&TreeGeometry,model:usize,count:usize,max_words:usize,ma
   if !blocks.is_empty(){level_blocks+=blocks.len();level_bytes+=words.len()*4+blocks.len()*32;upload(level,&words,&blocks,&colors)?;}
   println!("procedural model {model} LOD {level}: {total} points / {level_blocks} blocks, {:.1} points/block, {:.1} segments/block, {:.2} MiB",total as f64/level_blocks.max(1) as f64,level_segments as f64/level_blocks.max(1) as f64,level_bytes as f64/1048576.0);
   if total<=256{break;}
-  quotas=decimate(&quotas,total.div_ceil(2));level+=1;
+  quotas=decimate(&quotas,total.div_ceil(4));level+=1;
  }
  println!("procedural model {model}: {} recipes, estimated area {area:.3}, virtual LOD counts {counts:?}",rs.len());
  Ok((spacing,counts))
