@@ -88,17 +88,15 @@ impl PointRenderer{
  pub fn new(d:&wgpu::Device,models:&Models)->Result<Self,Error>{
   let limits=d.limits();
   if limits.max_storage_buffers_per_shader_stage<6||limits.max_storage_textures_per_shader_stage<2||limits.max_compute_invocations_per_workgroup<128||limits.max_compute_workgroup_size_x<128||limits.max_compute_workgroups_per_dimension<packed_cache::MAX_BLOCKS as u32||(limits.max_storage_buffer_binding_size as u64)<(packed_cache::MAX_POINTS as u64*4).max(SHADOW_BYTES){return Err("device limits too small for packed point forest".into());}
-  if models.point_paths.len()>128||!models.point_enabled(){return Err("packed model collection unavailable or exceeds owner encoding".into());}
+  if models.point_sources.len()>128||!models.point_enabled(){return Err("packed model collection unavailable or exceeds owner encoding".into());}
   let budget=env("IGOR_GPU_BUDGET_MIB",4096u64).saturating_mul(1048576);
-  let estimated=models.point_count as u64*models.point_paths.len() as u64*4;
-  if estimated>budget{return Err("full-density model points alone exceed IGOR_GPU_BUDGET_MIB; lower IGOR_DENSE_POINTS".into());}
-  // Preflight the actual serialized payload before allocating model buffers.
-  let disk_bytes=models.point_paths.iter().try_fold(0u64,|total,path|std::fs::metadata(path).map(|m|total.saturating_add(m.len())))?;
-  if disk_bytes.saturating_add(SHADOW_BYTES)>budget{return Err("packed cache exceeds GPU budget; lower IGOR_DENSE_POINTS".into());}
-  let mut pages=Vec::new();let mut templates=Vec::new();let mut colors=Vec::<u32>::new();let mut static_bytes=SHADOW_BYTES+models.point_paths.len() as u64*1024;
-  for (id,path) in models.point_paths.iter().enumerate(){
+  // Preflight serialized or transient page bytes, not a uniform per-model density.
+  let model_bytes=models.point_sources.iter().try_fold(0u64,|total,source|source.bytes().map(|n|total.saturating_add(n)))?;
+  if model_bytes.saturating_add(SHADOW_BYTES)>budget{return Err("packed models exceed GPU budget; lower IGOR_DENSE_POINTS or IGOR_LIBRARY_DENSE_POINTS".into());}
+  let mut pages=Vec::new();let mut templates=Vec::new();let mut colors=Vec::<u32>::new();let mut static_bytes=SHADOW_BYTES+models.point_sources.len() as u64*1024;
+  for (id,source) in models.point_sources.iter().enumerate(){
    let mut levels=Vec::<Vec<usize>>::new();
-   let (spacing,counts)=packed_cache::load(path,models.point_count,packed_cache::MAX_POINTS,packed_cache::MAX_BLOCKS,|level,pts,blocks,pal|{
+   let (spacing,counts)=source.upload(|level,pts,blocks,pal|{
     let bytes=pts.len() as u64*4+blocks.len() as u64*32;
     if static_bytes+bytes>budget{return Err("point pages exceed budget".into());}
     if colors.len()==id*256{colors.extend_from_slice(pal);}

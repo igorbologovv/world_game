@@ -4,6 +4,48 @@ use glam::Vec3;
 use bytemuck::Zeroable;
 use std::{fs::{self,File},io::{self,Read,Write,BufReader,BufWriter},path::{Path,PathBuf},hash::{Hash,Hasher},collections::hash_map::DefaultHasher,time::{SystemTime,UNIX_EPOCH}};
 type Error=Box<dyn std::error::Error>;
+/// A packed model can be backed by the persistent stock cache or by transient
+/// pages sampled from the exact authored library geometry.
+pub(crate) enum Source {
+    Disk { path: PathBuf, count: usize },
+    Memory { spacing: f32, counts: Vec<usize>, pages: Vec<Page> },
+}
+pub(crate) struct Page {
+    level: usize,
+    points: Vec<u32>,
+    blocks: Vec<Block>,
+    palette: [u32; 256],
+}
+impl Source {
+    pub(crate) fn transient(geo: &TreeGeometry, model: usize, count: usize, lo: Vec3, hi: Vec3) -> Result<Self, Error> {
+        Self::from_cloud(dense_points::generate_stratified_from_geometry(geo, model, count, lo, hi)?)
+    }
+    fn from_cloud(cloud: dense_points::Cloud) -> Result<Self, Error> {
+        let spacing = cloud.spacing;
+        let mut pages = Vec::new();
+        let counts = crate::packed_points::build(cloud, MAX_POINTS, MAX_BLOCKS, |level, points, blocks, palette| {
+            pages.push(Page { level, points: points.to_vec(), blocks: blocks.to_vec(), palette: *palette });
+            Ok(())
+        })?;
+        Ok(Self::Memory { spacing, counts, pages })
+    }
+    pub(crate) fn bytes(&self) -> Result<u64, Error> {
+        match self {
+            Self::Disk { path, .. } => Ok(fs::metadata(path)?.len()),
+            Self::Memory { pages, .. } => Ok(pages.iter().map(|p| p.points.len() as u64 * 4 + p.blocks.len() as u64 * 32 + 1024).sum()),
+        }
+    }
+    pub(crate) fn upload(&self, mut upload: impl FnMut(usize, &[u32], &[Block], &[u32; 256]) -> Result<(), Error>) -> Result<(f32, Vec<usize>), Error> {
+        match self {
+            Self::Disk { path, count } => load(path, *count, MAX_POINTS, MAX_BLOCKS, upload),
+            Self::Memory { spacing, counts, pages } => {
+                for p in pages { upload(p.level, &p.points, &p.blocks, &p.palette)?; }
+                Ok((*spacing, counts.clone()))
+            }
+        }
+    }
+}
+
 const MAGIC:&[u8;8]=b"IGP00001";
 pub(crate) const MAX_POINTS:usize=1_048_576;
 pub(crate) const MAX_BLOCKS:usize=8192;
@@ -88,6 +130,22 @@ pub fn load(path:&Path,count:usize,max_points:usize,max_blocks:usize,mut upload:
 #[cfg(test)]
 mod tests{
  use super::*;
+ #[test]fn transient_pages_round_trip(){
+  use crate::dense_points::{Cloud, Point};
+  let cloud=Cloud{bins:vec![vec![Point{xy:1,z:2,color:0x336633};1025]],count:1025,center:Vec3::ZERO,height:1.0,spacing:0.01};
+  let source=Source::from_cloud(cloud).unwrap();
+  let mut seen=Vec::new();
+  let (spacing,counts)=source.upload(|level,pts,blocks,_|{
+   while seen.len()<=level{seen.push(0usize);}
+   seen[level]+=pts.len();
+   assert_eq!(blocks.iter().map(|b|(b.count&0x7fffffff) as usize).sum::<usize>(),pts.len());
+   Ok(())
+  }).unwrap();
+  assert_eq!(spacing,0.01);
+  assert_eq!(counts,vec![1025,257,65]);
+  assert_eq!(seen,counts);
+  assert!(source.bytes().unwrap()>1025*4);
+ }
  #[test]fn page_round_trip(){
   let path=std::env::temp_dir().join(format!("igor-cache-test-{}-{}.igp",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
   let mut f=File::create(&path).unwrap();

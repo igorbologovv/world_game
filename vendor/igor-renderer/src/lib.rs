@@ -50,7 +50,7 @@ pub struct Models {
     indices: Vec<u32>,
     shadow_templates: Vec<Vec<shadow::Point>>,
     point_count:usize,
-    point_paths:Vec<std::path::PathBuf>,
+    point_sources:Vec<packed_cache::Source>,
 }
 
 /// Handle to a model and the normalization applied by Igor's GLB loader.
@@ -83,36 +83,59 @@ impl Models {
                 }
                 requested
             }else{0},
-            point_paths:Vec::new(),
+            point_sources:Vec::new(),
         }
     }
 
     /// Load the original indexed mesh, material factors, and textures from a GLB.
     pub fn load(&mut self, path: &Path) -> Result<Model, Box<dyn Error>> {
         let scale = self.geometry.load_model(path)?;
-        self.finish_model(scale)
+        self.finish_model(scale, false)
+    }
+
+    /// Load the exact authored geometry, but keep its packed point pages in
+    /// memory instead of generating a persistent per-variant binary.
+    /// IGOR_LIBRARY_DENSE_POINTS controls library density independently.
+    pub fn load_transient_points(&mut self, path: &Path) -> Result<Model, Box<dyn Error>> {
+        let scale = self.geometry.load_model(path)?;
+        self.finish_model(scale, true)
     }
 
     /// Import procedural geometry using the same mesh LOD and shadow builders.
     pub fn add(&mut self, parts: Vec<MeshPart>) -> Result<Model, Box<dyn Error>> {
         let scale = self.geometry.add_mesh(parts)?;
-        self.finish_model(scale)
+        self.finish_model(scale, false)
     }
 
     /// Whether the packed point assets were successfully prepared.
-    pub fn point_enabled(&self)->bool{self.point_count!=0&&!self.point_paths.is_empty()&&self.point_paths.len()==self.draws.len()}
+    pub fn point_enabled(&self)->bool{self.point_count!=0&&!self.point_sources.is_empty()&&self.point_sources.len()==self.draws.len()}
 
-    fn finish_model(&mut self, scale: f32) -> Result<Model, Box<dyn Error>> {
+    fn finish_model(&mut self, scale: f32, transient: bool) -> Result<Model, Box<dyn Error>> {
         let geometry = &mut self.geometry;
         let mesh = geometry.mesh_models.pop().expect("the pending model");
-        let point_path=if self.point_count!=0{
-            let result=(||->Result<std::path::PathBuf,Box<dyn Error>>{
-                let path=packed_cache::model_path(geometry,self.point_count)?;
-                packed_cache::prepare(&path,geometry,self.draws.len(),self.point_count,packed_cache::MAX_POINTS,packed_cache::MAX_BLOCKS,mesh.lo,mesh.hi)?;
-                Ok(path)
+        let point_source = if self.point_count != 0 {
+            let result = (|| -> Result<packed_cache::Source, Box<dyn Error>> {
+                if transient {
+                    let count = env("IGOR_LIBRARY_DENSE_POINTS", self.point_count.min(1_000_000usize))
+                        .clamp(1, 100_000_000);
+                    packed_cache::Source::transient(geometry, self.draws.len(), count, mesh.lo, mesh.hi)
+                } else {
+                    let path = packed_cache::model_path(geometry, self.point_count)?;
+                    packed_cache::prepare(&path, geometry, self.draws.len(), self.point_count,
+                        packed_cache::MAX_POINTS, packed_cache::MAX_BLOCKS, mesh.lo, mesh.hi)?;
+                    Ok(packed_cache::Source::Disk { path, count: self.point_count })
+                }
             })();
-            match result{Ok(path)=>Some(path),Err(err)=>{eprintln!("Igor point cache unavailable: {err}; retaining hybrid fallback");self.point_count=0;self.point_paths.clear();None}}
-        }else{None};
+            match result {
+                Ok(source) => Some(source),
+                Err(err) => {
+                    eprintln!("Igor point model unavailable: {err}");
+                    self.point_count = 0;
+                    self.point_sources.clear();
+                    None
+                }
+            }
+        } else { None };
         let baked =
             scene_canopy::build_template(geometry, &mesh, self.model_count, &mut self.proxies)
                 .map(|(mid, template)| (mid, template, shadow::template(geometry)));
@@ -134,7 +157,7 @@ impl Models {
                 hi: mesh.hi,
             },
         };
-        if let Some(path)=point_path{self.point_paths.push(path);}
+        if let Some(source)=point_source{self.point_sources.push(source);}
         self.draws.push(start..end);
         self.mid.push(mid);
         self.templates.push(template);

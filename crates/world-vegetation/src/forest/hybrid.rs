@@ -101,11 +101,14 @@ fn load_models(root: &Path) -> ForestModels {
         let mut family = Vec::with_capacity(species.variants());
         for variant in 0..species.variants() {
             if let Some(path) = tree_asset(root, species, variant) {
-                match gpu.load(&path) {
+                let is_library = library::asset(species, variant).is_some();
+                let result = if is_library { gpu.load_transient_points(&path) } else { gpu.load(&path) };
+                match result {
                     Ok(model) => {
                         family.push(model);
                         continue;
                     }
+                    Err(err) if is_library => panic!("Missing or invalid authored tree {}: {err}", path.display()),
                     Err(err) => warn!("Igor forest asset {}: {err}", path.display()),
                 }
             }
@@ -391,11 +394,20 @@ fn draw_forest(
         depth: depth.texture().format(),
         samples: msaa.samples(),
     };
-    if models.gpu.point_enabled() && !state.point_failed {
+    // In point mode a failure must never silently replace the forest with mesh geometry.
+    let point_requested = std::env::var("IGOR_POINT_FOREST").ok()
+        .and_then(|value| value.parse::<u32>().ok()).unwrap_or(1) != 0;
+    if point_requested && !models.gpu.point_enabled() {
+        if !state.point_failed { error!("Igor point forest models unavailable; no mesh fallback"); }
+        state.point_failed = true;
+        *frame.stats.0.lock().unwrap() = Stats::default();
+        return;
+    }
+    if point_requested && !state.point_failed {
         if state.point.is_none() {
             match PointRenderer::new(gpu, &models.gpu) {
                 Ok(point) => state.point=Some(point),
-                Err(err) => {warn!("Igor packed forest unavailable: {err}; using hybrid fallback");state.point_failed=true;}
+                Err(err) => {warn!("Igor packed forest unavailable: {err}; mesh fallback disabled");state.point_failed=true;}
             }
         }
         if let Some(point)=state.point.as_mut() {
@@ -429,10 +441,14 @@ fn draw_forest(
                     timer.end(&mut pass);
                     return;
                 }
-                Err(err)=>{warn!("Igor packed point frame failed: {err}; using hybrid fallback");state.point_failed=true;}
+                Err(err)=>{warn!("Igor packed point frame failed: {err}; mesh fallback disabled");state.point_failed=true;}
             }
         }
         if state.point_failed {state.point=None;}
+    }
+    if point_requested {
+        *frame.stats.0.lock().unwrap() = Stats::default();
+        return;
     }
     let renderer = state
         .renderer
