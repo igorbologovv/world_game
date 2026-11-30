@@ -114,8 +114,8 @@ impl Params {
             .cross(wind)
             .normalize_or_zero();
         // Sum the individual variances A²/2. Four standard deviations give Hs ≈ 5 m.
-        let wavelengths: [f64; 8] = [155.0, 123.0, 92.0, 71.0, 50.0, 32.0, 16.0, 8.5];
-        let heights = [0.98, 0.88, 0.77, 0.68, 0.59, 0.43, 0.24, 0.13];
+        let wavelengths: [f64; 8] = [132.0, 97.0, 68.0, 46.0, 31.0, 19.0, 8.0, 3.8];
+        let heights = [1.12, 1.02, 0.86, 0.72, 0.55, 0.39, 0.20, 0.09];
         let headings: [f64; 8] = [-0.26, 0.14, 0.42, -0.55, 0.78, -0.88, 1.03, -1.11];
         let phases = [0.4, 3.2, 1.7, 5.2, 1.1, 4.4, 1.9, 3.1];
         let waves = std::array::from_fn(|i| {
@@ -160,8 +160,8 @@ impl Params {
             optics: [
                 view.exposure,
                 view.storm,
-                eye.dot(wind) as f32,
-                eye.dot(side) as f32,
+                eye.dot(wind).rem_euclid(4096.0) as f32,
+                eye.dot(side).rem_euclid(4096.0) as f32,
             ],
             sun: direction_and_w(view.sun, 0.0),
             wind: direction_and_w(wind.as_vec3().to_array(), 0.0),
@@ -571,7 +571,7 @@ impl OceanRenderer {
             // Density follows screen resolution, without storing a mesh or a point cloud.
             let angular = (focal * std::f32::consts::TAU * 1.25)
                 .ceil().clamp(2048.0, 8192.0) as u32;
-            let radial = (focal * 4.0).ceil().clamp(1024.0, 4096.0) as u32;
+            let radial = (focal * 3.0).ceil().clamp(1024.0, 4096.0) as u32;
             pass.dispatch_workgroups(angular.div_ceil(TILE), radial.div_ceil(TILE), 1);
             pass.set_pipeline(&compute.surface);
             pass.dispatch_workgroups(size[0].div_ceil(TILE), size[1].div_ceil(TILE), 1);

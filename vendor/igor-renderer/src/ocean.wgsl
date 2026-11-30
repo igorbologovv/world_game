@@ -31,8 +31,8 @@ struct Params {
 @group(0) @binding(9) var<storage, read_write> surface_samples: array<atomic<u32>>;
 
 const TAU: f32 = 6.28318530718;
-const WAVE_BOUND: f32 = 5.0;
-const GEOMETRY_END: f32 = 6.0;
+const WAVE_BOUND: f32 = 8.0;
+const GEOMETRY_END: f32 = 2.5;
 
 fn unit(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
     let length2 = dot(v, v);
@@ -151,12 +151,8 @@ fn seabed(relative: vec3<f32>, up: vec3<f32>) -> Bed {
     return broad;
 }
 
-// The wave field is defined in world space, independently of the camera grid.
-// Depth changes amplitude smoothly; never change the carrier phase using local slopes.
-struct Surface {
-    height: f32,
-    gradient: vec3<f32>,
-}
+// Spatially continuous swell groups. CPU supplies wrapped world coordinates
+// (period 4096 m); both modulation frequencies are integer multiples of it.
 fn pixel_angle() -> f32 {
     return 2.0 / (f32(p.viewport.y) * p.projection.y);
 }
@@ -164,52 +160,70 @@ fn smooth_derivative(x: f32, a: f32, b: f32) -> f32 {
     let t = clamp((x - a) / (b - a), 0.0, 1.0);
     return 6.0 * t * (1.0 - t) / (b - a);
 }
-fn waves(base: vec3<f32>, up: vec3<f32>, bed: Bed) -> Surface {
+fn group_phases(base: vec3<f32>) -> vec2<f32> {
+    let uv = p.optics.zw + vec2<f32>(dot(base, p.wind.xyz), dot(base, p.wave_side.xyz));
+    return vec2<f32>(
+        dot(uv, vec2<f32>(3.0, 11.0)) * (TAU / 4096.0),
+        dot(uv, vec2<f32>(7.0, -19.0)) * (TAU / 4096.0) + 1.9
+    );
+}
+fn group_amplitude(phases: vec2<f32>) -> f32 {
+    return 1.0 + 0.26 * cos(phases.x) + 0.17 * cos(phases.y);
+}
+fn group_gradient(phases: vec2<f32>, up: vec3<f32>) -> vec3<f32> {
+    let a = (3.0 * p.wind.xyz + 11.0 * p.wave_side.xyz) * (TAU / 4096.0);
+    let b = (7.0 * p.wind.xyz - 19.0 * p.wave_side.xyz) * (TAU / 4096.0);
+    let g = -0.26 * sin(phases.x) * a - 0.17 * sin(phases.y) * b;
+    return g - up * dot(g, up);
+}
+fn shallow_scale(depth: f32) -> f32 {
+    return 0.24 + 0.76 * smoothstep(0.0, 4.0, depth);
+}
+// Geometry needs height only. Do not compute derivatives for millions of
+// candidates that are discarded by the depth pass.
+fn wave_height(base: vec3<f32>, bed: Bed) -> f32 {
     let depth = max(-bed.height, 0.0);
-    // Even the shallow surf retains an incoming bore; the terrain depth
-    // test determines where the moving water actually reaches dry sand.
-    let scale = 0.18 + 0.82 * smoothstep(0.0, 5.0, depth);
-    let scale_gradient = -0.82 * bed.slope * smooth_derivative(depth, 0.0, 5.0);
     let footprint = length(base) * pixel_angle();
-    let band = 1.0 - smoothstep(2.5, GEOMETRY_END, footprint);
-    let tangent_distance = base - up * dot(base, up);
-    let band_gradient = -tangent_distance / max(length(base), 0.01)
-        * pixel_angle() * smooth_derivative(footprint, 2.5, GEOMETRY_END);
-    var result = Surface(0.0, vec3<f32>(0.0));
-    // Long waves only. Short waves belong to optical detail, not geometry.
+    let band = 1.0 - smoothstep(1.0, GEOMETRY_END, footprint);
+    var height = 0.0;
     for (var i = 0u; i < 6u; i++) {
         let w = p.waves[i];
-        let k = w.direction.w;
-        let phase = dot(base, w.direction.xyz) * k + w.phase.y;
-        let tangent = (w.direction.xyz - up * dot(w.direction.xyz, up)) * k;
-        let carrier = cos(phase);
-        let slope = -sin(phase);
-        let a = w.phase.x;
-        result.height += a * scale * band * carrier;
-        result.gradient += a * (scale * band * slope * tangent
-            + carrier * (scale_gradient * band + band_gradient * scale));
+        let phase = dot(base, w.direction.xyz) * w.direction.w + w.phase.y;
+        let c = cos(phase);
+        // Sharper crests and broader troughs without folding the surface.
+        height += w.phase.x * (c + 0.10 * (2.0 * c * c - 1.0));
     }
-    return result;
+    return height * shallow_scale(depth) * band * group_amplitude(group_phases(base));
 }
-// Optical normals retain the traveling wave spectrum even after distant
-// geometric displacement is faded. Filter each wavelength individually.
+// Shade only the winning point, with an individually filtered wave spectrum.
+// Keep far water optically animated even where its geometry becomes subpixel.
 fn optical_gradient(base: vec3<f32>, up: vec3<f32>, bed: Bed) -> vec3<f32> {
     let depth = max(-bed.height, 0.0);
-    let scale = 0.18 + 0.82 * smoothstep(0.0, 5.0, depth);
-    let scale_gradient = -0.82 * bed.slope * smooth_derivative(depth, 0.0, 5.0);
+    let scale = shallow_scale(depth);
+    let scale_gradient = -0.76 * bed.slope * smooth_derivative(depth, 0.0, 4.0);
     let footprint = max(length(base) * pixel_angle(), 0.025);
+    let phases = group_phases(base);
+    let envelope = group_amplitude(phases);
+    let envelope_gradient = group_gradient(phases, up);
     var gradient = vec3<f32>(0.0);
+    var carrier_sum = 0.0;
     for (var i = 0u; i < 8u; i++) {
         let w = p.waves[i];
         let k = w.direction.w;
+        let band = 1.0 - smoothstep(0.65, 2.0, k * footprint);
+        if band <= 0.0 { continue; }
         let phase = dot(base, w.direction.xyz) * k + w.phase.y;
         let tangent = (w.direction.xyz - up * dot(w.direction.xyz, up)) * k;
-        let band = 1.0 - smoothstep(0.65, 2.0, k * footprint);
-        let strength = select(1.0, 1.8, i >= 6u);
-        gradient += w.phase.x * band * strength
-            * (-sin(phase) * tangent * scale + cos(phase) * scale_gradient);
+        let c = cos(phase);
+        let s = sin(phase);
+        let harmonic = select(0.10, 0.0, i >= 6u);
+        let strength = select(1.0, 1.35, i >= 6u);
+        let a = w.phase.x * band * strength;
+        gradient += a * (-s - 4.0 * harmonic * s * c) * tangent;
+        carrier_sum += a * (c + harmonic * (2.0 * c * c - 1.0));
     }
-    return gradient;
+    return gradient * scale * envelope
+        + carrier_sum * (scale_gradient * envelope + envelope_gradient * scale);
 }
 
 fn mean_position(at: vec3<f32>) -> vec3<f32> {
@@ -270,9 +284,9 @@ fn generate_surface_points(
     let outward = radial(base);
     let bed = seabed(base, outward);
     if bed.ocean < 0.025 { return; }
-    let s = waves(base, outward, bed);
-    if s.height <= bed.height + 0.005 { return; }
-    let at = base + outward * s.height;
+    let displacement = wave_height(base, bed);
+    if displacement <= bed.height + 0.005 { return; }
+    let at = base + outward * displacement;
     let z = dot(at, p.forward.xyz);
     if z <= p.forward.w { return; }
     let projected = project(at, z);
@@ -394,16 +408,16 @@ fn generate_ocean(
         var color = vec3<f32>(0.0);
         // Reject interpolation crossing a crest silhouette or an unrelated
         // depth layer. Reconstructed depth must agree with the wave field.
-        if d > 0.0 {
+        // Direct samples were already tested against scene depth and seabed
+        // during generation. Only newly interpolated pixels need validation.
+        if missing && d > 0.0 {
             let at = primary * (p.forward.w / d);
             let base = mean_position(at);
-            let up = radial(base);
-            let bed = seabed(base, up);
-            let s = waves(base, up, bed);
-            let residual = abs(elevation(at) - s.height);
+            let bed = seabed(base, radial(base));
+            let residual = abs(elevation(at) - wave_height(base, bed));
             let tolerance = max(0.08, length(at) * pixel_angle() * 0.8);
             if bed.ocean < 0.025 || p.forward.w / d >= opaque_z
-                || (missing && (residual > tolerance || elevation(at) <= bed.height + 0.005)) { d = 0.0; }
+                || residual > tolerance || elevation(at) <= bed.height + 0.005 { d = 0.0; }
         }
         if d == 0.0 { d = distant_depth(ray, ray_length, opaque_z); }
         if d > 0.0 {
