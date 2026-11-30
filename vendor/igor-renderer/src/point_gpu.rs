@@ -3,11 +3,48 @@ use crate::{Camera, Models, Region, PipelineKey, Stats, packed_cache, env};
 use glam::{Vec3,Mat3,Quat,DVec3,DQuat};
 use crate::directional_index::{self,DirectionalIndex,RangeSet,MIN_INDEX_BLOCKS};
 use bytemuck::{Pod,Zeroable};
+use bevy_tasks::ComputeTaskPool;
 use std::{collections::{BTreeMap,HashMap},mem::size_of};
 use wgpu::util::DeviceExt;
 type Error=Box<dyn std::error::Error>;
 const SHADOW_RES:u32=1024;
 const SHADOW_BYTES:u64=2*1024*1024*4;
+
+// Use the host's existing compute workers. Ordered results preserve instance IDs.
+fn planner_workers()->usize{
+ ComputeTaskPool::try_get().map_or(1,|p|p.thread_num().max(1))
+}
+fn parallel_chunks<T:Sync,R:Send+'static>(
+ items:&[T],min_chunk:usize,f:impl Fn(usize,&[T])->R+Sync
+)->Vec<R>{
+ if items.is_empty(){return Vec::new();}
+ let Some(pool)=ComputeTaskPool::try_get() else{return vec![f(0,items)];};
+ let workers=pool.thread_num().max(1);
+ if workers<=1||items.len()<=min_chunk{return vec![f(0,items)];}
+ let chunk=items.len().div_ceil(workers.saturating_mul(2)).max(min_chunk);
+ let f=&f;
+ let mut results=pool.scope(|scope|{
+  for (i,part) in items.chunks(chunk).enumerate(){
+   scope.spawn(async move{(i,f(i*chunk,part))});
+  }
+ });
+ results.sort_unstable_by_key(|(i,_)|*i);
+ results.into_iter().map(|(_,result)|result).collect()
+}
+#[cfg(test)]
+mod planner_tests{
+ use super::*;
+ #[test]
+ fn scoped_chunks_preserve_input_order_and_offsets(){
+  ComputeTaskPool::get_or_init(||bevy_tasks::TaskPoolBuilder::new().num_threads(4).build());
+  let values:Vec<_>=(0..4097usize).collect();
+  let chunks=parallel_chunks(&values,128,|offset,part|{
+   assert_eq!(offset,part[0]);part.iter().map(|v|v*3).collect::<Vec<_>>()
+  });
+  assert_eq!(chunks.into_iter().flatten().collect::<Vec<_>>(),values.iter().map(|v|v*3).collect::<Vec<_>>());
+ }
+}
+
 
 #[repr(C)]
 #[derive(Clone,Copy,Pod,Zeroable)]
@@ -63,6 +100,7 @@ pub struct PointWork {
  pub baseline:u64,pub kept:u64,pub shadow_baseline:u64,pub shadow_kept:u64,
  pub scheduled:u64,pub seed_blocks:u64,pub selected:u64,pub dispatches:usize,
  pub lods:[usize;32],pub plan_ms:f32,pub index_mode:u32,
+ pub workers:usize,pub cull_ms:f32,pub index_ms:f32,pub merge_ms:f32,
 }
 /// Packed point renderer using a single shared visibility buffer across streamed chunks.
 pub struct PointRenderer{
@@ -241,11 +279,21 @@ impl PointRenderer{
   let shadow_center=cam.origin+cam.forward*24.0;
   let centers=spans.map(|span|{let texel=span/SHADOW_RES as f32;shadow_center+sun_r*((shadow_center.dot(sun_r)/texel).round()*texel-shadow_center.dot(sun_r))+sun_u*((shadow_center.dot(sun_u)/texel).round()*texel-shadow_center.dot(sun_u))});
   let ref_basis=Mat3::from_cols(cam.right,cam.up,cam.forward);
-  let mut candidates=Vec::new();
+  let cull_start=std::time::Instant::now();
   let sx=cam.tan_half_fov[0]+(self.radius+2) as f32/focal;
   let sy=cam.tan_half_fov[1]+(self.radius+2) as f32/focal;
   let planes=[cam.right+cam.forward*sx,-cam.right+cam.forward*sx,cam.up+cam.forward*sy,-cam.up+cam.forward*sy];
-  for source in regions{
+  // Split large regions as well as small ones; keep conservative bounds.
+  let mut chunks=Vec::new();
+  for (region_id,source) in regions.iter().enumerate(){
+   for start in (0..source.region.placed.len()).step_by(256){
+    chunks.push((region_id,start,(start+256).min(source.region.placed.len())));
+   }
+  }
+  let mut candidates:Vec<Candidate>=parallel_chunks(&chunks,1,|_,chunks|{
+   let mut candidates=Vec::new();
+   for &(region_id,start,end) in chunks{
+   let source=&regions[region_id];
    let sc=source.camera;
    let basis=Mat3::from_cols(sc.right,sc.up,sc.forward);
    let rot=ref_basis*basis.transpose();
@@ -260,7 +308,7 @@ impl PointRenderer{
    let region_visible=rel.dot(cam.forward)+region_extent.dot(cam.forward.abs())>0.05&&planes.iter().all(|p|rel.dot(*p)+region_extent.dot(p.abs())>=0.0);
    let region_shadow=shadow_on&&(0..2).any(|k|{let delta=region_center-centers[k];delta.dot(sun_r).abs()<=spans[k]*0.5+region_extent.dot(sun_r.abs())&&delta.dot(sun_u).abs()<=spans[k]*0.5+region_extent.dot(sun_u.abs())});
    if !region_visible&&!region_shadow{continue;}
-   for tree in &source.region.placed{
+   for tree in &source.region.placed[start..end]{
     let model=source.region.models[tree.model];
     let (s,c)=(tree.instance.rotation[1],tree.instance.rotation[0]);
     let rotation=quat*Quat::from_rotation_y(s.atan2(c));
@@ -291,11 +339,14 @@ impl PointRenderer{
     candidates.push(Candidate{model,translation,rotation,scale,lo,hi,near,motion,visible});
    }
   }
+   candidates
+  }).into_iter().flatten().collect();
   candidates.sort_unstable_by(|a,b|a.near.total_cmp(&b.near));
   // Owner encoding uses 16 instance bits and 7 model bits. Never alias IDs.
   candidates.truncate(65535);
-  let mut stats=Stats::default();let mut groups=BTreeMap::<(usize,u32,bool),Vec<Job>>::new();
-  let mut shadows=BTreeMap::<(usize,u32,bool),Vec<Job>>::new();let mut selected=0u64;
+  let cull_ms=cull_start.elapsed().as_secs_f32()*1000.0;
+  let index_start=std::time::Instant::now();
+  let mut stats=Stats::default();let mut selected=0u64;
   let step=env("IGOR_FOREST_PIXEL_STEP",0.6f32).clamp(0.1,4.0);let budget=env("IGOR_POINT_BUDGET",20_000_000u64);
   let shadow_step=env("IGOR_SHADOW_PIXEL_STEP",0.9f32).clamp(0.5,3.0);
   let lod_factor=if self.procedural{2.0}else{1.0};
@@ -309,27 +360,41 @@ impl PointRenderer{
   self.adaptive=self.index_mode==4&&if self.adaptive{load>=seed_off}else{load>=seed_on};
   let seed_mode=self.index_mode==3||self.adaptive;
   let shadow_index=env("IGOR_SHADOW_INDEX",1u32)!=0&&self.index_mode!=0;
-  let mut work=PointWork{index_mode:self.index_mode,..Default::default()};
-  for (id,t) in candidates.iter().enumerate(){
+  let mut work=PointWork{index_mode:self.index_mode,workers:planner_workers(),cull_ms,..Default::default()};
+  // The reference budget is a prefix sum over near-to-far candidates.
+  let mut plans=Vec::with_capacity(candidates.len());
+  for t in &candidates{
+   if !t.visible{plans.push(None);continue;}
    let m=&self.templates[t.model];
+   self.submitted[t.model]+=1;
+   let level=level_for(m,t.scale,step*t.near/focal);
+   let stride=if t.near>=16.0&&budget!=0&&selected+m.counts[level] as u64>budget{2}else{1};
+   selected+=(m.counts[level] as u64).div_ceil(stride as u64);
+   let band=if t.near<16.0{0}else if t.near<48.0{1}else if t.near<128.0{2}else{3};
+   stats.levels[if level==0{0}else if level<=if self.procedural{6}else{3}{1}else{2}]+=1;
+   work.lods[level.min(31)]+=1;
+   plans.push(Some((level,stride,band)));
+  }
+  work.selected=selected;
+  let pages=&self.pages;let templates=&self.templates;let dirs=&self.dirs;
+  let parts=parallel_chunks(&candidates,128,|offset,part|{
+   let mut groups=BTreeMap::<(usize,u32,bool),Vec<Job>>::new();
+   let mut shadows=BTreeMap::<(usize,u32,bool),Vec<Job>>::new();
+   let mut work=PointWork::default();
+   for (local_id,t) in part.iter().enumerate(){
+   let id=offset+local_id;
+   let m=&templates[t.model];
    let job=|ranges:RangeSet,band:u32,stride:u32|{
     let (range_starts,range_ends,n)=ranges.packed();
     Job{origin_scale:t.translation.extend(t.scale).to_array(),lo:t.lo.to_array(),first:range_starts[0],hi:t.hi.to_array(),n,turn:0,stride,band,pad:id as u32|((t.model as u32)<<16),wind:t.motion,rotation:t.rotation.to_array(),range_starts,range_ends}
    };
-   if t.visible{
-    self.submitted[t.model]+=1;
-    let level=level_for(m,t.scale,step*t.near/focal);
-    let stride=if t.near>=16.0&&budget!=0&&selected+m.counts[level] as u64>budget{2}else{1};
-    selected+=(m.counts[level] as u64).div_ceil(stride as u64);
-    let band=if t.near<16.0{0}else if t.near<48.0{1}else if t.near<128.0{2}else{3};
-    stats.levels[if level==0{0}else if level<=if self.procedural{6}else{3}{1}else{2}]+=1;
-    work.lods[level.min(31)]+=1;
-    let indexed=m.levels[level].iter().any(|&p|self.pages[p].index.is_some());
-    let local=if indexed{directional_index::local_planes(t.translation,t.rotation,t.scale,[cam.origin;4],planes,t.motion,&self.dirs)}else{None};
-    let seed_dir=if indexed&&seed_mode{Some(directional_index::nearest_direction(t.rotation.conjugate()*(-cam.forward),&self.dirs))}else{None};
+   if let Some((level,stride,band))=plans[id]{
+    let indexed=m.levels[level].iter().any(|&p|pages[p].index.is_some());
+    let local=if indexed{directional_index::local_planes(t.translation,t.rotation,t.scale,[cam.origin;4],planes,t.motion,dirs)}else{None};
+    let seed_dir=if indexed&&seed_mode{Some(directional_index::nearest_direction(t.rotation.conjugate()*(-cam.forward),dirs))}else{None};
     for &page in &m.levels[level]{
-     let pg=&self.pages[page];work.baseline+=u64::from(pg.n);
-     let ranges=match (&pg.index,local.as_ref()){(Some(index),Some(local))=>index.select_ranges(local,&self.dirs),_=>RangeSet::single(0,pg.n)};
+     let pg=&pages[page];work.baseline+=u64::from(pg.n);
+     let ranges=match (&pg.index,local.as_ref()){(Some(index),Some(local))=>index.select_ranges(local,dirs),_=>RangeSet::single(0,pg.n)};
      let (seed,rest)=match (&pg.index,seed_dir){(Some(index),Some(dir))=>index.split_seed(ranges,dir),_=>(RangeSet::EMPTY,ranges)};
      for (is_seed,ranges) in [(true,seed),(false,rest)]{
       let j=job(ranges,band,stride);if j.n==0{continue;}
@@ -345,18 +410,31 @@ impl PointRenderer{
      if delta.dot(sun_r).abs()>spans[k]*0.5+extent.dot(sun_r.abs())||delta.dot(sun_u).abs()>spans[k]*0.5+extent.dot(sun_u.abs()){continue;}
      let texel=spans[k]/SHADOW_RES as f32;let level=level_for(m,t.scale,texel*shadow_step);
      let edge=spans[k]*0.5+texel;
-     let indexed=shadow_index&&m.levels[level].iter().any(|&p|self.pages[p].index.is_some());
-     let local=if indexed{directional_index::local_planes(t.translation,t.rotation,t.scale,[centers[k]-sun_r*edge,centers[k]+sun_r*edge,centers[k]-sun_u*edge,centers[k]+sun_u*edge],[sun_r,-sun_r,sun_u,-sun_u],t.motion,&self.dirs)}else{None};
+     let indexed=shadow_index&&m.levels[level].iter().any(|&p|pages[p].index.is_some());
+     let local=if indexed{directional_index::local_planes(t.translation,t.rotation,t.scale,[centers[k]-sun_r*edge,centers[k]+sun_r*edge,centers[k]-sun_u*edge,centers[k]+sun_u*edge],[sun_r,-sun_r,sun_u,-sun_u],t.motion,dirs)}else{None};
      for &page in &m.levels[level]{
-      let pg=&self.pages[page];work.shadow_baseline+=u64::from(pg.n);
-      let ranges=match (&pg.index,local.as_ref()){(Some(index),Some(local))=>index.select_ranges(local,&self.dirs),_=>RangeSet::single(0,pg.n)};
+      let pg=&pages[page];work.shadow_baseline+=u64::from(pg.n);
+      let ranges=match (&pg.index,local.as_ref()){(Some(index),Some(local))=>index.select_ranges(local,dirs),_=>RangeSet::single(0,pg.n)};
       let j=job(ranges,k as u32,1);work.shadow_kept+=u64::from(j.n);
       if j.n!=0{shadows.entry((page,k as u32,false)).or_default().push(j);}
      }
     }
    }
   }
-  work.selected=selected;
+   (groups,shadows,work)
+  });
+  work.index_ms=index_start.elapsed().as_secs_f32()*1000.0;
+  let merge_start=std::time::Instant::now();
+  let mut groups=BTreeMap::<(usize,u32,bool),Vec<Job>>::new();
+  let mut shadows=BTreeMap::<(usize,u32,bool),Vec<Job>>::new();
+  // Merge in original candidate order. No shared locks during traversal.
+  for (g,s,counters) in parts{
+   for (key,mut jobs) in g{groups.entry(key).or_default().append(&mut jobs);}
+   for (key,mut jobs) in s{shadows.entry(key).or_default().append(&mut jobs);}
+   work.baseline+=counters.baseline;work.kept+=counters.kept;
+   work.shadow_baseline+=counters.shadow_baseline;work.shadow_kept+=counters.shadow_kept;
+   work.seed_blocks+=counters.seed_blocks;
+  }
   let mut jobs=Vec::new();let mut batches=Vec::new();let mut shadow_batches=Vec::new();
   for (map,out) in [(groups,&mut batches),(shadows,&mut shadow_batches)]{
    for ((page,band,seed),mut group) in map{
@@ -379,6 +457,7 @@ impl PointRenderer{
     }
    }
   }
+  work.merge_ms=merge_start.elapsed().as_secs_f32()*1000.0;
   work.plan_ms=plan_start.elapsed().as_secs_f32()*1000.0;
   let n=batches.len()+shadow_batches.len();
   self.ensure_targets(d,w,h,jobs.len() as u64*size_of::<Job>() as u64,self.stride*(n+1) as u64)?;

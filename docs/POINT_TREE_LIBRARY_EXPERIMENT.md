@@ -69,3 +69,16 @@ meshes and attenuates their combined lighting approximately. IGOR_GROUND_SHADOWS
 provides a matched baseline; IGOR_GROUND_SHADOW_STRENGTH defaults to 0.65.
 The GPU diagnostic label is igor_ground_shadows. Verify with a fixed sun/camera,
 shadows on/off, MSAA on/off, terrain contact, and floating origin crossing.
+
+## Parallel CPU planner
+Uses the already initialized Bevy ComputeTaskPool by default, without a new
+pool or a mode switch. Large streamed regions are split into 256-tree slices;
+scoped worker tasks collect candidates in private vectors. Results are restored
+in input order, sorted by distance and assigned the unchanged reference budget
+and owner IDs. A second scoped stage builds IDX4 camera and shadow jobs in
+private maps, followed by deterministic merge and existing dispatch batching.
+Small workloads or use outside an initialized Bevy app run inline. F8 now
+reports pool size, culling/sort time, IDX/job planning time (including serial
+budget), and merge/batch time. The pool size is configured by Bevy, not Igor.
+No WGSL, quality, LOD, shadow or budget changes are intended. Test the scope
+ordering unit test and compare identical-camera counts and frame times.
