@@ -189,6 +189,13 @@ impl TextureAtlas {
             .lerp(pixel(0, 1).lerp(pixel(1, 1), f.x), f.y)
     }
 
+    pub(crate) fn gpu_extent(&self) -> wgpu::Extent3d {
+        wgpu::Extent3d { width: PAGE, height: PAGE, depth_or_array_layers: self.layer + 1 }
+    }
+    pub(crate) fn gpu_bytes(&self) -> u64 {
+        u64::from(PAGE) * u64::from(PAGE) * u64::from(self.layer + 1) * 4
+    }
+
     pub(crate) fn upload(
         &self,
         device: &wgpu::Device,

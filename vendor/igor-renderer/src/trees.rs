@@ -93,6 +93,7 @@ impl Patch {
         )
     }
 
+    pub(crate) fn point_sample_uv(&self,b:Vec2)->Vec2{self.base_uv(b)}
     fn base_uv(&self, b: Vec2) -> Vec2 {
         Vec2::from_slice(&self.uv01)
             + Vec2::from_slice(&self.uv01[2..]) * b.x
@@ -520,6 +521,45 @@ impl TreeGeometry {
         let leaf = m.params[0] >= 0.0;
         (c, leaf, !leaf || c.w >= m.params[0])
     }
+
+    /// Shared thresholded alpha masks, not per recipe or instance.
+    /// Word 0: resolution; words 1..=materials.len(): absolute word offsets.
+    /// u32::MAX is fully opaque, u32::MAX-1 is fully transparent.
+    /// Center sampling approximates the original bilinear alpha at boundaries.
+    pub fn procedural_alpha_masks(&self, resolution:u32)->Vec<u32>{
+        let resolution=resolution.clamp(64,1024).next_power_of_two();
+        let mut words=vec![u32::MAX;1+self.materials.len()];
+        words[0]=resolution;
+        let mut cache=std::collections::HashMap::<(u32,u32,u32),u32>::new();
+        for (i,mat) in self.materials.iter().enumerate(){
+            let cutoff=mat.params[0];let factor=mat.factor[3];
+            if cutoff<0.0{continue;}
+            if mat.base[0]==0{
+                words[i+1]=if factor>=cutoff{u32::MAX}else{u32::MAX-1};
+                continue;
+            }
+            let key=(mat.base[0],factor.to_bits(),cutoff.to_bits());
+            if let Some(&offset)=cache.get(&key){words[i+1]=offset;continue;}
+            let mut mask=vec![0u32;(resolution*resolution/32) as usize];
+            let mut accepted=0u32;
+            for y in 0..resolution{for x in 0..resolution{
+                let uv=Vec2::new((x as f32+0.5)/resolution as f32,(y as f32+0.5)/resolution as f32);
+                if self.textures.sample(mat.base,uv,false).w*factor>=cutoff{
+                    let bit=y*resolution+x;mask[(bit>>5) as usize]|=1u32<<(bit&31);accepted+=1;
+                }
+            }}
+            let offset=if accepted==0{u32::MAX-1}else if accepted==resolution*resolution{u32::MAX}else{
+                let offset=words.len() as u32;words.extend(mask);offset
+            };
+            cache.insert(key,offset);words[i+1]=offset;
+        }
+        println!("alpha masks: {resolution}x{resolution}, {} unique thresholded textures, {:.3} MiB",cache.len(),words.len() as f64*4.0/1048576.0);
+        words
+    }
+
+    pub fn texture_bytes(&self) -> u64 { self.textures.gpu_bytes() }
+
+    pub(crate) fn texture_extent(&self) -> wgpu::Extent3d { self.textures.gpu_extent() }
 
     pub fn upload_textures(
         &self,

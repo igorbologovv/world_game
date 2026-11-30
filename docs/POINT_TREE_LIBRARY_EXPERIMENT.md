@@ -1,28 +1,39 @@
-# Point-only tree library experiment
+# Planetary PROC4 tree library experiment
 
-This experiment preserves the exact authored tree catalog and existing biome placements.
-Stock models retain their existing persistent packed cache. All generated library GLBs
-are converted to packed pages in memory by the existing stratified sampler, with
-the same palette, spatial blocks and nested LOD builder. No per-library-model .igp
-file is written. This is not yet shared branch/crown geometry or a reduction in
-the number of unique point templates; library sampling is repeated each launch.
+The default point-forest path uses the upstream PROC4 shared recipe builder,
+thresholded texture alpha masks, and RGB565 owner color. The host retains its
+planetary quaternion transforms, floating origin, camera projection/jitter,
+reverse-Z depth composition, chunk streaming and existing Hi-Z traversal.
+Directional IDX/seed traversal from the standalone viewer is not included.
 
-Run from the repository root:
+Each original or authored library model gets a single shared descriptor table
+(256 palette entries followed by recipes), referenced by all its LODs and pages.
+Tables are per model to stay within storage binding limits as the catalog grows.
+The source is sampled on the GPU; no dense per-model point binaries are created
+in PROC4. The 60 authored GLBs contain independently generated skeletons, so this
+shares recipes across instances and LODs, not geometric branches across species.
+The existing 13 stock + 60 library variants, climate rules, placement and source
+geometry are retained. The renderer still imports mesh source assets; PROC4
+renders the trees as points rather than rasterizing their triangles.
 
 ```sh
-IGOR_POINT_FOREST=1 IGOR_DENSE_POINTS=6000000 IGOR_LIBRARY_DENSE_POINTS=1000000 cargo run --release -p world-client
+IGOR_POINT_FOREST=1 IGOR_PROCEDURAL_POINTS=4 IGOR_DENSE_POINTS=6000000 cargo run --release -p world-client
 ```
 
-The independent library density defaults to min(IGOR_DENSE_POINTS, 1000000).
-Increase it for close-up quality if memory allows; the GPU budget checks the
-actual combined packed payload. Transient pages also remain resident in CPU
-memory for the lifetime of the loaded models. An unavailable point renderer
-does not silently fall back to mesh rendering. IGOR_POINT_FOREST=0 explicitly
-selects the old mesh baseline. Missing/invalid library GLBs are reported rather
-than replaced with a stock species. No change to biome selection or tree placements.
+All models use the same virtual sample count by default in PROC4.
+IGOR_LIBRARY_DENSE_POINTS can independently override the library count.
+After checking budget and quality, try IGOR_DENSE_POINTS=60000000.
+IGOR_ALPHA_MASK_RES defaults to 512; IGOR_GPU_BUDGET_MIB defaults to 4096.
+The old packed path is explicit with IGOR_PROCEDURAL_POINTS=0; the old mesh
+baseline is explicit with IGOR_POINT_FOREST=0. Other nonzero procedural values
+select PROC4. Point failures never silently switch to mesh rendering.
 
-Suggested checks: cargo test -p igor_renderer (or its manifest path), cargo check
--p world-client; compare catalog silhouettes, snow, alpha foliage and wind at
-near/mid/far distances, verify cache directory gains only stock entries, inspect
-GPU memory and frame times. Full component reuse needs a new authored skeleton
-recipe export and a compatible point instancing/material pipeline.
+F8 shows the active forest renderer and submitted stock/library instance and
+unique model counts (before GPU block/pixel culling). Distant terrain canopy and
+other vegetation are separate existing systems. Check all biomes, including
+snow and palms; one biome should not display all 73 models.
+
+Validation: run cargo check -p world-client, cargo test --manifest-path
+vendor/igor-renderer/Cargo.toml, then verify actual WGSL/device validation,
+alpha foliage, wind, shadows, depth against terrain, and frame-time/GPU memory.
+The upstream standalone performance numbers do not establish planetary performance.

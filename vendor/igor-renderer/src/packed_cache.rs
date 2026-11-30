@@ -8,7 +8,7 @@ type Error=Box<dyn std::error::Error>;
 /// pages sampled from the exact authored library geometry.
 pub(crate) enum Source {
     Disk { path: PathBuf, count: usize },
-    Memory { spacing: f32, counts: Vec<usize>, pages: Vec<Page> },
+    Memory { spacing: f32, counts: Vec<usize>, pages: Vec<Page>, recipes: Vec<u32> },
 }
 pub(crate) struct Page {
     level: usize,
@@ -27,18 +27,37 @@ impl Source {
             pages.push(Page { level, points: points.to_vec(), blocks: blocks.to_vec(), palette: *palette });
             Ok(())
         })?;
-        Ok(Self::Memory { spacing, counts, pages })
+        Ok(Self::Memory { spacing, counts, pages, recipes: Vec::new() })
+    }
+    /// PROC4: one descriptor table per model, shared by every page and LOD.
+    /// No dense samples or persistent binaries are created.
+    pub(crate) fn procedural(geo: &TreeGeometry, model: usize, count: usize) -> Result<Self, Error> {
+        let mut pages = Vec::new();
+        let mut recipes = vec![0u32; 256];
+        let (spacing, counts) = crate::procedural_points::build(
+            geo, model, count, 4_194_304, MAX_BLOCKS, true, &mut recipes,
+            |level, points, blocks, palette| {
+                pages.push(Page { level, points: points.to_vec(), blocks: blocks.to_vec(), palette: *palette });
+                Ok(())
+            },
+        )?;
+        let first = pages.first().ok_or("empty procedural pages")?;
+        recipes[..256].copy_from_slice(&first.palette);
+        Ok(Self::Memory { spacing, counts, pages, recipes })
+    }
+    pub(crate) fn recipes(&self) -> &[u32] {
+        match self { Self::Disk { .. } => &[], Self::Memory { recipes, .. } => recipes }
     }
     pub(crate) fn bytes(&self) -> Result<u64, Error> {
         match self {
             Self::Disk { path, .. } => Ok(fs::metadata(path)?.len()),
-            Self::Memory { pages, .. } => Ok(pages.iter().map(|p| p.points.len() as u64 * 4 + p.blocks.len() as u64 * 32 + 1024).sum()),
+            Self::Memory { pages, recipes, .. } => Ok(pages.iter().map(|p| p.points.len() as u64 * 4 + p.blocks.len() as u64 * 32 + 1024).sum::<u64>() + recipes.len() as u64 * 4),
         }
     }
     pub(crate) fn upload(&self, mut upload: impl FnMut(usize, &[u32], &[Block], &[u32; 256]) -> Result<(), Error>) -> Result<(f32, Vec<usize>), Error> {
         match self {
             Self::Disk { path, count } => load(path, *count, MAX_POINTS, MAX_BLOCKS, upload),
-            Self::Memory { spacing, counts, pages } => {
+            Self::Memory { spacing, counts, pages, .. } => {
                 for p in pages { upload(p.level, &p.points, &p.blocks, &p.palette)?; }
                 Ok((*spacing, counts.clone()))
             }
@@ -130,6 +149,35 @@ pub fn load(path:&Path,count:usize,max_points:usize,max_blocks:usize,mut upload:
 #[cfg(test)]
 mod tests{
  use super::*;
+ #[test]fn procedural_pages_share_valid_descriptors(){
+  let mut geo=TreeGeometry::default();
+  geo.add_mesh(vec![crate::MeshPart{
+   positions:vec![[0.,0.,0.],[1.,0.,0.],[0.,1.,0.]],
+   normals:vec![[0.,0.,1.];3],uvs:vec![[0.,0.],[1.,0.],[0.,1.]],indices:vec![0,1,2],
+   color:image::RgbaImage::from_pixel(1,1,image::Rgba([100,180,60,255])),
+   factor:[1.;4],alpha_cutoff:None,
+  }]).unwrap();
+  let src=Source::procedural(&geo,0,1025).unwrap();
+  let descriptors=src.recipes();
+  assert!(descriptors.len()>256);
+  let mut totals=Vec::<usize>::new();
+  let (_,counts)=src.upload(|level,words,blocks,_|{
+   while totals.len()<=level{totals.push(0);}
+   for b in blocks{
+    let start=b.start as usize;let n=words[start] as usize;
+    assert!((1..=512).contains(&n));
+    let mut end=0;
+    for segment in words[start+1..start+1+n*3].chunks_exact(3){
+     let offset=segment[0] as usize;
+     assert!(offset>=256&&offset+21<descriptors.len());
+     assert!(segment[2]>end);end=segment[2];
+    }
+    assert_eq!(end,b.count);totals[level]+=end as usize;
+   }
+   Ok(())
+  }).unwrap();
+  assert_eq!(counts,vec![1025,257,65]);assert_eq!(totals,counts);
+ }
  #[test]fn transient_pages_round_trip(){
   use crate::dense_points::{Cloud, Point};
   let cloud=Cloud{bins:vec![vec![Point{xy:1,z:2,color:0x336633};1025]],count:1025,center:Vec3::ZERO,height:1.0,spacing:0.01};

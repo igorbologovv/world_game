@@ -128,7 +128,7 @@ fn load_models(root: &Path) -> ForestModels {
         }
         family
     });
-    info!("Igor forest model templates are ready");
+    info!("Igor forest model templates are ready: {} stock, {} library", Species::ALL.into_iter().map(Species::stock_variants).sum::<usize>(), library::ASSETS.len());
     ForestModels {
         gpu,
         families,
@@ -251,7 +251,19 @@ fn local_sun(inverse: DQuat, sun: Option<Vec3>) -> igor_renderer::glam::Vec3 {
 
 /// Tree counters for the most recently submitted forest pass.
 #[derive(Resource, Clone, Default)]
-pub struct ForestRenderStats(Arc<Mutex<Stats>>);
+pub struct ForestRenderStats(Arc<Mutex<Stats>>, Arc<Mutex<PointSummary>>);
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct PointSummary {
+    pub mode: &'static str,
+    pub stock: usize,
+    pub library: usize,
+    pub stock_models: usize,
+    pub library_models: usize,
+}
+impl ForestRenderStats {
+    pub(super) fn point_summary(&self) -> PointSummary { *self.1.lock().unwrap() }
+}
 
 impl ForestRenderStats {
     /// Number of trees selected at each Igor LOD. Fading trees can count in multiple levels.
@@ -361,6 +373,7 @@ fn draw_forest(
             .is_some_and(|chunk| Arc::ptr_eq(chunk, loaded))
     });
     let Some(models) = &frame.models else {
+        *frame.stats.1.lock().unwrap() = PointSummary { mode: "Loading models", ..Default::default() };
         return;
     };
     let gpu = device.wgpu_device();
@@ -386,6 +399,7 @@ fn draw_forest(
         })
         .collect();
     if visible.is_empty() {
+        *frame.stats.1.lock().unwrap() = PointSummary { mode: "No visible regions", ..Default::default() };
         *frame.stats.0.lock().unwrap() = Stats::default();
         return;
     }
@@ -397,6 +411,7 @@ fn draw_forest(
     // In point mode a failure must never silently replace the forest with mesh geometry.
     let point_requested = std::env::var("IGOR_POINT_FOREST").ok()
         .and_then(|value| value.parse::<u32>().ok()).unwrap_or(1) != 0;
+    *frame.stats.1.lock().unwrap() = PointSummary { mode: if point_requested { "Point unavailable" } else { "Mesh baseline" }, ..Default::default() };
     if point_requested && !models.gpu.point_enabled() {
         if !state.point_failed { error!("Igor point forest models unavailable; no mesh fallback"); }
         state.point_failed = true;
@@ -405,7 +420,7 @@ fn draw_forest(
     }
     if point_requested && !state.point_failed {
         if state.point.is_none() {
-            match PointRenderer::new(gpu, &models.gpu) {
+            match PointRenderer::new(gpu, &queue, &models.gpu) {
                 Ok(point) => state.point=Some(point),
                 Err(err) => {warn!("Igor packed forest unavailable: {err}; mesh fallback disabled");state.point_failed=true;}
             }
@@ -423,6 +438,15 @@ fn draw_forest(
             match point.prepare(gpu,&queue,ctx.command_encoder(),key,&regions,frame.time) {
                 Ok(stats)=>{
                     *frame.stats.0.lock().unwrap()=stats;
+                    let mut summary=PointSummary { mode: if point.procedural_mode()==4 { "PROC4" } else { "Packed PROC0" }, ..Default::default() };
+                    for species in Species::ALL {
+                        for (variant, model) in models.families[species as usize].iter().enumerate() {
+                            let n=point.submitted_models()[model.id()];
+                            if library::asset(species,variant).is_some() { summary.library+=n; summary.library_models+=usize::from(n>0); }
+                            else { summary.stock+=n; summary.stock_models+=usize::from(n>0); }
+                        }
+                    }
+                    *frame.stats.1.lock().unwrap()=summary;
                     let recorder=ctx.diagnostic_recorder();
                     let mut pass=ctx.command_encoder().begin_render_pass(&RenderPassDescriptor{
                         label:Some("igor_packed_point_forest"),

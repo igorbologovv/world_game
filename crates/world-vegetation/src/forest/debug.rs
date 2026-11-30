@@ -59,10 +59,12 @@ pub(super) fn update(
     }
     *elapsed = 0.0;
     let data = &forest.stats;
+    let points = render.point_summary();
     let render = render.snapshot();
     let fern = &fern.metrics;
     text.0 = format!(
-        "Vegetation  [F8]\nLOD 0 / 1 / 2   {} / {} / {}    Blends {}\nSubmitted tree triangles {}    Nodes {}\nPlacement queue {}    Placement jobs {}    Forest {:.0} m\nWoodland fern ({})  LOD 0 / 1 / 2 / 3   {} / {} / {} / {}\nFern blends {}    Chunks {}    Card batches {}    Waiting {}",
+        "Vegetation  [F8]   {}\nSubmitted stock {} ({} / 13 models)  library {} ({} / 60 models)\nLOD 0 / 1 / 2   {} / {} / {}    Blends {}\nSubmitted tree triangles {}    Nodes {}\nPlacement queue {}    Placement jobs {}    Forest {:.0} m\nWoodland fern ({})  LOD 0 / 1 / 2 / 3   {} / {} / {} / {}\nFern blends {}    Chunks {}    Card batches {}    Waiting {}",
+        points.mode, points.stock, points.stock_models, points.library, points.library_models,
         render.levels[0], render.levels[1], render.levels[2], render.transitions.iter().sum::<usize>(),
         render.triangles, data.nodes, data.unsampled, data.jobs, settings.forest_range,
         fern.status, fern.levels[0], fern.levels[1], fern.levels[2], fern.levels[3],

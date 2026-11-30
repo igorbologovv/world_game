@@ -19,7 +19,7 @@ struct Params{
 struct Job{
  origin_scale:[f32;4],lo:[f32;3],first:u32,hi:[f32;3],n:u32,turn:u32,stride:u32,band:u32,pad:u32,wind:[f32;4],rotation:[f32;4],
 }
-struct Page{points:wgpu::Buffer,blocks:wgpu::Buffer,n:u32}
+struct Page{points:wgpu::Buffer,blocks:wgpu::Buffer,n:u32,model:usize}
 struct Template{levels:Vec<Vec<usize>>,counts:Vec<usize>,spacing:f32}
 struct Batch{page:usize,band:u32,start:u32,len:u32}
 struct Candidate{model:usize,translation:Vec3,rotation:Quat,scale:f32,lo:Vec3,hi:Vec3,near:f32,motion:[f32;4],visible:bool}
@@ -58,7 +58,8 @@ fn pixel_bytes(w:u32,h:u32,r:u32)->u64{
 struct Targets{width:u32,height:u32,radius:u32,job_capacity:u64,uniform_capacity:u64,jobs:wgpu::Buffer,uniform:wgpu::Buffer,binds:Vec<wgpu::BindGroup>,present:wgpu::BindGroup}
 /// Packed point renderer using a single shared visibility buffer across streamed chunks.
 pub struct PointRenderer{
- pages:Vec<Page>,templates:Vec<Template>,palette:wgpu::Buffer,sun_depth:wgpu::Buffer,
+ pages:Vec<Page>,templates:Vec<Template>,palettes:Vec<wgpu::Buffer>,sun_depth:wgpu::Buffer,
+ materials:wgpu::Buffer,atlas:wgpu::TextureView,atlas_sampler:wgpu::Sampler,alpha_masks:wgpu::Buffer,procedural:bool,submitted:[usize;128],
  layout:wgpu::BindGroupLayout,composite_layout:wgpu::BindGroupLayout,composite_pl:wgpu::PipelineLayout,composite_shader:wgpu::ShaderModule,
  pipelines:HashMap<PipelineKey,wgpu::RenderPipeline>,compute:Vec<wgpu::ComputePipeline>,
  targets:Option<Targets>,stride:u64,static_bytes:u64,budget:u64,radius:u32,
@@ -85,30 +86,56 @@ struct FragmentOut { @location(0) color:vec4<f32>, @builtin(frag_depth) depth:f3
 }
 "#;
 impl PointRenderer{
- pub fn new(d:&wgpu::Device,models:&Models)->Result<Self,Error>{
+ pub fn new(d:&wgpu::Device,q:&wgpu::Queue,models:&Models)->Result<Self,Error>{
   let limits=d.limits();
-  if limits.max_storage_buffers_per_shader_stage<6||limits.max_storage_textures_per_shader_stage<2||limits.max_compute_invocations_per_workgroup<128||limits.max_compute_workgroup_size_x<128||limits.max_compute_workgroups_per_dimension<packed_cache::MAX_BLOCKS as u32||(limits.max_storage_buffer_binding_size as u64)<(packed_cache::MAX_POINTS as u64*4).max(SHADOW_BYTES){return Err("device limits too small for packed point forest".into());}
+  if limits.max_storage_buffers_per_shader_stage<8||limits.max_storage_textures_per_shader_stage<2||limits.max_compute_invocations_per_workgroup<128||limits.max_compute_workgroup_size_x<128||limits.max_compute_workgroups_per_dimension<packed_cache::MAX_BLOCKS as u32||(limits.max_storage_buffer_binding_size as u64)<(packed_cache::MAX_POINTS as u64*4).max(SHADOW_BYTES){return Err("device limits too small for packed point forest".into());}
   if models.point_sources.len()>128||!models.point_enabled(){return Err("packed model collection unavailable or exceeds owner encoding".into());}
   let budget=env("IGOR_GPU_BUDGET_MIB",4096u64).saturating_mul(1048576);
   // Preflight serialized or transient page bytes, not a uniform per-model density.
   let model_bytes=models.point_sources.iter().try_fold(0u64,|total,source|source.bytes().map(|n|total.saturating_add(n)))?;
   if model_bytes.saturating_add(SHADOW_BYTES)>budget{return Err("packed models exceed GPU budget; lower IGOR_DENSE_POINTS or IGOR_LIBRARY_DENSE_POINTS".into());}
-  let mut pages=Vec::new();let mut templates=Vec::new();let mut colors=Vec::<u32>::new();let mut static_bytes=SHADOW_BYTES+models.point_sources.len() as u64*1024;
+  let procedural=models.point_procedural;
+  let binding=u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
+  let material_words=if procedural{bytemuck::cast_slice(&models.geometry.materials)}else{&[0u8;64]};
+  let masks=if procedural{models.geometry.procedural_alpha_masks(env("IGOR_ALPHA_MASK_RES",512u32))}else{vec![u32::MAX;2]};
+  let atlas_bytes=if procedural{models.geometry.texture_bytes()}else{4};
+  let resource_bytes=material_words.len() as u64+masks.len() as u64*4+atlas_bytes;
+  let extent=models.geometry.texture_extent();
+  if (procedural&&(extent.width>limits.max_texture_dimension_2d||extent.height>limits.max_texture_dimension_2d||extent.depth_or_array_layers>limits.max_texture_array_layers))
+    ||material_words.len() as u64>binding||masks.len() as u64*4>binding
+    ||model_bytes.saturating_add(SHADOW_BYTES).saturating_add(resource_bytes)>budget {
+   return Err("Igor material, alpha mask, atlas or recipe budget exceeded".into());
+  }
+  let materials=upload(d,"Igor source materials",material_words);
+  let alpha_masks=upload(d,"Igor packed alpha masks",bytemuck::cast_slice(&masks));
+  let atlas=if procedural{let [base,_]=models.geometry.upload_textures(d,q);base}else{
+   let t=d.create_texture(&wgpu::TextureDescriptor{label:Some("Igor dummy atlas"),size:wgpu::Extent3d{width:1,height:1,depth_or_array_layers:1},mip_level_count:1,sample_count:1,dimension:wgpu::TextureDimension::D2,format:wgpu::TextureFormat::Rgba8UnormSrgb,usage:wgpu::TextureUsages::TEXTURE_BINDING,view_formats:&[]});
+   t.create_view(&wgpu::TextureViewDescriptor{dimension:Some(wgpu::TextureViewDimension::D2Array),..Default::default()})
+  };
+  let atlas_sampler=d.create_sampler(&wgpu::SamplerDescriptor{mag_filter:wgpu::FilterMode::Linear,min_filter:wgpu::FilterMode::Linear,..Default::default()});
+  let mut pages=Vec::new();let mut templates=Vec::new();let mut colors=Vec::<u32>::new();let mut palettes=Vec::new();
+  let mut static_bytes=SHADOW_BYTES+resource_bytes+if procedural{0}else{models.point_sources.len() as u64*1024};
   for (id,source) in models.point_sources.iter().enumerate(){
    let mut levels=Vec::<Vec<usize>>::new();
+   if procedural{
+    let words=source.recipes();let bytes=words.len() as u64*4;
+    if words.len()<=256||bytes>binding||static_bytes+bytes>budget{return Err("PROC4 per-model shared descriptors exceed GPU binding or budget".into());}
+    palettes.push(upload(d,"Igor PROC4 shared recipes and palette",bytemuck::cast_slice(words)));
+    static_bytes+=bytes;
+   }
    let (spacing,counts)=source.upload(|level,pts,blocks,pal|{
     let bytes=pts.len() as u64*4+blocks.len() as u64*32;
-    if static_bytes+bytes>budget{return Err("point pages exceed budget".into());}
-    if colors.len()==id*256{colors.extend_from_slice(pal);}
+    if static_bytes+bytes>budget||pts.len() as u64*4>binding||blocks.len() as u64*32>binding{return Err("point pages exceed device binding or budget".into());}
+    if !procedural&&colors.len()==id*256{colors.extend_from_slice(pal);}
     while levels.len()<=level{levels.push(Vec::new());}
     levels[level].push(pages.len());
-    pages.push(Page{points:upload(d,"Igor XYZ8 palette8",bytemuck::cast_slice(pts)),blocks:upload(d,"Igor point blocks",bytemuck::cast_slice(blocks)),n:blocks.len() as u32});
+    pages.push(Page{points:upload(d,"Igor XYZ8 palette8",bytemuck::cast_slice(pts)),blocks:upload(d,"Igor point blocks",bytemuck::cast_slice(blocks)),n:blocks.len() as u32,model:id});
     static_bytes+=bytes;Ok(())
    })?;
    templates.push(Template{levels,counts,spacing});
   }
-  eprintln!("Igor packed forest: {} models, {} pages, {:.1} MiB static",templates.len(),pages.len(),static_bytes as f64/1048576.0);
-  let palette=upload(d,"Igor point palettes",bytemuck::cast_slice(&colors));
+  eprintln!("Igor forest PROC{}: {} models, {} pages, {:.1} MiB static",if procedural{4}else{0},templates.len(),pages.len(),static_bytes as f64/1048576.0);
+  if !procedural{palettes.push(upload(d,"Igor point palettes",bytemuck::cast_slice(&colors)));}
   let sun_depth=buf(d,"Igor point sun maps",SHADOW_BYTES,wgpu::BufferUsages::STORAGE);
   let c=wgpu::ShaderStages::COMPUTE;
   let storage=|read_only|buffer_binding(wgpu::BufferBindingType::Storage{read_only},false,0);
@@ -116,6 +143,7 @@ impl PointRenderer{
    entry(0,c,buffer_binding(wgpu::BufferBindingType::Uniform,true,size_of::<Params>() as u64)),
    entry(1,c,storage(true)),entry(2,c,storage(true)),entry(3,c,storage(true)),entry(4,c,storage(false)),
    entry(5,c,storage_texture(wgpu::TextureFormat::Rgba8Unorm)),entry(6,c,storage(true)),entry(7,c,storage(false)),entry(8,c,storage_texture(wgpu::TextureFormat::R32Float)),
+   entry(9,c,storage(true)),entry(10,c,wgpu::BindingType::Texture{sample_type:wgpu::TextureSampleType::Float{filterable:true},view_dimension:wgpu::TextureViewDimension::D2Array,multisampled:false}),entry(11,c,wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)),entry(12,c,storage(true)),
   ]});
   let pl=d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor{label:Some("Igor point compute layout"),bind_group_layouts:&[Some(&layout)],immediate_size:0});
   let shader=d.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("Igor packed point shader"),source:wgpu::ShaderSource::Wgsl(include_str!("point_forest.wgsl").into())});
@@ -125,7 +153,7 @@ impl PointRenderer{
   let composite_pl=d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor{label:None,bind_group_layouts:&[Some(&composite_layout)],immediate_size:0});
   let composite_shader=d.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("Igor point depth composite"),source:wgpu::ShaderSource::Wgsl(COMPOSITE.into())});
   let stride=(size_of::<Params>() as u64).div_ceil(u64::from(limits.min_uniform_buffer_offset_alignment).max(1))*u64::from(limits.min_uniform_buffer_offset_alignment).max(1);
-  Ok(Self{pages,templates,palette,sun_depth,layout,composite_layout,composite_pl,composite_shader,pipelines:HashMap::new(),compute,targets:None,stride,static_bytes,budget,radius:env("IGOR_SPLAT_RADIUS",1u32).min(12)})
+  Ok(Self{pages,templates,palettes,sun_depth,materials,atlas,atlas_sampler,alpha_masks,procedural,submitted:[0;128],layout,composite_layout,composite_pl,composite_shader,pipelines:HashMap::new(),compute,targets:None,stride,static_bytes,budget,radius:env("IGOR_SPLAT_RADIUS",1u32).min(12)})
  }
  fn ensure_targets(&mut self,d:&wgpu::Device,w:u32,h:u32,jobs:u64,uniforms:u64)->Result<(),Error>{
   let r=self.radius;
@@ -143,12 +171,16 @@ impl PointRenderer{
    wgpu::BindGroupEntry{binding:0,resource:uniform_binding()},
    wgpu::BindGroupEntry{binding:1,resource:page.points.as_entire_binding()},
    wgpu::BindGroupEntry{binding:2,resource:page.blocks.as_entire_binding()},
-   wgpu::BindGroupEntry{binding:3,resource:self.palette.as_entire_binding()},
+   wgpu::BindGroupEntry{binding:3,resource:self.palettes[if self.procedural{page.model}else{0}].as_entire_binding()},
    wgpu::BindGroupEntry{binding:4,resource:pixels.as_entire_binding()},
    wgpu::BindGroupEntry{binding:5,resource:wgpu::BindingResource::TextureView(&image)},
    wgpu::BindGroupEntry{binding:6,resource:jobs.as_entire_binding()},
    wgpu::BindGroupEntry{binding:7,resource:self.sun_depth.as_entire_binding()},
    wgpu::BindGroupEntry{binding:8,resource:wgpu::BindingResource::TextureView(&depth)},
+   wgpu::BindGroupEntry{binding:9,resource:self.materials.as_entire_binding()},
+   wgpu::BindGroupEntry{binding:10,resource:wgpu::BindingResource::TextureView(&self.atlas)},
+   wgpu::BindGroupEntry{binding:11,resource:wgpu::BindingResource::Sampler(&self.atlas_sampler)},
+   wgpu::BindGroupEntry{binding:12,resource:self.alpha_masks.as_entire_binding()},
   ]})).collect();
   let present=d.create_bind_group(&wgpu::BindGroupDescriptor{label:None,layout:&self.composite_layout,entries:&[
    wgpu::BindGroupEntry{binding:0,resource:wgpu::BindingResource::TextureView(&image)},
@@ -170,6 +202,7 @@ impl PointRenderer{
  }
  /// Prepare and encode all point visibility, shadow and resolve work before the host render pass.
  pub fn prepare(&mut self,d:&wgpu::Device,q:&wgpu::Queue,encoder:&mut wgpu::CommandEncoder,key:PipelineKey,regions:&[PointRegion<'_>],time:f32)->Result<Stats,Error>{
+  self.submitted.fill(0);
   let Some(first)=regions.first() else{return Ok(Stats::default());};
   let cam=first.camera;let w=cam.width;let h=cam.height;
   let focal=h as f32*0.5/cam.tan_half_fov[1];
@@ -243,6 +276,7 @@ impl PointRenderer{
    let level_for=|spacing:f32|((spacing/(m.spacing*t.scale).max(0.000001)).log2().floor().max(0.0) as usize).min(m.levels.len()-1);
    let job=|page:usize,band:u32,stride:u32|Job{origin_scale:t.translation.extend(t.scale).to_array(),lo:t.lo.to_array(),first:0,hi:t.hi.to_array(),n:self.pages[page].n,turn:0,stride,band,pad:id as u32|((t.model as u32)<<16),wind:t.motion,rotation:t.rotation.to_array()};
    if t.visible{
+    self.submitted[t.model]+=1;
     let level=level_for(step*t.near/focal);
     let stride=if t.near>=16.0&&budget!=0&&selected+m.counts[level] as u64>budget{2}else{1};
     selected+=(m.counts[level] as u64).div_ceil(stride as u64);
@@ -275,7 +309,7 @@ impl PointRenderer{
   let target=self.targets.as_ref().unwrap();
   let clip=cam.clip_from_local*(cam.origin+cam.forward).extend(1.0);
   let jitter=[clip.x/clip.w*w as f32*0.5,-clip.y/clip.w*h as f32*0.5];
-  let p=Params{origin:cam.origin.extend(0.0).to_array(),forward:cam.forward.extend(0.0).to_array(),right:cam.right.extend(0.0).to_array(),up:cam.up.extend(1.0).to_array(),screen:[w as f32,h as f32,focal,env("IGOR_SMOOTH_STRENGTH",0.85f32).clamp(0.0,1.0)],flags:[0,1,self.radius,0],wind:[wind_dir.x,wind_dir.z,0.0,0.0],sun:sun.extend(shadow_on as u32 as f32).to_array(),shadow0:centers[0].extend(spans[0]).to_array(),shadow1:centers[1].extend(spans[1]).to_array(),lighting:[lighting as u32 as f32,ao as u32 as f32,0.0,0.0],atmosphere:[cam.exposure_scale,0.0,jitter[0],jitter[1]],clip:cam.clip_from_local.to_cols_array_2d()};
+  let p=Params{origin:cam.origin.extend(0.0).to_array(),forward:cam.forward.extend(0.0).to_array(),right:cam.right.extend(0.0).to_array(),up:cam.up.extend(1.0).to_array(),screen:[w as f32,h as f32,focal,env("IGOR_SMOOTH_STRENGTH",0.85f32).clamp(0.0,1.0)],flags:[0,1,self.radius,0],wind:[wind_dir.x,wind_dir.z,0.0,0.0],sun:sun.extend(shadow_on as u32 as f32).to_array(),shadow0:centers[0].extend(spans[0]).to_array(),shadow1:centers[1].extend(spans[1]).to_array(),lighting:[lighting as u32 as f32,ao as u32 as f32,0.0,if self.procedural{4.0}else{0.0}],atmosphere:[cam.exposure_scale,0.0,jitter[0],jitter[1]],clip:cam.clip_from_local.to_cols_array_2d()};
   if !jobs.is_empty(){q.write_buffer(&target.jobs,0,bytemuck::cast_slice(&jobs));}
   let mut uniforms=vec![0u8;self.stride as usize*(n+1)];
   uniforms[..size_of::<Params>()].copy_from_slice(bytemuck::bytes_of(&p));
@@ -303,6 +337,10 @@ impl PointRenderer{
   dispatch(if env("IGOR_POINT_SMOOTH",1u32)!=0{9}else{8},0,0,w.div_ceil(8),h.div_ceil(8));
   Ok(stats)
  }
+ /// Selected camera-pass instances by model, before GPU block and pixel culling.
+ pub fn submitted_models(&self)->&[usize;128]{&self.submitted}
+ /// Active procedural mode, 4 for shared recipes or 0 for packed points.
+ pub fn procedural_mode(&self)->u32{if self.procedural{4}else{0}}
  /// Composite measured point coverage into the host's reverse-Z color/depth attachments.
  pub fn draw(&self,pass:&mut wgpu::RenderPass<'_>,key:PipelineKey){
   if let Some(target)=&self.targets{

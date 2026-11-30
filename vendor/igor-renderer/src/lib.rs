@@ -4,6 +4,7 @@ mod gpu;
 mod dense_points;
 mod packed_points;
 mod packed_cache;
+mod procedural_points;
 mod point_gpu;
 pub use point_gpu::{PointRenderer,PointRegion};
 mod scene_canopy;
@@ -50,6 +51,7 @@ pub struct Models {
     indices: Vec<u32>,
     shadow_templates: Vec<Vec<shadow::Point>>,
     point_count:usize,
+    point_procedural:bool,
     point_sources:Vec<packed_cache::Source>,
 }
 
@@ -61,9 +63,16 @@ pub struct Model {
     bounds: Bounds,
 }
 
+impl Model {
+    /// Stable model index within its owning collection.
+    pub fn id(self) -> usize { self.index }
+}
+
 impl Models {
     /// Reserve the standalone per-model share of the mid-canopy geometry budget.
     pub fn new(model_count: usize) -> Self {
+        // Only the two supported modes are selectable on the host.
+        let point_procedural=env("IGOR_PROCEDURAL_POINTS",4u32)!=0;
         Self {
             geometry: trees::TreeGeometry::default(),
             draws: Vec::new(),
@@ -78,11 +87,12 @@ impl Models {
                 let requested=env("IGOR_DENSE_POINTS",6_000_000usize).clamp(1,100_000_000);
                 let budget=env("IGOR_GPU_BUDGET_MIB",4096u64).saturating_mul(1048576);
                 // Leave room for the complete geometric LOD series and frame buffers.
-                if (requested as u64).saturating_mul(model_count as u64).saturating_mul(6)>budget{
+                if !point_procedural&&(requested as u64).saturating_mul(model_count as u64).saturating_mul(6)>budget{
                     eprintln!("Igor requested point density may exceed the configured GPU budget for {model_count} models; lower IGOR_DENSE_POINTS if necessary");
                 }
                 requested
             }else{0},
+            point_procedural,
             point_sources:Vec::new(),
         }
     }
@@ -93,8 +103,8 @@ impl Models {
         self.finish_model(scale, false)
     }
 
-    /// Load the exact authored geometry, but keep its packed point pages in
-    /// memory instead of generating a persistent per-variant binary.
+    /// Load exact authored geometry without generating a persistent binary.
+    /// PROC4 builds shared recipes; legacy mode keeps packed pages in memory.
     /// IGOR_LIBRARY_DENSE_POINTS controls library density independently.
     pub fn load_transient_points(&mut self, path: &Path) -> Result<Model, Box<dyn Error>> {
         let scale = self.geometry.load_model(path)?;
@@ -115,7 +125,12 @@ impl Models {
         let mesh = geometry.mesh_models.pop().expect("the pending model");
         let point_source = if self.point_count != 0 {
             let result = (|| -> Result<packed_cache::Source, Box<dyn Error>> {
-                if transient {
+                if self.point_procedural {
+                    let count = if transient {
+                        env("IGOR_LIBRARY_DENSE_POINTS", self.point_count).clamp(1, 100_000_000)
+                    } else { self.point_count };
+                    packed_cache::Source::procedural(geometry, self.draws.len(), count)
+                } else if transient {
                     let count = env("IGOR_LIBRARY_DENSE_POINTS", self.point_count.min(1_000_000usize))
                         .clamp(1, 100_000_000);
                     packed_cache::Source::transient(geometry, self.draws.len(), count, mesh.lo, mesh.hi)
