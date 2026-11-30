@@ -260,6 +260,7 @@ pub(super) struct PointSummary {
     pub library: usize,
     pub stock_models: usize,
     pub library_models: usize,
+    pub work: igor_renderer::PointWork,
 }
 impl ForestRenderStats {
     pub(super) fn point_summary(&self) -> PointSummary { *self.1.lock().unwrap() }
@@ -435,10 +436,16 @@ fn draw_forest(
                 let camera=chunk.camera(&frame,view,clip,size,exposure_scale);
                 regions.push(PointRegion{region:&chunk.region,camera,anchor:chunk.origin.to_array(),rotation:chunk.rotation.to_array()});
             }
-            match point.prepare(gpu,&queue,ctx.command_encoder(),key,&regions,frame.time) {
+            let recorder=ctx.diagnostic_recorder();
+            let diagnostics=recorder.as_deref();
+            match point.prepare(gpu,&queue,ctx.command_encoder(),key,&regions,frame.time,|encoder,name,commands|{
+                let timer=diagnostics.time_span(encoder,name);
+                commands(encoder);
+                timer.end(encoder);
+            }) {
                 Ok(stats)=>{
                     *frame.stats.0.lock().unwrap()=stats;
-                    let mut summary=PointSummary { mode: if point.procedural_mode()==4 { "PROC4" } else { "Packed PROC0" }, ..Default::default() };
+                    let mut summary=PointSummary { mode: if point.procedural_mode()==4 { "PROC4" } else { "Packed PROC0" }, work:point.work(), ..Default::default() };
                     for species in Species::ALL {
                         for (variant, model) in models.families[species as usize].iter().enumerate() {
                             let n=point.submitted_models()[model.id()];

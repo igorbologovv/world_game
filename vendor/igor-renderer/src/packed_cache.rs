@@ -35,7 +35,7 @@ impl Source {
         let mut pages = Vec::new();
         let mut recipes = vec![0u32; 256];
         let (spacing, counts) = crate::procedural_points::build(
-            geo, model, count, 4_194_304, MAX_BLOCKS, true, &mut recipes,
+            geo, model, count, 8_388_608, 16_384, true, &mut recipes,
             |level, points, blocks, palette| {
                 pages.push(Page { level, points: points.to_vec(), blocks: blocks.to_vec(), palette: *palette });
                 Ok(())
@@ -176,7 +176,7 @@ mod tests{
    }
    Ok(())
   }).unwrap();
-  assert_eq!(counts,vec![1025,257,65]);assert_eq!(totals,counts);
+  assert_eq!(counts,vec![1025,513,257,129]);assert_eq!(totals,counts);
  }
  #[test]fn transient_pages_round_trip(){
   use crate::dense_points::{Cloud, Point};

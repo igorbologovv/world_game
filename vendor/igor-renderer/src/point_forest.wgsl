@@ -114,8 +114,14 @@ fn covered(b:Block)->bool{
 }
 // One job per visible instance; one group per 512-point block.
 // Jobs carry world AABBs and instance transform; points remain model-local.
-struct Job { origin_scale:vec4<f32>, lo:vec3<f32>, first:u32, hi:vec3<f32>, n:u32, turn:u32, stride:u32, band:u32, pad:u32, wind:vec4<f32>, rotation:vec4<f32> }
+struct Job { origin_scale:vec4<f32>, lo:vec3<f32>, first:u32, hi:vec3<f32>, n:u32, turn:u32, stride:u32, band:u32, pad:u32, wind:vec4<f32>, rotation:vec4<f32>, range_starts:vec4<u32>, range_ends:vec4<u32> }
 @group(0) @binding(6) var<storage,read> jobs:array<Job>;
+fn job_block_index(job:Job,i:u32)->u32{
+ if i<job.range_ends.x{return job.range_starts.x+i;}
+ if i<job.range_ends.y{return job.range_starts.y+i-job.range_ends.x;}
+ if i<job.range_ends.z{return job.range_starts.z+i-job.range_ends.y;}
+ return job.range_starts.w+i-job.range_ends.z;
+}
 fn rotate_point(q:vec3<f32>,rotation:vec4<f32>)->vec3<f32>{
  let t=2.0*cross(rotation.xyz,q);
  return q+rotation.w*t+cross(rotation.xyz,t);
@@ -293,7 +299,7 @@ fn shadow_paint(@builtin(workgroup_id) g:vec3<u32>,@builtin(local_invocation_ind
  let job=jobs[p.flags.x+g.y];
  if g.x>=job.n{return;}
  if lane==0u{
-  local_block=blocks[job.first+g.x];
+  local_block=blocks[job_block_index(job,g.x)];
   let bounds=world_bounds(local_block,job);
   let margin=vec3<f32>(abs(job.wind.x)+job.wind.w,job.wind.w*0.28,abs(job.wind.y)+job.wind.w);
   let lo=bounds.lo-margin;let hi=bounds.hi+margin;
@@ -320,13 +326,14 @@ fn paint(g:vec3<u32>,lane:u32,color_pass:bool,band:u32){
  let enabled=p.up.w>0.5;
  if enabled&&!color_pass&&job.band!=band{return;}
  if lane==0u{
-  var b=blocks[job.first+g.x];local_block=b;b.count=b.count&0x7fffffffu;
+  var b=blocks[job_block_index(job,g.x)];local_block=b;b.count=b.count&0x7fffffffu;
   chosen=world_bounds(b,job);
   // Use swept bounds for visibility only, never for point decoding.
   let margin=vec3<f32>(abs(job.wind.x)+job.wind.w,job.wind.w*0.28,abs(job.wind.y)+job.wind.w);
   let swept=Block(chosen.lo-margin,chosen.start,chosen.hi+margin,chosen.count);
   active_block=select(0u,1u,visible(swept));
-  if active_block!=0u&&enabled&&(color_pass||band>0u)&&covered(swept){
+  let seed_pass=(p.flags.y&4u)!=0u&&!color_pass;
+  if active_block!=0u&&enabled&&!seed_pass&&(color_pass||band>0u||(p.flags.y&2u)!=0u)&&covered(swept){
    if !color_pass{atomicAdd(&pixels[count()*2u+2u],1u);atomicAdd(&pixels[count()*2u+3u],(b.count+job.stride-1u)/job.stride);}
    active_block=0u;
   }

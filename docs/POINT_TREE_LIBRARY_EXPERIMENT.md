@@ -37,3 +37,22 @@ Validation: run cargo check -p world-client, cargo test --manifest-path
 vendor/igor-renderer/Cargo.toml, then verify actual WGSL/device validation,
 alpha foliage, wind, shadows, depth against terrain, and frame-time/GPU memory.
 The upstream standalone performance numbers do not establish planetary performance.
+
+## IDX4 and denser LOD experiment
+Default PROC4 now has half-count LODs (rather than quarter-count), with matching
+spacing thresholds and a larger procedural page cap. IDX4 is enabled by default;
+use IGOR_SUPERSORTED_BLOCKS=0 for a matched baseline. The conservative directional
+lookup operates in each tree's quaternion-transformed local frame. Pages below
+64 blocks bypass indexing. IGOR_SEED_ON_BLOCKS and IGOR_SEED_OFF_BLOCKS default
+to 500000 and 350000. IGOR_SHADOW_INDEX=0 disables sun-space index selection.
+Seed blocks are rendered first and included in the owner pass. Candidate ranges
+are conservatively widened, never assumed opaque. Whole streamed-region bounds
+are checked before expanding trees; grouped forest proxy LODs are not yet added.
+F8 lists exact LOD histogram, camera/shadow candidate blocks, seed blocks,
+scheduled groups, dispatches, selected virtual samples and CPU planning time.
+IGOR_GPU_PROFILE=1 enables Bevy render diagnostic logging for clear, seed,
+individual depth and Hi-Z bands, shadows, owner, resolve and host composite.
+GPU measurements are available only when supported by the host device; the CPU
+plan time is not GPU time. Compare stationary same-camera runs with shadows on,
+identical point counts, pixel step and resolution. No performance gain asserted
+until measured. Run cargo check and vendor tests before GPU validation.

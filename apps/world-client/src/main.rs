@@ -50,6 +50,9 @@ fn main() {
                 ..default()
             }),
     );
+    if std::env::var("IGOR_GPU_PROFILE").as_deref()==Ok("1") {
+        app.add_plugins((bevy::render::diagnostic::RenderDiagnosticsPlugin, bevy::diagnostic::LogDiagnosticsPlugin::default()));
+    }
     info!("Loading world assets from {}", assets.directory().display());
     if region.id == PALM_COAST_REGION.id && !assets.directory().join(PALM_MESH).is_file() {
         warn!(
