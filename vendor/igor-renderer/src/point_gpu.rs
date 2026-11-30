@@ -127,6 +127,7 @@ pub struct PointRenderer{
  receiver:crate::shadow_receiver::Receiver,
  base_radius:u32,lod_history:HashMap<TreeKey,point_budget::History>,frame_number:u64,
 }
+fn native_view()->bool{env("IGOR_NATIVE_VIEW",1u32)!=0&&env("IGOR_POINT_FOREST",1u32)!=0}
 const COMPOSITE:&str=r#"
 struct Params { origin:vec4<f32>,forward:vec4<f32>,right:vec4<f32>,up:vec4<f32>,screen:vec4<f32>,flags:vec4<u32>,wind:vec4<f32>,sun:vec4<f32>,shadow0:vec4<f32>,shadow1:vec4<f32>,lighting:vec4<f32>,atmosphere:vec4<f32>,clip:mat4x4<f32> }
 @group(0) @binding(0) var rgb:texture_2d<f32>;
@@ -138,11 +139,66 @@ struct VertexOut { @builtin(position) position:vec4<f32>, @location(0) uv:vec2<f
  return VertexOut(vec4<f32>(xy,0.0,1.0),xy*vec2<f32>(0.5,-0.5)+0.5);
 }
 struct FragmentOut { @location(0) color:vec4<f32>, @builtin(frag_depth) depth:f32 }
+fn native_sky(ray:vec3<f32>)->vec3<f32>{
+ let h=clamp(ray.y,0.0,1.0);let s=max(dot(ray,p.sun.xyz),0.0);
+ let sky=mix(vec3<f32>(0.78,0.83,0.86),vec3<f32>(0.23,0.48,0.77),sqrt(h));
+ let glow=pow(s,24.0)*0.13;let disc=smoothstep(0.99986,0.99995,s)*0.65;
+ return clamp(sky+vec3<f32>(1.0,0.77,0.43)*(glow+disc),vec3<f32>(0.0),vec3<f32>(1.0));
+}
+fn to_linear(c:vec3<f32>)->vec3<f32>{
+ return select(c/12.92,pow((c+0.055)/1.055,vec3<f32>(2.4)),c>vec3<f32>(0.04045));
+}
+// The temporary reference ground is a sphere tangent to the nearest
+// streamed forest region, not the actual heightfield. Use an analytic
+// intersection in local coordinates; no ground mesh is submitted.
+fn native_scene(uv:vec2<f32>,tree:vec4<f32>,tree_z:f32)->FragmentOut{
+ let xy=(uv-0.5)*p.screen.xy/p.screen.z;
+ let ray=normalize(p.forward.xyz+p.right.xyz*xy.x-p.up.xyz*xy.y);
+ let sky=native_sky(ray);
+ var color=sky;var depth=0.00000001;var distance=0.0;
+ let radius=p.wind.z;let o=p.origin.xyz;
+ let b=dot(o,ray)+radius*ray.y;
+ let c=dot(o,o)+2.0*radius*o.y;
+ let disc=b*b-c;
+ if disc>=0.0{
+  let root=sqrt(disc);
+  // Stable near root when looking at the surface from above.
+  var t=-b-root;
+  if -b+root>0.00001{t=c/(-b+root);}
+  if t>0.05{
+   let world=o+ray*t;
+   let clip=p.clip*vec4<f32>(world,1.0);
+   if clip.w>0.0{
+    depth=clamp(clip.z/clip.w,0.00000001,1.0);
+    let a=sin(world.x*0.47+sin(world.z*0.29))*sin(world.z*0.43+world.x*0.09);
+    let base=mix(vec3<f32>(0.27,0.34,0.16),vec3<f32>(0.39,0.43,0.23),0.5+0.25*a);
+    let n=normalize(world+vec3<f32>(0.0,radius,0.0));
+    let light=0.55+0.45*max(dot(n,p.sun.xyz),0.0);
+    color=base*light;distance=t;
+   }
+  }
+ }
+ if tree.a>=0.5&&tree_z>depth{
+  color=tree.rgb;depth=tree_z;
+  // Reverse-Z infinite perspective: recover the forward distance from
+  // the near coefficient of the host projection using its camera ray.
+  let clip=p.clip*vec4<f32>(o+ray,1.0);
+  let clip0=p.clip*vec4<f32>(o,1.0);
+  let dz=clip.z-clip0.z;let dw=clip.w-clip0.w;
+  distance=clamp((clip0.z-tree_z*clip0.w)/max(tree_z*dw-dz,0.00000001),0.0,4000.0);
+ }
+ if distance>0.0{
+  let haze=native_sky(vec3<f32>(ray.x,max(ray.y,0.0),ray.z));
+  color=mix(color,haze,1.0-exp(-p.wind.w*min(distance,4000.0)));
+ }
+ return FragmentOut(vec4<f32>(to_linear(color),1.0),depth);
+}
 @fragment fn fs(input:VertexOut)->FragmentOut{
  let size=textureDimensions(rgb);
  let q=vec2<i32>(clamp(input.uv*vec2<f32>(size),vec2<f32>(0.0),vec2<f32>(size-1u)));
  let c=textureLoad(rgb,q,0);
  let z=textureLoad(depth,q,0).x;
+ if p.wind.z>0.0{return native_scene(input.uv,c,z);}
  if c.a<0.5||z<=0.0{discard;}
  let linear=select(c.rgb/12.92,pow((c.rgb+0.055)/1.055,vec3<f32>(2.4)),c.rgb>vec3<f32>(0.04045));
  return FragmentOut(vec4<f32>(linear*p.atmosphere.x,1.0),z);
@@ -223,8 +279,8 @@ impl PointRenderer{
   let composite_pl=d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor{label:None,bind_group_layouts:&[Some(&composite_layout)],immediate_size:0});
   let composite_shader=d.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("Igor point depth composite"),source:wgpu::ShaderSource::Wgsl(COMPOSITE.into())});
   let stride=(size_of::<Params>() as u64).div_ceil(u64::from(limits.min_uniform_buffer_offset_alignment).max(1))*u64::from(limits.min_uniform_buffer_offset_alignment).max(1);
-  let base_radius=env("IGOR_SPLAT_RADIUS",1u32).min(12);
-  let radius=env("IGOR_ADAPTIVE_SPLAT_MAX",3u32).clamp(base_radius,12);
+  let base_radius=env("IGOR_SPLAT_RADIUS",if native_view(){2u32}else{1u32}).min(12);
+  let radius=env("IGOR_ADAPTIVE_SPLAT_MAX",if native_view(){base_radius}else{3u32}).clamp(base_radius,12);
   Ok(Self{pages,templates,palettes,sun_depth,materials,atlas,atlas_sampler,alpha_masks,procedural,submitted:[0;128],dirs,index_mode,adaptive:false,work:PointWork::default(),receiver:crate::shadow_receiver::Receiver::new(d),layout,composite_layout,composite_pl,composite_shader,pipelines:HashMap::new(),compute,targets:None,stride,static_bytes,budget,radius,base_radius,lod_history:HashMap::new(),frame_number:0})
  }
  fn ensure_targets(&mut self,d:&wgpu::Device,w:u32,h:u32,jobs:u64,uniforms:u64)->Result<(),Error>{
@@ -367,7 +423,7 @@ impl PointRenderer{
   let cull_ms=cull_start.elapsed().as_secs_f32()*1000.0;
   let index_start=std::time::Instant::now();
   let mut stats=Stats::default();
-  let step=env("IGOR_FOREST_PIXEL_STEP",0.6f32).clamp(0.1,4.0);let budget=env("IGOR_POINT_BUDGET",20_000_000u64);
+  let step=env("IGOR_FOREST_PIXEL_STEP",if native_view(){0.8f32}else{0.6f32}).clamp(0.1,4.0);let budget=env("IGOR_POINT_BUDGET",20_000_000u64);
   let shadow_step=env("IGOR_SHADOW_PIXEL_STEP",0.9f32).clamp(0.5,3.0);
   let lod_factor=if self.procedural{2.0}else{1.0};
   let level_for=|m:&Template,scale:f32,spacing:f32|((spacing/(m.spacing*scale).max(0.000001)).log2()*lod_factor).floor().max(0.0).min((m.levels.len()-1) as f32) as usize;
@@ -394,10 +450,10 @@ impl PointRenderer{
   }
   if frame_number%60==0{history.retain(|_,v|frame_number.saturating_sub(v.last_seen)<=120);}
   let smooth=env("IGOR_POINT_SMOOTH",1u32)!=0;
-  let reconstruct_surface=self.procedural&&smooth&&env("IGOR_SURFACE_RECONSTRUCT",1u32)!=0;
+  let reconstruct_surface=self.procedural&&smooth&&env("IGOR_SURFACE_RECONSTRUCT",if native_view(){0u32}else{1u32})!=0;
   // Reconstruction deliberately uses round support, not the experimental
   // binary masks, so it can interpolate without discontinuous mask edges.
-  let masked_splats=self.procedural&&!reconstruct_surface&&env("IGOR_SPLAT_MASKS",1u32)!=0;
+  let masked_splats=self.procedural&&!reconstruct_surface&&env("IGOR_SPLAT_MASKS",if native_view(){0u32}else{1u32})!=0;
   let mut work=PointWork{index_mode:self.index_mode,workers:planner_workers(),cull_ms,masked_splats,reconstruct_surface,
    requested:allocation.requested,minimum:allocation.minimum,selected:allocation.selected,
    sample_budget:budget,degraded:allocation.degraded,omitted:allocation.omitted,lod_changes,lod_held,max_radius:self.radius,..Default::default()};
@@ -514,7 +570,7 @@ impl PointRenderer{
   let target=self.targets.as_ref().unwrap();
   let clip=cam.clip_from_local*(cam.origin+cam.forward).extend(1.0);
   let jitter=[clip.x/clip.w*w as f32*0.5,-clip.y/clip.w*h as f32*0.5];
-  let p=Params{origin:cam.origin.extend(0.0).to_array(),forward:cam.forward.extend(0.0).to_array(),right:cam.right.extend(0.0).to_array(),up:cam.up.extend(1.0).to_array(),screen:[w as f32,h as f32,focal,env("IGOR_SMOOTH_STRENGTH",0.85f32).clamp(0.0,1.0)],flags:[0,1,self.radius,self.base_radius],wind:[wind_dir.x,wind_dir.z,0.0,0.0],sun:sun.extend(shadow_on as u32 as f32).to_array(),shadow0:centers[0].extend(spans[0]).to_array(),shadow1:centers[1].extend(spans[1]).to_array(),lighting:[lighting as u32 as f32,ao as u32 as f32,masked_splats as u32 as f32,if self.procedural{4.0}else{0.0}],atmosphere:[cam.exposure_scale,reconstruct_surface as u32 as f32,jitter[0],jitter[1]],clip:cam.clip_from_local.to_cols_array_2d()};
+  let p=Params{origin:cam.origin.extend(0.0).to_array(),forward:cam.forward.extend(0.0).to_array(),right:cam.right.extend(0.0).to_array(),up:cam.up.extend(1.0).to_array(),screen:[w as f32,h as f32,focal,env("IGOR_SMOOTH_STRENGTH",0.85f32).clamp(0.0,1.0)],flags:[0,1,self.radius,self.base_radius],wind:[wind_dir.x,wind_dir.z,if native_view(){DVec3::from_array(first.anchor).length() as f32}else{0.0},env("IGOR_FOG_DENSITY",0.0018f32).clamp(0.0,0.03)],sun:sun.extend(shadow_on as u32 as f32).to_array(),shadow0:centers[0].extend(spans[0]).to_array(),shadow1:centers[1].extend(spans[1]).to_array(),lighting:[lighting as u32 as f32,ao as u32 as f32,masked_splats as u32 as f32,if self.procedural{4.0}else{0.0}],atmosphere:[cam.exposure_scale,reconstruct_surface as u32 as f32,jitter[0],jitter[1]],clip:cam.clip_from_local.to_cols_array_2d()};
   if !jobs.is_empty(){q.write_buffer(&target.jobs,0,bytemuck::cast_slice(&jobs));}
   if !spacings.is_empty(){q.write_buffer(&target.pixels,pixel_bytes(w,h,self.radius)-SPACING_BYTES,bytemuck::cast_slice(&spacings));}
   let mut uniforms=vec![0u8;self.stride as usize*(n+1)];

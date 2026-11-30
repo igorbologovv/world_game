@@ -180,3 +180,27 @@ restores previous resolve; IGOR_SPLAT_MASKS=0 then selects its circular mode.
 The 60M camera budget is a suggested test configuration, not a new default.
 Reconstruction can smooth texture detail or bridge real small leaf gaps and
 cost more ALU; image quality and GPU timing are not established until tested.
+
+## Native Igor camera experiment (stage 1)
+IGOR_NATIVE_VIEW=1 is the default for point rendering in this experimental
+branch. The world camera uses its own IgorNative3d camera schedule instead
+of Core3d, with clear, Igor forest, 2D Bevy UI and final presentation blit.
+Its render layers are empty so Bevy 3D mesh visibility is not requested.
+The camera no longer executes Bevy opaque, transparent, atmosphere or
+post-processing passes. Bevy's RenderApp/device, attachment allocation,
+UI and presentation remain, and installed plugins may still prepare render
+resources globally. Game ECS, movement, collision and streaming are unchanged.
+The native compositor supplies the standalone sky approximation, distance
+fog and a temporary analytic sphere tangent to the reference forest region.
+This is NOT the actual planet terrain: elevation, water, grass, other meshes
+and terrain shadows have not been ported. Tree lighting/shadow maps remain.
+The diagnostic sphere may intersect trees or change slightly between reference
+regions. Default native visual settings are fixed radius 2, original smooth
+resolve, no masks/reconstruction and pixel step 0.8. Half-count LODs, IDX4,
+CPU pooling, cache, hard point budget and LOD history remain intact.
+IGOR_NATIVE_VIEW=0 restores the previous hybrid camera on the next launch;
+IGOR_POINT_FOREST=0 also retains the old explicit mesh baseline. F8 labels
+Igor native PROC4. This isolates camera passes, not all Bevy GPU resource
+preparation; do not interpret this as completion of the full renderer port.
+Validate cargo check, UI, movement, actual camera schedule, scene presentation,
+identical tree view/LOD, and timing against the hybrid baseline.

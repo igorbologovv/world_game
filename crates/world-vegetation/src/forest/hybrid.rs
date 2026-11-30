@@ -7,11 +7,13 @@ use std::{
 
 use bevy::{
     camera::{Exposure, MainPassResolutionOverride, Viewport},
-    core_pipeline::{core_3d::{main_opaque_pass_3d, main_transparent_pass_3d}, schedule::Core3d, Core3dSystems},
+    core_pipeline::{core_3d::{main_opaque_pass_3d, main_transparent_pass_3d}, schedule::Core3d, upscaling::upscaling, Core3dSystems},
+    ecs::schedule::ScheduleLabel,
+    camera::visibility::RenderLayers,
     math::{DQuat, DVec3},
     prelude::*,
     render::{
-        camera::{ExtractedCamera, TemporalJitter},
+        camera::{CameraRenderGraph, ExtractedCamera, TemporalJitter},
         diagnostic::RecordDiagnostics,
         render_resource::{RenderPassDescriptor, StoreOp},
         renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery},
@@ -33,12 +35,59 @@ use super::{
     textures, MeshBuilder, Species, VegetationSettings, FOLIAGE_CUTOFF,
 };
 
+// The native camera schedule deliberately does not execute Core3d's mesh,
+// atmosphere, shadow, transmission or post-processing passes. Bevy still
+// provides the device, view attachments, window presentation and 2D UI.
+#[derive(ScheduleLabel, Clone, Debug, PartialEq, Eq, Hash)]
+struct IgorNative3d;
+
+fn native_view()->bool {
+    std::env::var("IGOR_NATIVE_VIEW").as_deref()!=Ok("0")
+        && std::env::var("IGOR_POINT_FOREST").as_deref()!=Ok("0")
+}
+fn select_native_camera(
+    mut commands: Commands,
+    mut cameras: Query<(Entity,&mut CameraRenderGraph),With<WorldCamera>>,
+){
+    if !native_view(){return;}
+    for (entity,mut graph) in &mut cameras{
+        if graph.0!=IgorNative3d.intern(){
+            graph.set(IgorNative3d);
+            // No Bevy 3D meshes are needed by this view. The placement
+            // stream and the Igor GPU planner use their own bounds.
+            commands.entity(entity).insert(RenderLayers::none());
+            info!("Igor native camera active (Bevy 3D passes bypassed)");
+        }
+    }
+}
+fn clear_native(
+    view: ViewQuery<(&ViewTarget,&ViewDepthStencilTexture)>,
+    mut ctx: RenderContext,
+){
+    let (color,depth)=view.into_inner();
+    let mut attachment=color.get_color_attachment();
+    attachment.ops.load=bevy::render::render_resource::LoadOp::Clear(
+        bevy::render::render_resource::Color { r:0.23,g:0.34,b:0.48,a:1.0 }
+    );
+    let mut depth_attachment=depth.get_attachment(StoreOp::Store);
+    if let Some(ops)=depth_attachment.depth_ops.as_mut(){
+        ops.load=bevy::render::render_resource::LoadOp::Clear(0.0);
+    }
+    let _pass=ctx.command_encoder().begin_render_pass(&RenderPassDescriptor{
+        label:Some("igor_native_clear"),
+        color_attachments:&[Some(attachment)],
+        depth_stencil_attachment:Some(depth_attachment),
+        ..default()
+    });
+}
 pub(super) fn install(app: &mut App) {
     app.init_resource::<ForestRenderStats>();
     if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
         render_app
             .init_resource::<ForestFrame>()
             .add_systems(ExtractSchedule, extract)
+            .add_schedule(Schedule::new(IgorNative3d))
+            .add_systems(IgorNative3d,(clear_native,draw_forest,bevy::ui_render::ui_pass,upscaling).chain())
             .add_systems(
                 Core3d,
                 draw_forest
@@ -49,6 +98,7 @@ pub(super) fn install(app: &mut App) {
             );
         app.init_resource::<ModelLoading>()
             .add_systems(Startup, request_models)
+            .add_systems(PostUpdate,select_native_camera)
             .add_systems(Update, finish_models.before(super::streaming::stream));
     }
 }
@@ -380,11 +430,13 @@ fn draw_forest(
     };
     let gpu = device.wgpu_device();
     let mut clip = view.clip_from_view;
-    if let Some(jitter) = jitter {
-        jitter.jitter_projection(&mut clip, size.as_vec2());
+    if !native_view(){
+        if let Some(jitter) = jitter {
+            jitter.jitter_projection(&mut clip, size.as_vec2());
+        }
     }
     // Igor's authored lighting is calibrated at the world camera's original EV100.
-    let exposure_scale = camera.exposure / (Exposure { ev100: 13.0 }).exposure();
+    let exposure_scale = if native_view(){1.0}else{camera.exposure / (Exposure { ev100: 13.0 }).exposure()};
     let visible: Vec<_> = frame
         .chunks
         .iter()
@@ -446,7 +498,7 @@ fn draw_forest(
             }) {
                 Ok(stats)=>{
                     *frame.stats.0.lock().unwrap()=stats;
-                    let mut summary=PointSummary { mode: if point.procedural_mode()==4 { "PROC4" } else { "Packed PROC0" }, work:point.work(), ..Default::default() };
+                    let mut summary=PointSummary { mode: if native_view(){if point.procedural_mode()==4{"Igor native PROC4"}else{"Igor native PROC0"}}else if point.procedural_mode()==4 { "PROC4" } else { "Packed PROC0" }, work:point.work(), ..Default::default() };
                     for species in Species::ALL {
                         for (variant, model) in models.families[species as usize].iter().enumerate() {
                             let n=point.submitted_models()[model.id()];
@@ -458,7 +510,7 @@ fn draw_forest(
                     let recorder=ctx.diagnostic_recorder();
                     let diagnostics=recorder.as_deref();
                     let offset=viewport.as_ref().map_or([0.0,0.0],|v|v.physical_position.as_vec2().to_array());
-                    if point.prepare_shadow_receiver(gpu,&queue,key,depth.texture(),offset){
+                    if !native_view()&&point.prepare_shadow_receiver(gpu,&queue,key,depth.texture(),offset){
                         let mut pass=ctx.command_encoder().begin_render_pass(&RenderPassDescriptor{
                             label:Some("igor_ground_shadows"),
                             color_attachments:&[Some(color.get_color_attachment())],
