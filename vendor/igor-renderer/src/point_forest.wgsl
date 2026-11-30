@@ -644,6 +644,181 @@ fn tile_sample(q:vec2<i32>,side:u32)->Sample{
  return Sample(v.x,v.y);
 }
 fn tile_radius(q:vec2<i32>,side:u32)->f32{return bitcast<f32>(resolve_tile[u32(q.x)+u32(q.y)*side].z);}
+// Bounded, edge-aware moving least squares on measured screen-space
+// centers. No interpolated point is written back into the visibility buffer.
+struct SurfaceAnchor{
+ s:Sample,
+ q:vec2<i32>,
+ depth:f32,
+ rgb:vec3<f32>,
+}
+fn valid_sample(s:Sample)->bool{return s.d!=EMPTY&&s.owner!=EMPTY;}
+// Only fill a tiny uncovered gap with measured samples on opposite sides.
+// The two points must belong to the same tree and be close in depth/color.
+fn reconstruct_gap(center:vec2<i32>,side:u32,r:i32)->SurfaceAnchor{
+ var best=SurfaceAnchor(Sample(EMPTY,EMPTY),center,1e30,vec3<f32>(0.0));
+ let axes=array<vec2<i32>,4>(vec2<i32>(1,0),vec2<i32>(0,1),vec2<i32>(1,1),vec2<i32>(1,-1));
+ let reach=min(r,2);
+ for(var axis=0u;axis<4u;axis++){
+  let dir=axes[axis];
+  var a=Sample(EMPTY,EMPTY);var b=Sample(EMPTY,EMPTY);var da=0;var db=0;
+  for(var k=1;k<=reach;k++){
+   let sa=tile_sample(center-dir*k,side);
+   if valid_sample(sa){a=sa;da=k;break;}
+  }
+  if !valid_sample(a){continue;}
+  for(var k=1;k<=reach;k++){
+   let sb=tile_sample(center+dir*k,side);
+   if valid_sample(sb){b=sb;db=k;break;}
+  }
+  if !valid_sample(b)||owner_tree(a.owner)!=owner_tree(b.owner){continue;}
+  let gap=f32(da+db)*length(vec2<f32>(dir));
+  if gap>4.0{continue;}
+  let za=camera_depth(a.d);let zb=camera_depth(b.d);
+  let world_gap=gap*min(za,zb)/p.screen.z;
+  if world_gap>0.45||abs(za-zb)>clamp(0.012+world_gap*0.8,0.02,0.24){continue;}
+  let ca=owner_rgb(a.owner);let cb=owner_rgb(b.owner);
+  let dc=ca-cb;
+  if dot(dc,dc)>0.09{continue;}
+  let t=f32(da)/f32(da+db);
+  let zz=1.0/mix(1.0/za,1.0/zb,t);
+  if zz<best.depth{
+   best=SurfaceAnchor(a,center-dir*da,zz,sqrt(mix(ca*ca,cb*cb,t)));
+  }
+ }
+ return best;
+}
+fn finish_reconstructed(id:vec2<u32>,out_q:vec2<i32>,anchor_q:vec2<i32>,z:f32,rgb:vec3<f32>,normal:vec4<f32>){
+ let world=point_world(out_q,z);
+ var color=rgb;
+ if p.lighting.x>0.5{
+  color=shade_surface(color,world,normal,ambient_visibility(anchor_q,z),false);
+ }
+ let clip=p.clip*vec4<f32>(world,1.0);
+ textureStore(result,vec2<i32>(id),vec4<f32>(color,1.0));
+ textureStore(depth_out,vec2<i32>(id),vec4<f32>(clamp(clip.z/clip.w,0.0,1.0),0.0,0.0,0.0));
+}
+fn reconstruct_surface(id:vec2<u32>,center:vec2<i32>,side:u32,r:i32){
+ let out_q=vec2<i32>(id)+vec2<i32>(r);
+ // Select a front-surface anchor from actual adaptive coverage. Color is
+ // reconstructed below from a distance-weighted neighborhood, not painted
+ // as a flat stamp of this winning sample.
+ var anchor=SurfaceAnchor(Sample(EMPTY,EMPTY),center,1e30,vec3<f32>(0.0));
+ for(var y=-r;y<=r;y++){for(var x=-r;x<=r;x++){
+  let off=vec2<i32>(x,y);let q=center+off;
+  let s=tile_sample(q,side);
+  if !valid_sample(s)||s.d>anchor.s.d{continue;}
+  let rr=tile_radius(q,side);
+  if f32(x*x+y*y)>rr*rr+0.001{continue;}
+  if s.d<anchor.s.d||(s.d==anchor.s.d&&s.owner<anchor.s.owner){
+   anchor=SurfaceAnchor(s,q,camera_depth(s.d),owner_rgb(s.owner));
+  }
+ }}
+ // Prefer a true measured center on the same local layer. This removes
+ // nearest-depth bias on sloping surfaces without selecting background.
+ let measured=tile_sample(center,side);
+ if valid_sample(measured)&&valid_sample(anchor.s)&&owner_tree(measured.owner)==owner_tree(anchor.s.owner){
+  let mz=camera_depth(measured.d);
+  let slack=clamp(0.008+2.0*anchor.depth/p.screen.z,0.012,0.24);
+  if abs(mz-anchor.depth)<=slack{
+   anchor=SurfaceAnchor(measured,center,mz,owner_rgb(measured.owner));
+  }
+ }
+ var bridged=false;
+ if !valid_sample(anchor.s){
+  anchor=reconstruct_gap(center,side,r);bridged=valid_sample(anchor.s);
+ }
+ if !valid_sample(anchor.s){
+  finish_pixel(id,out_q,EMPTY,vec3<f32>(0.0),EMPTY,out_q);
+  return;
+ }
+ let tree=owner_tree(anchor.s.owner);
+ let zref=anchor.depth;
+ let pixel_world=zref/p.screen.z;
+ // Fit a local plane in normalized inverse depth, which is affine for a
+ // perspective-projected planar surface. Use centered covariance to
+ // avoid poorly conditioned sums of large world coordinates.
+ var sw=0.0;var sq=vec2<f32>(0.0);var sv=0.0;
+ var sqq=vec3<f32>(0.0);var sqv=vec2<f32>(0.0);var svv=0.0;
+ var sc=vec3<f32>(0.0);var n=0u;
+ var lo_z=zref;var hi_z=zref;
+ let anchor_offset=vec2<f32>(anchor.q-center);
+ let support_radius=min(f32(r),max(1.5,tile_radius(anchor.q,side)+0.75));
+ for(var y=-r;y<=r;y++){for(var x=-r;x<=r;x++){
+  let q=vec2<f32>(f32(x),f32(y));let d2=dot(q,q);
+  if d2>support_radius*support_radius+0.001{continue;}
+  let s=tile_sample(center+vec2<i32>(x,y),side);
+  if !valid_sample(s)||owner_tree(s.owner)!=tree{continue;}
+  let z=camera_depth(s.d);
+  let separation=max(1.0,length(q-anchor_offset));
+  // Reject other depth layers even if they belong to the same tree.
+  let tolerance=clamp(0.012+pixel_world*separation*1.6,0.018,0.40);
+  let dz=abs(z-zref);
+  if dz>=tolerance{continue;}
+  let color=owner_rgb(s.owner);
+  let dc=color-anchor.rgb;
+  if dot(dc,dc)>0.24{continue;}
+  // Smooth compact spatial support, continuous depth and color weights.
+  // In contrast to binary splats these weights don't jump at stamp edges.
+  let spatial=max(0.0,1.0-d2/max(support_radius*support_radius,0.01));
+  let dw=1.0-dz/tolerance;
+  let weight=spatial*spatial*dw*dw/(1.0+2.5*dot(dc,dc));
+  if weight<=0.00001{continue;}
+  let v=zref/z-1.0;
+  sw+=weight;sq+=q*weight;sv+=v*weight;
+  sqq+=vec3<f32>(q.x*q.x,q.x*q.y,q.y*q.y)*weight;
+  sqv+=q*v*weight;svv+=v*v*weight;
+  sc+=color*color*weight;n+=1u;
+  lo_z=min(lo_z,z);hi_z=max(hi_z,z);
+ }}
+ let anchor_world_q=out_q+anchor.q-center;
+ if n<2u||sw<0.0001{
+  if bridged{
+   finish_reconstructed(id,out_q,anchor_world_q,zref,anchor.rgb,vec4<f32>(0.0,1.0,0.0,0.0));
+  }else{
+   finish_pixel(id,out_q,anchor.s.d,anchor.rgb,anchor.s.owner,anchor_world_q);
+  }
+  return;
+ }
+ let strength=clamp(p.screen.w,0.0,1.0);
+ let rgb=sqrt(max(mix(anchor.rgb*anchor.rgb,sc/sw,strength),vec3<f32>(0.0)));
+ let mq=sq/sw;let mv=sv/sw;
+ let cov=sqq/sw-vec3<f32>(mq.x*mq.x,mq.x*mq.y,mq.y*mq.y);
+ let cross_v=sqv/sw-mq*mv;
+ let det=cov.x*cov.z-cov.y*cov.y;
+ var depth=zref;
+ var normal=surface_normal(anchor_world_q,camera_depth(anchor.s.d),anchor.s.owner);
+ if n>=3u&&det>0.025{
+  let slope=vec2<f32>(cov.z*cross_v.x-cov.y*cross_v.y,cov.x*cross_v.y-cov.y*cross_v.x)/det;
+  let intercept=mv-dot(slope,mq);
+  let residual=max(0.0,svv/sw-mv*mv-dot(slope,cross_v));
+  let error=sqrt(residual)*zref;
+  let tolerance=clamp(0.006+pixel_world*0.75,0.010,0.16);
+  // Fail closed on mixed layers and ill-conditioned neighborhoods.
+  if error<tolerance&&1.0+intercept>0.01{
+   let predicted=zref/(1.0+intercept);
+   let allowance=clamp(pixel_world*0.75,0.005,0.12);
+   if predicted>=lo_z-allowance&&predicted<=hi_z+allowance{
+    let confidence=(1.0-smoothstep(tolerance*0.35,tolerance,error))*strength;
+    depth=mix(zref,clamp(predicted,lo_z,hi_z),confidence);
+    let dz=-depth*depth/zref*slope;
+    let ray=camera_ray(vec2<f32>(id)+0.5);
+    let tx=p.right.xyz*(depth/p.screen.z)+ray*dz.x;
+    let ty=-p.up.xyz*(depth/p.screen.z)+ray*dz.y;
+    var nn=cross(tx,ty);let nn2=dot(nn,nn);
+    if nn2>1e-14{
+     nn=nn*inverseSqrt(nn2);
+     if dot(nn,p.forward.xyz)>0.0{nn=-nn;}
+     // Blend rather than abruptly switching between inferred normals.
+     let mixed=mix(normal.xyz,nn,confidence);
+     normal=vec4<f32>(normalize(mixed+vec3<f32>(0.0,0.000001,0.0)),mix(normal.w,1.0,confidence));
+    }
+   }
+  }
+ }
+ finish_reconstructed(id,out_q,anchor_world_q,depth,rgb,normal);
+}
+
 @compute @workgroup_size(8,8)
 fn resolve_smooth(@builtin(workgroup_id) group:vec3<u32>,
                   @builtin(local_invocation_id) local:vec3<u32>,
@@ -658,6 +833,10 @@ fn resolve_smooth(@builtin(workgroup_id) group:vec3<u32>,
  let id=base+local.xy;
  if any(id>=dims()){return;}
  let center=vec2<i32>(local.xy)+vec2<i32>(r);
+ if p.atmosphere.y>0.5{
+  reconstruct_surface(id,center,side,r);
+  return;
+ }
  var z=EMPTY;var owner_id=EMPTY;var winner_q=vec2<i32>(id)+vec2<i32>(r);
  for(var y=-r;y<=r;y++){for(var x=-r;x<=r;x++){
   let s=tile_sample(center+vec2<i32>(x,y),side);

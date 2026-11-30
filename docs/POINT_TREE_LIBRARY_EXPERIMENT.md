@@ -162,3 +162,21 @@ samples of the same tree. The mask may extend to the square halo corners,
 so the existing max-radius XY padding remains conservative. No change to
 point budget, cache format, forest range, or source geometry. F8 labels
 masked vs circle. GPU cost and appearance require same-camera validation.
+
+## Local surface reconstruction experiment
+PROC4 defaults to IGOR_SURFACE_RECONSTRUCT=1 with the smooth resolve enabled.
+The existing tiled resolve reads measured centers and chooses an anchor on the
+front surface (favoring a same-layer measured center). A compact spatial,
+depth and color weight reconstructs linear-light color from same-tree samples.
+Weighted local least squares in normalized inverse depth estimates a plane
+and normal; ill-conditioned/high-residual fits retain the anchor depth. The
+fitted depth is bounded by the local measured depth range. Tiny uncovered gaps
+can be filled only between opposing measured samples with matching tree ID,
+close depth/color and bounded screen/world separation. Reconstructed pixels
+are not used as new samples or Hi-Z occluders. Lighting uses the reconstructed
+pixel position and fitted normal where supported. No temporal history or new
+GPU pass/buffer. Binary masks are bypassed in this mode. IGOR_SURFACE_RECONSTRUCT=0
+restores previous resolve; IGOR_SPLAT_MASKS=0 then selects its circular mode.
+The 60M camera budget is a suggested test configuration, not a new default.
+Reconstruction can smooth texture detail or bridge real small leaf gaps and
+cost more ALU; image quality and GPU timing are not established until tested.

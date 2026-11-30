@@ -71,7 +71,7 @@ pub(super) fn update(
         points.work.seed_blocks,points.work.scheduled,points.work.dispatches,
         points.work.selected,if points.work.sample_budget==0{"unlimited".to_owned()}else{points.work.sample_budget.to_string()},points.work.requested,
         points.work.minimum,points.work.degraded,points.work.omitted,
-        points.work.lod_changes,points.work.lod_held,points.work.max_radius,if points.work.masked_splats{"masked"}else{"circle"},points.work.shadow_samples,points.work.plan_ms,
+        points.work.lod_changes,points.work.lod_held,points.work.max_radius,if points.work.reconstruct_surface{"surface"}else if points.work.masked_splats{"masked"}else{"circle"},points.work.shadow_samples,points.work.plan_ms,
         points.work.workers,points.work.cull_ms,points.work.index_ms,points.work.merge_ms,
         points.work.lods.iter().enumerate().filter(|(_,n)|**n!=0).map(|(i,n)|format!("{i}:{n}")).collect::<Vec<_>>().join(" "),
         data.unsampled, data.jobs, settings.forest_range,
