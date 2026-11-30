@@ -142,3 +142,23 @@ This change targets startup time, not FPS. The existing gitignore excludes
 one 'Igor PROC4 cache saved' per newly built model and 'cache hit' on next run.
 A unit test compares every serialized page and descriptor against its source
 and rejects wrong density, corrupt checksum and truncation.
+
+## Material-aware irregular splats
+PROC4 defaults to stable irregular masks for enlarged adaptive splats; set
+IGOR_SPLAT_MASKS=0 to compare the original circles. Four dense 5x5 foliage
+masks are rotated in quarter-turns. Wood uses tapered elongated footprints
+oriented by the tree's projected up vector, with deterministic oblique
+variation. Alpha-cutoff and green-color proxies distinguish foliage from
+wood; this is not exact branch/trunk segmentation. Small near-field splats
+retain the circular footprint. A stable planetary placement hash and the
+recipe sample sequence select the shape; no screen position or frame number
+is used as a seed. Five low bits of the positive camera-depth key store the
+shape, preserving RGB565 and the existing buffer layout. Depth and owner
+use the identical packed key; all camera-depth reconstruction strips the
+metadata. This quantizes depth to 32 adjacent float values; Hi-Z's existing
+relative safety margin exceeds that quantization. Shadow depth is unchanged.
+Both resolve paths use the same coverage rule; smoothing only mixes covered
+samples of the same tree. The mask may extend to the square halo corners,
+so the existing max-radius XY padding remains conservative. No change to
+point budget, cache format, forest range, or source geometry. F8 labels
+masked vs circle. GPU cost and appearance require same-camera validation.

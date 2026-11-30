@@ -12,6 +12,12 @@ struct Block { lo:vec3<f32>,start:u32,hi:vec3<f32>,count:u32 }
 const SHADOW_RES:u32=1024u;
 const SHADOW_AREA:u32=SHADOW_RES*SHADOW_RES;
 const EMPTY:u32=0xffffffffu;
+const SHAPE_BITS:u32=31u;
+// Camera depth carries five metadata bits when masks are enabled. The
+// positive f32 bit ordering is preserved except within a 32-ULP bucket.
+fn camera_depth(key:u32)->f32{
+ return bitcast<f32>(select(key,key&~SHAPE_BITS,p.lighting.z>0.5&&key!=EMPTY));
+}
 fn dims()->vec2<u32>{return vec2<u32>(p.screen.xy);}
 fn padded()->vec2<u32>{return dims()+vec2<u32>(2u*p.flags.z);}
 fn count()->u32{return padded().x*padded().y;}
@@ -239,7 +245,7 @@ fn detailed_rgb(d:u32,b:vec2<f32>)->vec3<f32>{
  let color=texel_color(d,b);
  return pow(clamp(color.rgb*bitcast<f32>(recipe_word(d+20u)),vec3<f32>(0.0),vec3<f32>(1.0)),vec3<f32>(1.0/2.2));
 }
-struct LocalSample{pos:vec3<f32>,word:u32,rgb:vec3<f32>,valid:bool,descriptor:u32,bary:vec2<f32>}
+struct LocalSample{pos:vec3<f32>,word:u32,rgb:vec3<f32>,valid:bool,descriptor:u32,bary:vec2<f32>,seed:u32}
 fn local_sample(b:Block,j:u32)->LocalSample{
  if p.lighting.w>0.5{
   // The common one-segment case needs no search. Binary search bounds
@@ -268,19 +274,19 @@ fn local_sample(b:Block,j:u32)->LocalSample{
   if uv.x+uv.y>1.0{uv=vec2<f32>(1.0)-uv;}
   let pos=a+e1*uv.x+e2*uv.y;
   if p.lighting.w>2.5{
-   return LocalSample(pos,(entry>>8u)<<24u,vec3<f32>(0.0),mask_coverage(d,uv),d,uv);
+   return LocalSample(pos,(entry>>8u)<<24u,vec3<f32>(0.0),mask_coverage(d,uv),d,uv,seq);
   }
   if p.lighting.w>1.5{
    let color=texel_color(d,uv);
    let valid=color.a>=materials[recipe_word(d+13u)].params.x;
    let rgb=pow(clamp(color.rgb*bitcast<f32>(recipe_word(d+20u)),vec3<f32>(0.0),vec3<f32>(1.0)),vec3<f32>(1.0/2.2));
-   return LocalSample(pos,(entry>>8u)<<24u,rgb,valid,d,uv);
+   return LocalSample(pos,(entry>>8u)<<24u,rgb,valid,d,uv,seq);
   }
-  return LocalSample(pos,(entry>>8u)<<24u,vec3<f32>(0.0),true,d,uv);
+  return LocalSample(pos,(entry>>8u)<<24u,vec3<f32>(0.0),true,d,uv,seq);
  }
  let pt=points[b.start+j];
  let q=vec3<f32>(f32(pt&255u),f32((pt>>8u)&255u),f32((pt>>16u)&255u))/255.0;
- return LocalSample(b.lo+q*(b.hi-b.lo),pt,vec3<f32>(0.0),true,0u,vec2<f32>(0.0));
+ return LocalSample(b.lo+q*(b.hi-b.lo),pt,vec3<f32>(0.0),true,0u,vec2<f32>(0.0),0u);
 }
 fn sun_right()->vec3<f32>{return normalize(cross(vec3<f32>(0.0,1.0,0.0),p.sun.xyz));}
 fn sun_up()->vec3<f32>{return cross(p.sun.xyz,sun_right());}
@@ -321,6 +327,36 @@ fn shadow_paint(@builtin(workgroup_id) g:vec3<u32>,@builtin(local_invocation_ind
   atomicMin(&sun_depth[job.band*SHADOW_AREA+xy.x+xy.y*SHADOW_RES],bitcast<u32>(s.z));
  }
 }
+fn shape_hash(x:u32)->u32{
+ var h=x;
+ h=(h^(h>>16u))*0x7feb352du;
+ h=(h^(h>>15u))*0x846ca68bu;
+ return h^(h>>16u);
+}
+// 1..16 are four dense organic foliage masks in four rotations.
+// 17..28 are three elongated wood kernels in four screen-axis directions.
+// Tree yaw and camera orientation determine the trunk axis; branch-like
+// slant variations are deterministic, not frame-random.
+fn splat_shape(s:LocalSample,job:Job)->u32{
+ let h=shape_hash(s.seed^job.turn);
+ let m=materials[recipe_word(s.descriptor+13u)];
+ let c=unpack4x8unorm(palette[s.word>>24u]).rgb;
+ let foliage=m.params.x>=0.0||(c.g>c.r*1.12&&c.g>c.b*0.92);
+ if foliage{return 1u+(h&15u);}
+ let up=rotate_point(vec3<f32>(0.0,1.0,0.0),job.rotation);
+ let screen_axis=vec2<f32>(dot(up,p.right.xyz),-dot(up,p.up.xyz));
+ let a=abs(screen_axis);
+ var axis=2u;
+ if a.x>2.41421356*a.y{axis=0u;}
+ else if a.y<=2.41421356*a.x&&dot(a,a)>0.00001{
+  axis=select(3u,1u,screen_axis.x*screen_axis.y>=0.0);
+ }
+ // Wood has a main axis; a minority of strokes are oblique, representing
+ // branch-like detail. This is not a semantic branch/trunk classifier.
+ let variant=(h>>5u)%3u;
+ if variant==2u{axis=(axis+select(3u,1u,(h&16u)!=0u))&3u;}
+ return 17u+variant*4u+axis;
+}
 fn paint(g:vec3<u32>,lane:u32,color_pass:bool,band:u32){
  let job=jobs[p.flags.x+g.y];
  if job.n==0u||g.x>=job.n{return;}
@@ -354,7 +390,9 @@ fn paint(g:vec3<u32>,lane:u32,color_pass:bool,band:u32){
   if z<=0.05{continue;}
   let xy=projected_pixel(world);
   if any(xy<vec2<f32>(0.0))||any(xy>=vec2<f32>(padded())){continue;}
-  let at=index(vec2<u32>(xy));let key=bitcast<u32>(z);
+  let at=index(vec2<u32>(xy));
+  var key=bitcast<u32>(z);
+  if p.lighting.z>0.5{key=(key&~SHAPE_BITS)|splat_shape(sample_point,job);}
   if color_pass{if atomicLoad(&pixels[at])==key{
    // job.pad: tree ID in low 16 bits and model ID in next 7.
    let shell=select(0u,0x80000000u,(local_block.count&0x80000000u)!=0u&&job.band>=1u);
@@ -394,10 +432,47 @@ fn sample_radius(s:Sample)->f32{
  if s.d==EMPTY||s.owner==EMPTY{return 0.0;}
  let base=coarse_base()+coarse_dims().x*coarse_dims().y;
  let spacing=bitcast<f32>(atomicLoad(&pixels[base+owner_tree(s.owner)]));
- let projected=spacing*p.screen.z/max(bitcast<f32>(s.d),0.05);
+ let projected=spacing*p.screen.z/max(camera_depth(s.d),0.05);
  return clamp(projected*0.85,f32(p.flags.w),f32(p.flags.z));
 }
-fn covers_pixel(radius:f32,d2:i32)->bool{return f32(d2)<=radius*radius+0.001;}
+const FOLIAGE_MASKS:array<u32,4>=array<u32,4>(0xc7ffeeu,0xeffdecu,0xcf7de6u,0x6ffde4u);
+fn covers_pixel(s:Sample,radius:f32,offset:vec2<i32>)->bool{
+ let d2=f32(dot(vec2<f32>(offset),vec2<f32>(offset)));
+ // The center is always valid. Keep the original close-up one-pixel
+ // footprint; irregular masks act only on enlarged adaptive splats.
+ if d2==0.0{return true;}
+ if p.lighting.z<0.5||radius<=1.35{return d2<=radius*radius+0.001;}
+ let shape=s.d&SHAPE_BITS;
+ if shape==0u{return d2<=radius*radius+0.001;}
+ let q=vec2<f32>(offset)/max(radius,0.001);
+ if shape<=16u{
+  let id=shape-1u;
+  // A dense asymmetric 5x5 mask, rotated in quarter-turns.
+  var uv=q;
+  switch (id&3u){
+   case 1u:{uv=vec2<f32>(q.y,-q.x);}
+   case 2u:{uv=-q;}
+   case 3u:{uv=vec2<f32>(-q.y,q.x);}
+   default:{}
+  }
+  if any(abs(uv)>vec2<f32>(1.0)){return false;}
+  let cell=vec2<u32>(clamp(floor((uv*0.5+0.5)*5.0),vec2<f32>(0.0),vec2<f32>(4.0)));
+  return ((FOLIAGE_MASKS[id>>2u]>>(cell.x+cell.y*5u))&1u)!=0u;
+ }
+ if shape>28u{return d2<=radius*radius+0.001;}
+ let id=shape-17u;let axis=id&3u;let variant=id>>2u;
+ // A long, slightly tapered wood stroke. Keep the major extent within
+ // the maximum radius and enough minor width to avoid beaded trunks.
+ var v=q;
+ switch axis{
+  case 0u:{v=vec2<f32>(q.y,q.x);}
+  case 1u:{v=vec2<f32>(q.x-q.y,q.x+q.y)*0.70710678;}
+  case 3u:{v=vec2<f32>(q.x+q.y,q.y-q.x)*0.70710678;}
+  default:{}
+ }
+ let width=select(0.70,0.82,variant==1u)-0.12*abs(v.y);
+ return abs(v.y)<=1.0&&abs(v.x)<=width;
+}
 fn sample_at(q:vec2<i32>)->Sample{
  if any(q<vec2<i32>(0))||any(q>=vec2<i32>(padded())){return Sample(EMPTY,EMPTY);}
  let i=index(vec2<u32>(q));return Sample(atomicLoad(&pixels[i]),atomicLoad(&pixels[count()+i]));
@@ -418,7 +493,7 @@ fn bridge(q:vec2<i32>)->Bridge{
   for(var k=1;k<=reach;k++){let v=sample_at(q+dir*k);if v.d!=EMPTY{b=v;db=k;break;}}
   if !shell_sample(b)||owner_tree(a.owner)!=owner_tree(b.owner){continue;}
   if da+db>reach+1{continue;}
-  let za=bitcast<f32>(a.d);let zb=bitcast<f32>(b.d);
+  let za=camera_depth(a.d);let zb=camera_depth(b.d);
   // Limit world-space separation as well as pixel separation.
   let span=f32(da+db)*length(vec2<f32>(dir))*min(za,zb)/p.screen.z;
   if abs(za-zb)>min(1.0,0.15+span*0.5)||span>2.0{continue;}
@@ -435,9 +510,8 @@ fn resolve(@builtin(global_invocation_id) id:vec3<u32>){
     let r=i32(p.flags.z);let center=vec2<i32>(id.xy)+vec2<i32>(r);
     var z=EMPTY;var color=EMPTY;var winner_q=center;
     for(var y=-r;y<=r;y++){for(var x=-r;x<=r;x++){
-        if x*x+y*y>r*r{continue;}
         let s=sample_at(center+vec2<i32>(x,y));let d=s.d;
-        if d==EMPTY||d>z||s.owner==EMPTY||!covers_pixel(sample_radius(s),x*x+y*y){continue;}
+        if d==EMPTY||d>z||s.owner==EMPTY||!covers_pixel(s,sample_radius(s),vec2<i32>(x,y)){continue;}
         // Select nearest measured sample whose adaptive footprint covers pixel.
         if d<z||(d==z&&s.owner<color){z=d;color=s.owner;winner_q=center+vec2<i32>(x,y);}
     }}
@@ -494,7 +568,7 @@ fn same_tree(s:Sample,owner_id:u32)->bool{
 }
 fn surface_tangent(q:vec2<i32>,dir:vec2<i32>,z:f32,owner_id:u32)->vec4<f32>{
  let a=sample_at(q-dir);let b=sample_at(q+dir);
- let za=bitcast<f32>(a.d);let zb=bitcast<f32>(b.d);
+ let za=camera_depth(a.d);let zb=camera_depth(b.d);
  let limit=clamp(0.025+4.0*z/p.screen.z,0.04,0.65);
  let va=same_tree(a,owner_id)&&abs(za-z)<limit;
  let vb=same_tree(b,owner_id)&&abs(zb-z)<limit;
@@ -521,7 +595,7 @@ fn ambient_visibility(q:vec2<i32>,z:f32)->f32{
  for(var i=0u;i<8u;i++){
   let s=sample_at(q+dirs[i]*radius);
   if s.d==EMPTY{continue;}
-  let dz=z-bitcast<f32>(s.d);
+  let dz=z-camera_depth(s.d);
   let band=smoothstep(bias,bias+0.10,dz)*(1.0-smoothstep(0.65,1.8,dz));
   occ+=band;
  }
@@ -550,7 +624,7 @@ fn finish_pixel(id:vec2<u32>,center:vec2<i32>,depth_key:u32,base_rgb:vec3<f32>,o
   textureStore(depth_out,vec2<i32>(id),vec4<f32>(0.0));
   return;
  }
- let depth=bitcast<f32>(depth_key);
+ let depth=camera_depth(depth_key);
  let world=point_world(winner_q,depth);
  var rgb=base_rgb;
  if p.lighting.x>0.5{
@@ -586,15 +660,14 @@ fn resolve_smooth(@builtin(workgroup_id) group:vec3<u32>,
  let center=vec2<i32>(local.xy)+vec2<i32>(r);
  var z=EMPTY;var owner_id=EMPTY;var winner_q=vec2<i32>(id)+vec2<i32>(r);
  for(var y=-r;y<=r;y++){for(var x=-r;x<=r;x++){
-  if x*x+y*y>r*r{continue;}
   let s=tile_sample(center+vec2<i32>(x,y),side);
-  if s.d==EMPTY||s.owner==EMPTY||!covers_pixel(tile_radius(center+vec2<i32>(x,y),side),x*x+y*y){continue;}
+  if s.d==EMPTY||s.owner==EMPTY||!covers_pixel(s,tile_radius(center+vec2<i32>(x,y),side),vec2<i32>(x,y)){continue;}
   if s.d<z||(s.d==z&&s.owner<owner_id){z=s.d;owner_id=s.owner;winner_q=vec2<i32>(id)+vec2<i32>(r)+vec2<i32>(x,y);}
  }}
  var rgb=vec3<f32>(0.545,0.702,0.831);
  if z!=EMPTY{
   let winner=owner_rgb(owner_id);
-  let depth=bitcast<f32>(z);
+  let depth=camera_depth(z);
   let tree=owner_tree(owner_id);
   // Accept only samples on the same instance and close in camera-space depth.
   // Allow a small slope in world units as a function of projected pixel size.
@@ -602,10 +675,9 @@ fn resolve_smooth(@builtin(workgroup_id) group:vec3<u32>,
   var sum=vec3<f32>(0.0);var weight_sum=0.0;
   for(var y=-r;y<=r;y++){for(var x=-r;x<=r;x++){
    let d2=x*x+y*y;
-   if d2>r*r{continue;}
    let s=tile_sample(center+vec2<i32>(x,y),side);
-   if s.d==EMPTY||s.owner==EMPTY||owner_tree(s.owner)!=tree||!covers_pixel(tile_radius(center+vec2<i32>(x,y),side),d2){continue;}
-   let dz=abs(bitcast<f32>(s.d)-depth);
+   if s.d==EMPTY||s.owner==EMPTY||owner_tree(s.owner)!=tree||!covers_pixel(s,tile_radius(center+vec2<i32>(x,y),side),vec2<i32>(x,y)){continue;}
+   let dz=abs(camera_depth(s.d)-depth);
    if dz>=tolerance{continue;}
    let c=owner_rgb(s.owner);
    let dc=c-winner;

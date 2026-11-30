@@ -12,6 +12,15 @@ const SHADOW_RES:u32=1024;
 const SHADOW_BYTES:u64=2*1024*1024*4;
 const SPACING_BYTES:u64=65536*4;
 type TreeKey=[i64;4];
+// Do not use the frame-local sorted owner ID as a random seed.
+fn tree_seed(key:TreeKey)->u32{
+ let mut h=0x811c9dc5u32;
+ for v in key{
+  for b in v.to_le_bytes(){h=(h^u32::from(b)).wrapping_mul(0x01000193);}
+ }
+ h
+}
+
 
 // Use the host's existing compute workers. Ordered results preserve instance IDs.
 fn planner_workers()->usize{
@@ -105,7 +114,7 @@ pub struct PointWork {
  pub lods:[usize;32],pub plan_ms:f32,pub index_mode:u32,
  pub workers:usize,pub cull_ms:f32,pub index_ms:f32,pub merge_ms:f32,
  pub requested:u64,pub minimum:u64,pub sample_budget:u64,pub degraded:usize,pub omitted:usize,pub shadow_samples:u64,
- pub lod_changes:usize,pub lod_held:usize,pub max_radius:u32,
+ pub lod_changes:usize,pub lod_held:usize,pub max_radius:u32,pub masked_splats:bool,
 }
 /// Packed point renderer using a single shared visibility buffer across streamed chunks.
 pub struct PointRenderer{
@@ -384,7 +393,8 @@ impl PointRenderer{
    if let Some(state)=state{history.insert(candidates[id].key,state);}else{history.remove(&candidates[id].key);}
   }
   if frame_number%60==0{history.retain(|_,v|frame_number.saturating_sub(v.last_seen)<=120);}
-  let mut work=PointWork{index_mode:self.index_mode,workers:planner_workers(),cull_ms,
+  let masked_splats=self.procedural&&env("IGOR_SPLAT_MASKS",1u32)!=0;
+  let mut work=PointWork{index_mode:self.index_mode,workers:planner_workers(),cull_ms,masked_splats,
    requested:allocation.requested,minimum:allocation.minimum,selected:allocation.selected,
    sample_budget:budget,degraded:allocation.degraded,omitted:allocation.omitted,lod_changes,lod_held,max_radius:self.radius,..Default::default()};
   let mut plans=vec![None;candidates.len()];
@@ -417,9 +427,10 @@ impl PointRenderer{
    for (local_id,t) in part.iter().enumerate(){
    let id=offset+local_id;
    let m=&templates[t.model];
+   let stable_seed=tree_seed(t.key);
    let job=|ranges:RangeSet,band:u32,stride:u32|{
     let (range_starts,range_ends,n)=ranges.packed();
-    Job{origin_scale:t.translation.extend(t.scale).to_array(),lo:t.lo.to_array(),first:range_starts[0],hi:t.hi.to_array(),n,turn:0,stride,band,pad:id as u32|((t.model as u32)<<16),wind:t.motion,rotation:t.rotation.to_array(),range_starts,range_ends}
+    Job{origin_scale:t.translation.extend(t.scale).to_array(),lo:t.lo.to_array(),first:range_starts[0],hi:t.hi.to_array(),n,turn:stable_seed,stride,band,pad:id as u32|((t.model as u32)<<16),wind:t.motion,rotation:t.rotation.to_array(),range_starts,range_ends}
    };
    if let Some((level,stride,band))=plans[id]{
     let indexed=m.levels[level].iter().any(|&p|pages[p].index.is_some());
@@ -499,7 +510,7 @@ impl PointRenderer{
   let target=self.targets.as_ref().unwrap();
   let clip=cam.clip_from_local*(cam.origin+cam.forward).extend(1.0);
   let jitter=[clip.x/clip.w*w as f32*0.5,-clip.y/clip.w*h as f32*0.5];
-  let p=Params{origin:cam.origin.extend(0.0).to_array(),forward:cam.forward.extend(0.0).to_array(),right:cam.right.extend(0.0).to_array(),up:cam.up.extend(1.0).to_array(),screen:[w as f32,h as f32,focal,env("IGOR_SMOOTH_STRENGTH",0.85f32).clamp(0.0,1.0)],flags:[0,1,self.radius,self.base_radius],wind:[wind_dir.x,wind_dir.z,0.0,0.0],sun:sun.extend(shadow_on as u32 as f32).to_array(),shadow0:centers[0].extend(spans[0]).to_array(),shadow1:centers[1].extend(spans[1]).to_array(),lighting:[lighting as u32 as f32,ao as u32 as f32,0.0,if self.procedural{4.0}else{0.0}],atmosphere:[cam.exposure_scale,0.0,jitter[0],jitter[1]],clip:cam.clip_from_local.to_cols_array_2d()};
+  let p=Params{origin:cam.origin.extend(0.0).to_array(),forward:cam.forward.extend(0.0).to_array(),right:cam.right.extend(0.0).to_array(),up:cam.up.extend(1.0).to_array(),screen:[w as f32,h as f32,focal,env("IGOR_SMOOTH_STRENGTH",0.85f32).clamp(0.0,1.0)],flags:[0,1,self.radius,self.base_radius],wind:[wind_dir.x,wind_dir.z,0.0,0.0],sun:sun.extend(shadow_on as u32 as f32).to_array(),shadow0:centers[0].extend(spans[0]).to_array(),shadow1:centers[1].extend(spans[1]).to_array(),lighting:[lighting as u32 as f32,ao as u32 as f32,masked_splats as u32 as f32,if self.procedural{4.0}else{0.0}],atmosphere:[cam.exposure_scale,0.0,jitter[0],jitter[1]],clip:cam.clip_from_local.to_cols_array_2d()};
   if !jobs.is_empty(){q.write_buffer(&target.jobs,0,bytemuck::cast_slice(&jobs));}
   if !spacings.is_empty(){q.write_buffer(&target.pixels,pixel_bytes(w,h,self.radius)-SPACING_BYTES,bytemuck::cast_slice(&spacings));}
   let mut uniforms=vec![0u8;self.stride as usize*(n+1)];
