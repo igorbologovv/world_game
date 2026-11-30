@@ -1,17 +1,20 @@
 //! Bridges canonical world placements and Bevy's 3D pass to Igor_renderer.
 use std::{
     collections::BTreeMap,
-    path::Path,
+    io,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
 use bevy::{
     camera::{Exposure, MainPassResolutionOverride, Viewport},
-    core_pipeline::{core_3d::main_opaque_pass_3d, schedule::Core3d, Core3dSystems},
+    core_pipeline::{core_3d::{main_opaque_pass_3d, main_transparent_pass_3d}, schedule::Core3d, upscaling::upscaling, Core3dSystems},
+    ecs::schedule::ScheduleLabel,
+    camera::visibility::RenderLayers,
     math::{DQuat, DVec3},
     prelude::*,
     render::{
-        camera::{ExtractedCamera, TemporalJitter},
+        camera::{CameraRenderGraph, ExtractedCamera, TemporalJitter},
         diagnostic::RecordDiagnostics,
         render_resource::{RenderPassDescriptor, StoreOp},
         renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery},
@@ -22,32 +25,81 @@ use bevy::{
     tasks::{block_on, poll_once, AsyncComputeTaskPool, Task},
 };
 use igor_renderer::{
-    Effects, Model, Models, PipelineKey, PointRegion, PointRenderer, Region, Stats, Tree,
+    Effects, Model, ModelDimensions, Models, PipelineKey, Region, Stats, Tree, PointRenderer, PointRegion, PointView,
 };
 use world_core::runtime::{GridCell, ReferenceFrames, WorldAssets, WorldCamera};
 
 use super::{
-    packed_models,
+    generate_tree, library, packed_models,
     placement::{PatchKey, Site},
     streaming::ForestStream,
-    VegetationSettings,
+    textures, MeshBuilder, Species, VegetationSettings, FOLIAGE_CUTOFF,
 };
 
+// The native camera schedule deliberately does not execute Core3d's mesh,
+// atmosphere, shadow, transmission or post-processing passes. Bevy still
+// provides the device, view attachments, window presentation and 2D UI.
+#[derive(ScheduleLabel, Clone, Debug, PartialEq, Eq, Hash)]
+struct IgorNative3d;
+
+fn native_view()->bool {
+    std::env::var("IGOR_NATIVE_VIEW").as_deref()!=Ok("0")
+        && std::env::var("IGOR_POINT_FOREST").as_deref()!=Ok("0")
+}
+fn select_native_camera(
+    mut commands: Commands,
+    mut cameras: Query<(Entity,&mut CameraRenderGraph),With<WorldCamera>>,
+){
+    if !native_view(){return;}
+    for (entity,mut graph) in &mut cameras{
+        if graph.0!=IgorNative3d.intern(){
+            graph.set(IgorNative3d);
+            // No Bevy 3D meshes are needed by this view. The placement
+            // stream and the Igor GPU planner use their own bounds.
+            commands.entity(entity).insert(RenderLayers::none());
+            info!("Igor native camera active (Bevy 3D passes bypassed)");
+        }
+    }
+}
+fn clear_native(
+    view: ViewQuery<(&ViewTarget,&ViewDepthStencilTexture)>,
+    mut ctx: RenderContext,
+){
+    let (color,depth)=view.into_inner();
+    let mut attachment=color.get_color_attachment();
+    attachment.ops.load=bevy::render::render_resource::LoadOp::Clear(
+        bevy::color::LinearRgba::new(0.23, 0.34, 0.48, 1.0).into()
+    );
+    let mut depth_attachment=depth.get_attachment(StoreOp::Store);
+    if let Some(ops)=depth_attachment.depth_ops.as_mut(){
+        ops.load=bevy::render::render_resource::LoadOp::Clear(0.0);
+    }
+    let _pass=ctx.command_encoder().begin_render_pass(&RenderPassDescriptor{
+        label:Some("igor_native_clear"),
+        color_attachments:&[Some(attachment)],
+        depth_stencil_attachment:Some(depth_attachment),
+        ..default()
+    });
+}
 pub(super) fn install(app: &mut App) {
     app.init_resource::<ForestRenderStats>();
     if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
         render_app
             .init_resource::<ForestFrame>()
             .add_systems(ExtractSchedule, extract)
+            .add_schedule(Schedule::new(IgorNative3d))
+            .add_systems(IgorNative3d,(clear_native,draw_forest,bevy::ui_render::ui_pass,upscaling).chain())
             .add_systems(
                 Core3d,
                 draw_forest
                     .in_set(Core3dSystems::MainPass)
                     // Bevy composites the atmosphere from the shared depth after opaques.
-                    .before(main_opaque_pass_3d),
+                    .after(main_opaque_pass_3d)
+                    .before(main_transparent_pass_3d),
             );
         app.init_resource::<ModelLoading>()
             .add_systems(Startup, request_models)
+            .add_systems(PostUpdate,select_native_camera)
             .add_systems(Update, finish_models.before(super::streaming::stream));
     }
 }
@@ -60,13 +112,75 @@ pub(super) struct ModelLoading {
 
 pub(super) struct ForestModels {
     gpu: Models,
-    models: Vec<Model>,
+    families: [Vec<Model>; Species::ALL.len()],
+    packed: Option<Vec<Model>>,
+    pub dimensions: Arc<TreeDimensions>,
     effects: Effects,
+}
+
+impl ForestModels {
+    fn model(&self, species: Species, variant: usize) -> Option<Model> {
+        if let Some(models) = &self.packed {
+            return packed_models::model_index(species, variant).map(|id| models[id]);
+        }
+        Some(self.families[species as usize][variant])
+    }
+}
+
+pub(super) struct TreeDimensions([Vec<ModelDimensions>; Species::ALL.len()]);
+
+impl TreeDimensions {
+    const UNPLACED: ModelDimensions = ModelDimensions { source_scale: 1.0, height: 0.0 };
+
+    pub fn at(&self, site: Site) -> ModelDimensions {
+        self.0[site.species as usize][site.variant]
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &ModelDimensions> {
+        self.0.iter().flatten()
+    }
+
+    pub fn measure(root: &Path) -> io::Result<Self> {
+        let mut families = std::array::from_fn(|_| Vec::new());
+        let packed = packed_models::enabled();
+        for species in Species::ALL {
+            let family = &mut families[species as usize];
+            for variant in 0..species.variants() {
+                if packed && packed_models::model_index(species, variant).is_none() {
+                    family.push(Self::UNPLACED);
+                    continue;
+                }
+                if let Some(path) = tree_asset(root, species, variant) {
+                    match ModelDimensions::measure_glb(&path) {
+                        Ok(dimensions) => {
+                            family.push(dimensions);
+                            continue;
+                        }
+                        Err(error) if library::asset(species, variant).is_some() => {
+                            return Err(io::Error::other(format!("{}: {error}", path.display())));
+                        }
+                        Err(_) => {}
+                    }
+                }
+                let (wood, leaves) = generate_tree(species, variant as u64);
+                let dimensions = ModelDimensions::measure_positions(wood.positions.into_iter().chain(leaves.positions))
+                    .map_err(|error| io::Error::other(error.to_string()))?;
+                family.push(dimensions);
+            }
+        }
+        Ok(Self(families))
+    }
 }
 
 fn request_models(mut loading: ResMut<ModelLoading>, assets: Res<WorldAssets>) {
     let root = assets.directory().join("models");
-    loading.task = Some(AsyncComputeTaskPool::get().spawn(async move { load_models(&root) }));
+    loading.task = Some(AsyncComputeTaskPool::get().spawn(async move {
+        if packed_models::enabled() {
+            load_prebuilt_models(&root)
+        } else {
+            Ok(load_models(&root))
+        }
+    }));
 }
 
 fn finish_models(mut loading: ResMut<ModelLoading>) {
@@ -83,33 +197,122 @@ fn finish_models(mut loading: ResMut<ModelLoading>) {
     }
 }
 
-fn load_models(root: &Path) -> Result<ForestModels, String> {
+fn tree_asset(root: &Path, species: Species, variant: usize) -> Option<PathBuf> {
+    let path = match (species, variant) {
+        (Species::Oak, 0) => return Some(root.join("hero_oak/igor/oak_lod0.glb")),
+        (Species::Oak, 1) => "woodland/woodland_tree_00",
+        (Species::Oak, 2) => "woodland/woodland_tree_01",
+        (Species::Jungle, 1) => "tree_part9/tree",
+        (Species::Palm, 0) => "coconut_palm/tree",
+        _ => library::asset(species, variant)?.path,
+    };
+    Some(root.join(format!("vegetation/{path}_lod0.glb")))
+}
+
+fn load_models(root: &Path) -> ForestModels {
+    let mut gpu = Models::new(Species::ALL.into_iter().map(Species::variants).sum());
+    let bark = rgba(textures::bark_texture());
+    let families = Species::ALL.map(|species| {
+        let foliage = rgba(textures::canopy_texture(species));
+        let (wood_color, leaf_color) = species.colors();
+        let mut family = Vec::with_capacity(species.variants());
+        for variant in 0..species.variants() {
+            if let Some(path) = tree_asset(root, species, variant) {
+                let is_library = library::asset(species, variant).is_some();
+                let result = if is_library { gpu.load_transient_points(&path) } else { gpu.load(&path) };
+                match result {
+                    Ok(model) => {
+                        family.push(model);
+                        continue;
+                    }
+                    Err(err) if is_library => panic!("Missing or invalid authored tree {}: {err}", path.display()),
+                    Err(err) => warn!("Igor forest asset {}: {err}", path.display()),
+                }
+            }
+            let stock = species.stock_variants();
+            if variant >= stock {
+                family.push(family[variant % stock]);
+                continue;
+            }
+            let (wood, leaves) = generate_tree(species, variant as u64);
+            let model = gpu
+                .add(vec![
+                    part(wood, bark.clone(), wood_color, None),
+                    part(leaves, foliage.clone(), leaf_color, Some(FOLIAGE_CUTOFF)),
+                ])
+                .expect("procedural tree geometry fits the Igor atlas");
+            family.push(model);
+        }
+        family
+    });
+    info!("Igor forest model templates are ready: {} stock, {} library", Species::ALL.into_iter().map(Species::stock_variants).sum::<usize>(), library::ASSETS.len());
+    let dimensions = TreeDimensions(std::array::from_fn(|i| {
+        families[i].iter().map(|model| model.dimensions()).collect()
+    }));
+    ForestModels {
+        gpu,
+        families,
+        packed: None,
+        dimensions: Arc::new(dimensions),
+        effects: Effects::default(),
+    }
+}
+
+fn load_prebuilt_models(root: &Path) -> Result<ForestModels, String> {
     let directory = packed_models::directory()?;
-    info!(
-        "Loading Igor's 60M packed forest from {}",
-        directory.display()
-    );
+    info!("Loading Igor's 60M packed forest from {}", directory.display());
     let mut gpu = Models::with_prebuilt_points(
         packed_models::MODELS.len(),
         packed_models::POINTS,
         packed_models::PAGE_POINTS,
         packed_models::PAGE_BLOCKS,
     );
-    let mut models = Vec::with_capacity(packed_models::MODELS.len());
+    let mut packed = Vec::with_capacity(packed_models::MODELS.len());
     for (id, (mesh, digest)) in packed_models::MODELS.iter().enumerate() {
         let cache = packed_models::verified_cache(&directory, id, digest)?;
         let path = root.join(mesh);
-        let model = gpu
-            .load_packed(&path, cache)
+        let model = gpu.load_packed(&path, cache)
             .map_err(|error| format!("model {id} ({}): {error}", path.display()))?;
-        models.push(model);
+        packed.push(model);
     }
-    info!("Verified {} Igor cache model identities", models.len());
+    let dimensions = TreeDimensions(Species::ALL.map(|species| {
+        (0..species.variants()).map(|variant| {
+            packed_models::model_index(species, variant)
+                .map_or(TreeDimensions::UNPLACED, |id| packed[id].dimensions())
+        }).collect()
+    }));
+    info!("Verified {} Igor cache model identities", packed.len());
     Ok(ForestModels {
         gpu,
-        models,
+        families: std::array::from_fn(|_| Vec::new()),
+        packed: Some(packed),
+        dimensions: Arc::new(dimensions),
         effects: Effects::default(),
     })
+}
+
+fn rgba(image: Image) -> image::RgbaImage {
+    let (width, height) = (image.width(), image.height());
+    let mut pixels = image.data.unwrap();
+    pixels.truncate((width * height * 4) as usize);
+    image::RgbaImage::from_raw(width, height, pixels).unwrap()
+}
+
+fn part(
+    mesh: MeshBuilder,
+    color: image::RgbaImage,
+    tint: [f32; 3],
+    alpha_cutoff: Option<f32>,
+) -> igor_renderer::MeshPart {
+    igor_renderer::MeshPart {
+        positions: mesh.positions,
+        normals: mesh.normals,
+        uvs: mesh.uvs,
+        indices: mesh.indices,
+        color,
+        factor: [tint[0], tint[1], tint[2], 1.0],
+        alpha_cutoff,
+    }
 }
 
 pub(super) struct RenderChunk {
@@ -135,18 +338,15 @@ impl RenderChunk {
         let origin = anchor + up * base;
         let trees: Vec<_> = sites
             .iter()
-            .filter_map(|site| {
-                let id = packed_models::model_index(site.species, site.variant)?;
-                Some(Tree {
-                    model: models.models[id],
-                    root: (inverse * (site.position - origin))
-                        .as_vec3()
-                        .to_array()
-                        .into(),
-                    yaw: site.yaw,
-                    scale: site.scale,
-                })
-            })
+            .filter_map(|site| Some(Tree {
+                model: models.model(site.species, site.variant)?,
+                root: (inverse * (site.position - origin))
+                    .as_vec3()
+                    .to_array()
+                    .into(),
+                yaw: site.yaw,
+                scale: site.scale,
+            }))
             .collect();
         let region = Region::new(&trees, &models.gpu, models.effects, local_sun(inverse, sun))?;
         Some(Self {
@@ -166,13 +366,13 @@ impl RenderChunk {
     ) -> igor_renderer::Camera {
         let inverse = self.rotation.inverse();
         let origin = (inverse * (frame.eye - self.origin)).as_vec3();
-        let rotation = inverse.as_quat() * view.world_from_view.rotation();
-        let view_from_local = Mat4::from_rotation_translation(rotation, origin).inverse();
+        let rotation = (inverse * view.world_from_view.rotation().as_dquat()).normalize();
+        let view_from_local = Mat4::from_rotation_translation(rotation.as_quat(), origin).inverse();
         igor_renderer::Camera {
             origin: origin.to_array().into(),
-            forward: (rotation * Vec3::NEG_Z).to_array().into(),
-            right: (rotation * Vec3::X).to_array().into(),
-            up: (rotation * Vec3::Y).to_array().into(),
+            forward: (rotation * DVec3::NEG_Z).as_vec3().to_array().into(),
+            right: (rotation * DVec3::X).as_vec3().to_array().into(),
+            up: (rotation * DVec3::Y).as_vec3().to_array().into(),
             width: size.x,
             height: size.y,
             clip_from_local: igor_renderer::glam::Mat4::from_cols_array_2d(
@@ -206,7 +406,20 @@ fn local_sun(inverse: DQuat, sun: Option<Vec3>) -> igor_renderer::glam::Vec3 {
 
 /// Tree counters for the most recently submitted forest pass.
 #[derive(Resource, Clone, Default)]
-pub struct ForestRenderStats(Arc<Mutex<Stats>>);
+pub struct ForestRenderStats(Arc<Mutex<Stats>>, Arc<Mutex<PointSummary>>);
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct PointSummary {
+    pub mode: &'static str,
+    pub stock: usize,
+    pub library: usize,
+    pub stock_models: usize,
+    pub library_models: usize,
+    pub work: igor_renderer::PointWork,
+}
+impl ForestRenderStats {
+    pub(super) fn point_summary(&self) -> PointSummary { *self.1.lock().unwrap() }
+}
 
 impl ForestRenderStats {
     /// Number of trees selected at each Igor LOD. Fading trees can count in multiple levels.
@@ -274,8 +487,6 @@ fn extract(
 struct DrawState {
     point: Option<PointRenderer>,
     point_failed: bool,
-    drew_points: bool,
-    drew_full_detail: bool,
 }
 
 fn draw_forest(
@@ -302,36 +513,30 @@ fn draw_forest(
     let size = viewport
         .as_ref()
         .map_or(view.viewport.zw(), |v| v.physical_size);
+    let viewport_origin = viewport
+        .as_ref()
+        .map_or(view.viewport.xy(), |v| v.physical_position);
+    let depth_range = viewport.as_ref().map_or([0.0, 1.0], |v| [v.depth.start, v.depth.end]);
     if size.min_element() == 0 {
         return;
     }
 
-    if state.point_failed {
-        return;
-    }
+    let state = &mut *state;
     let Some(models) = &frame.models else {
+        *frame.stats.1.lock().unwrap() = PointSummary { mode: "Loading models", ..Default::default() };
         return;
     };
     let gpu = device.wgpu_device();
     let mut clip = view.clip_from_view;
-    if let Some(jitter) = jitter {
-        jitter.jitter_projection(&mut clip, size.as_vec2());
+    if !native_view(){
+        if let Some(jitter) = jitter {
+            jitter.jitter_projection(&mut clip, size.as_vec2());
+        }
     }
     // Igor's authored lighting is calibrated at the world camera's original EV100.
-    let exposure_scale = camera.exposure / (Exposure { ev100: 13.0 }).exposure();
-    let visible: Vec<_> = frame
-        .chunks
-        .iter()
-        .filter_map(|(&key, chunk)| {
-            let camera = chunk.camera(&frame, view, clip, size, exposure_scale);
-            if chunk.region.visible(camera, frame.band.y) {
-                Some((key, chunk, camera))
-            } else {
-                None
-            }
-        })
-        .collect();
-    if visible.is_empty() {
+    let exposure_scale = if native_view(){1.0}else{camera.exposure / (Exposure { ev100: 13.0 }).exposure()};
+    if frame.chunks.is_empty() {
+        *frame.stats.1.lock().unwrap() = PointSummary { mode: "No visible regions", ..Default::default() };
         *frame.stats.0.lock().unwrap() = Stats::default();
         return;
     }
@@ -340,102 +545,104 @@ fn draw_forest(
         depth: depth.texture().format(),
         samples: msaa.samples(),
     };
-    let state = &mut *state;
-    if state.point.is_none() {
-        match PointRenderer::new_with_queue(gpu, &queue, &models.gpu) {
-            Ok(point) => state.point = Some(point),
-            Err(error) => {
-                error!("Could not upload the 60M packed forest: {error}");
-                state.point_failed = true;
-                return;
+    // In point mode a failure must never silently replace the forest with mesh geometry.
+    let point_requested = std::env::var("IGOR_POINT_FOREST").ok()
+        .and_then(|value| value.parse::<u32>().ok()).unwrap_or(1) != 0;
+    if !point_requested {
+        *frame.stats.1.lock().unwrap() = PointSummary { mode: "Points disabled", ..Default::default() };
+        *frame.stats.0.lock().unwrap() = Stats::default();
+        return;
+    }
+    *frame.stats.1.lock().unwrap() = PointSummary { mode: "Point unavailable", ..Default::default() };
+    if !models.gpu.point_enabled() {
+        if !state.point_failed { error!("Igor point forest models unavailable; no mesh fallback"); }
+        state.point_failed = true;
+        *frame.stats.0.lock().unwrap() = Stats::default();
+        return;
+    }
+    if !state.point_failed {
+        if state.point.is_none() {
+            match PointRenderer::new(gpu, &queue, &models.gpu) {
+                Ok(point) => state.point=Some(point),
+                Err(err) => {warn!("Igor packed forest unavailable: {err}; mesh fallback disabled");state.point_failed=true;}
             }
         }
-    }
-    let point = state.point.as_mut().unwrap();
-
-    // Anchor the shared point view in the nearest visible chunk and include
-    // off-camera resident chunks for sun-space casters.
-    let first = visible
-        .iter()
-        .min_by(|a, b| {
-            a.2.origin
-                .length_squared()
-                .total_cmp(&b.2.origin.length_squared())
-        })
-        .unwrap();
-    let mut regions = vec![PointRegion {
-        region: &first.1.region,
-        camera: first.2,
-        anchor: first.1.origin.to_array(),
-        rotation: first.1.rotation.to_array(),
-    }];
-    for (chunk_key, chunk) in &frame.chunks {
-        if *chunk_key == first.0 {
-            continue;
+        if let Some(point)=state.point.as_mut() {
+            // Choose the reference axes independently of frustum culling.
+            // The point planner applies the viewport and includes sun-space casters.
+            let (&first_key,first)=frame.chunks.iter().min_by(|(_,a),(_,b)|{
+                frame.eye.distance_squared(a.origin).total_cmp(&frame.eye.distance_squared(b.origin))
+            }).unwrap();
+            let point_view=PointView{
+                camera:first.camera(&frame,view,clip,size,exposure_scale),
+                eye:frame.eye.to_array(),
+                clip_from_view:igor_renderer::glam::Mat4::from_cols_array_2d(&clip.to_cols_array_2d()),
+                viewport_origin:viewport_origin.to_array(),
+            };
+            let mut regions=vec![PointRegion{region:&first.region,anchor:first.origin.to_array(),rotation:first.rotation.to_array()}];
+            for (chunk_key,chunk) in &frame.chunks{
+                if *chunk_key==first_key{continue;}
+                regions.push(PointRegion{region:&chunk.region,anchor:chunk.origin.to_array(),rotation:chunk.rotation.to_array()});
+            }
+            let recorder=ctx.diagnostic_recorder();
+            let diagnostics=recorder.as_deref();
+            match point.prepare(gpu,&queue,ctx.command_encoder(),key,&regions,point_view,frame.time,|encoder,name,commands|{
+                let timer=diagnostics.time_span(encoder,name);
+                commands(encoder);
+                timer.end(encoder);
+            }) {
+                Ok(stats)=>{
+                    *frame.stats.0.lock().unwrap()=stats;
+                    let mut summary=PointSummary { mode: if native_view(){if point.procedural_mode()==4{"Igor native PROC4"}else{"Igor native PROC0"}}else if point.procedural_mode()==4 { "PROC4" } else { "Packed PROC0" }, work:point.work(), ..Default::default() };
+                    for species in Species::ALL {
+                        for variant in 0..species.variants() {
+                            let Some(model)=models.model(species,variant) else{continue;};
+                            let n=point.submitted_models()[model.id()];
+                            if library::asset(species,variant).is_some() { summary.library+=n; summary.library_models+=usize::from(n>0); }
+                            else { summary.stock+=n; summary.stock_models+=usize::from(n>0); }
+                        }
+                    }
+                    *frame.stats.1.lock().unwrap()=summary;
+                    let recorder=ctx.diagnostic_recorder();
+                    let diagnostics=recorder.as_deref();
+                    let offset=viewport_origin.as_vec2().to_array();
+                    if !native_view()&&point.prepare_shadow_receiver(gpu,&queue,key,depth.texture(),offset,depth_range){
+                        let mut pass=ctx.command_encoder().begin_render_pass(&RenderPassDescriptor{
+                            label:Some("igor_ground_shadows"),
+                            color_attachments:&[Some(color.get_color_attachment())],
+                            depth_stencil_attachment:None,
+                            ..default()
+                        });
+                        if let Some(viewport)=&viewport{
+                            let pos=viewport.physical_position.as_vec2();
+                            let size=viewport.physical_size.as_vec2();
+                            pass.set_viewport(pos.x,pos.y,size.x,size.y,viewport.depth.start,viewport.depth.end);
+                        }
+                        let timer=diagnostics.pass_span(&mut pass,"igor_ground_shadows");
+                        point.draw_shadow_receiver(&mut pass,key);
+                        timer.end(&mut pass);
+                    }
+                    let mut pass=ctx.command_encoder().begin_render_pass(&RenderPassDescriptor{
+                        label:Some("igor_packed_point_forest"),
+                        color_attachments:&[Some(color.get_color_attachment())],
+                        depth_stencil_attachment:Some(depth.get_attachment(StoreOp::Store)),
+                        ..default()
+                    });
+                    if let Some(viewport)=&viewport{
+                        let pos=viewport.physical_position.as_vec2();
+                        let size=viewport.physical_size.as_vec2();
+                        pass.set_viewport(pos.x,pos.y,size.x,size.y,viewport.depth.start,viewport.depth.end);
+                    }
+                    let diagnostics=recorder.as_deref();
+                    let timer=diagnostics.pass_span(&mut pass,"igor_packed_point_forest");
+                    point.draw(&mut pass,key);
+                    timer.end(&mut pass);
+                    return;
+                }
+                Err(err)=>{warn!("Igor packed point frame failed: {err}; mesh fallback disabled");state.point_failed=true;}
+            }
         }
-        regions.push(PointRegion {
-            region: &chunk.region,
-            camera: chunk.camera(&frame, view, clip, size, exposure_scale),
-            anchor: chunk.origin.to_array(),
-            rotation: chunk.rotation.to_array(),
-        });
+        if state.point_failed {state.point=None;}
     }
-    let stats = match point.prepare(
-        gpu,
-        &queue,
-        ctx.command_encoder(),
-        key,
-        &regions,
-        frame.time,
-    ) {
-        Ok(stats) => stats,
-        Err(error) => {
-            error!("Could not draw the 60M packed forest: {error}");
-            state.point = None;
-            state.point_failed = true;
-            *frame.stats.0.lock().unwrap() = Stats::default();
-            return;
-        }
-    };
-    *frame.stats.0.lock().unwrap() = stats;
-
-    let recorder = ctx.diagnostic_recorder();
-    let diagnostics = recorder.as_deref();
-    let mut pass = ctx
-        .command_encoder()
-        .begin_render_pass(&RenderPassDescriptor {
-            label: Some("igor_packed_point_forest"),
-            color_attachments: &[Some(color.get_color_attachment())],
-            depth_stencil_attachment: Some(depth.get_attachment(StoreOp::Store)),
-            ..default()
-        });
-    if let Some(viewport) = &viewport {
-        let pos = viewport.physical_position.as_vec2();
-        let size = viewport.physical_size.as_vec2();
-        pass.set_viewport(
-            pos.x,
-            pos.y,
-            size.x,
-            size.y,
-            viewport.depth.start,
-            viewport.depth.end,
-        );
-    }
-    let timer = diagnostics.pass_span(&mut pass, "igor_packed_point_forest");
-    point.draw(&mut pass, key);
-    timer.end(&mut pass);
-    if !state.drew_points && stats.levels.iter().any(|&count| count > 0) {
-        state.drew_points = true;
-        info!(
-            "Drew the 60M packed point forest (LOD groups: {:?})",
-            stats.levels
-        );
-    }
-    if !state.drew_full_detail && stats.levels[0] > 0 {
-        state.drew_full_detail = true;
-        info!(
-            "Drew {} tree instances with the 60,000,000-point LOD",
-            stats.levels[0]
-        );
-    }
+    *frame.stats.0.lock().unwrap() = Stats::default();
 }

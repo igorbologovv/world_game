@@ -3,6 +3,7 @@
 use std::{
     fs::File,
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
 use super::{library, Species};
@@ -94,6 +95,14 @@ pub(super) fn model_index(species: Species, variant: usize) -> Option<usize> {
             })
         }
     }
+}
+
+pub(super) fn enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("IGOR_PACKED_60M").as_deref() == Ok("1")
+            || std::env::var_os("IGOR_PACKED_60M_CACHE").is_some()
+    })
 }
 
 pub(super) fn directory() -> Result<PathBuf, String> {

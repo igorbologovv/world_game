@@ -4,8 +4,11 @@ mod gpu;
 mod dense_points;
 mod packed_points;
 mod packed_cache;
+mod procedural_points;
+mod directional_index;
+mod shadow_receiver;
 mod point_gpu;
-pub use point_gpu::{PointRenderer,PointRegion};
+pub use point_gpu::{PointRenderer,PointRegion,PointView,PointWork};
 mod scene_canopy;
 mod shadow;
 mod tree_texture;
@@ -49,9 +52,10 @@ pub struct Models {
     vertices: Vec<trees::MeshVertex>,
     indices: Vec<u32>,
     shadow_templates: Vec<Vec<shadow::Point>>,
-    point_count: usize,
+    point_count:usize,
+    point_procedural:bool,
+    point_sources:Vec<packed_cache::Source>,
     prebuilt_page_limits: Option<(usize, usize)>,
-    point_paths:Vec<std::path::PathBuf>,
 }
 
 /// Handle to a model and the normalization applied by Igor's GLB loader.
@@ -62,37 +66,61 @@ pub struct Model {
     bounds: Bounds,
 }
 
+impl Model {
+    /// Stable model index within its owning collection.
+    pub fn id(self) -> usize { self.index }
+
+    /// Dimensions after model normalization, before per-instance variation.
+    pub fn dimensions(self) -> ModelDimensions {
+        ModelDimensions {
+            source_scale: self.scale,
+            height: self.bounds.hi.y - self.bounds.lo.y,
+        }
+    }
+}
+
+/// Uniform V4 normalization and resulting height for a tree template.
+#[derive(Clone, Copy)]
+pub struct ModelDimensions {
+    /// Multiplier for source-space lengths measured from the root.
+    pub source_scale: f32,
+    /// Root-to-top height in normalized model space, in meters.
+    pub height: f32,
+}
+
+impl ModelDimensions {
+    fn from_bounds(lo: Vec3, hi: Vec3) -> Result<Self, Box<dyn Error>> {
+        if !lo.is_finite() || !hi.is_finite() || lo == hi {
+            return Err("empty tree geometry".into());
+        }
+        let extent = hi - lo;
+        let source_scale = (15.52 / extent.max_element()).min(1.0);
+        Ok(Self {
+            source_scale,
+            height: extent.y * source_scale,
+        })
+    }
+
+    /// Measure a GLB using its scene node transforms, without decoding textures.
+    pub fn measure_glb(path: &Path) -> Result<Self, Box<dyn Error>> {
+        trees::measure_glb(path)
+    }
+
+    /// Measure procedural geometry in model space before normalization.
+    pub fn measure_positions(positions: impl IntoIterator<Item = [f32; 3]>) -> Result<Self, Box<dyn Error>> {
+        let mut bounds = Bounds::empty();
+        for position in positions {
+            bounds.add(Vec3::from_array(position));
+        }
+        Self::from_bounds(bounds.lo, bounds.hi)
+    }
+}
+
 impl Models {
     /// Reserve the standalone per-model share of the mid-canopy geometry budget.
     pub fn new(model_count: usize) -> Self {
-        let mut models = Self::empty(model_count);
-        models.point_count = if env("IGOR_POINT_FOREST",1u32)!=0{
-                let requested=env("IGOR_DENSE_POINTS",6_000_000usize).clamp(1,100_000_000);
-                let budget=env("IGOR_GPU_BUDGET_MIB",4096u64).saturating_mul(1048576);
-                // Leave room for the complete geometric LOD series and frame buffers.
-                if (requested as u64).saturating_mul(model_count as u64).saturating_mul(6)>budget{
-                    eprintln!("Igor requested point density may exceed the configured GPU budget for {model_count} models; lower IGOR_DENSE_POINTS if necessary");
-                }
-                requested
-            }else{0};
-        models
-    }
-
-    /// Use existing packed files with the supplied source page limits.
-    /// Call [Self::load_packed] in cache model-ID order.
-    pub fn with_prebuilt_points(
-        model_count: usize,
-        point_count: usize,
-        max_points_per_page: usize,
-        max_blocks_per_page: usize,
-    ) -> Self {
-        let mut models = Self::empty(model_count);
-        models.point_count = point_count;
-        models.prebuilt_page_limits = Some((max_points_per_page, max_blocks_per_page));
-        models
-    }
-
-    fn empty(model_count: usize) -> Self {
+        // Only the two supported modes are selectable on the host.
+        let point_procedural=env("IGOR_PROCEDURAL_POINTS",4u32)!=0;
         Self {
             geometry: trees::TreeGeometry::default(),
             draws: Vec::new(),
@@ -103,52 +131,99 @@ impl Models {
             vertices: Vec::new(),
             indices: Vec::new(),
             shadow_templates: Vec::new(),
-            point_count: 0,
+            point_count:if env("IGOR_POINT_FOREST",1u32)!=0{
+                let requested=env("IGOR_DENSE_POINTS",6_000_000usize).clamp(1,100_000_000);
+                let budget=env("IGOR_GPU_BUDGET_MIB",4096u64).saturating_mul(1048576);
+                // Leave room for the complete geometric LOD series and frame buffers.
+                if !point_procedural&&(requested as u64).saturating_mul(model_count as u64).saturating_mul(6)>budget{
+                    eprintln!("Igor requested point density may exceed the configured GPU budget for {model_count} models; lower IGOR_DENSE_POINTS if necessary");
+                }
+                requested
+            }else{0},
+            point_procedural,
+            point_sources:Vec::new(),
             prebuilt_page_limits: None,
-            point_paths: Vec::new(),
         }
     }
 
-    /// Load a source mesh and associate its existing packed cache file.
-    pub fn load_packed(
-        &mut self,
-        mesh_path: &Path,
-        cache_path: std::path::PathBuf,
-    ) -> Result<Model, Box<dyn Error>> {
-        if self.prebuilt_page_limits.is_none() {
-            return Err("prebuilt point cache mode is required".into());
-        }
-        let model = self.load(mesh_path)?;
-        self.point_paths.push(cache_path);
+    /// Configure an instance collection backed by existing packed point pages.
+    pub fn with_prebuilt_points(
+        model_count: usize,
+        point_count: usize,
+        max_points_per_page: usize,
+        max_blocks_per_page: usize,
+    ) -> Self {
+        let mut models = Self::new(model_count);
+        models.point_count = point_count;
+        models.point_procedural = false;
+        models.prebuilt_page_limits = Some((max_points_per_page, max_blocks_per_page));
+        models
+    }
+
+    /// Import source bounds and attach a model's verified packed page file.
+    pub fn load_packed(&mut self, mesh: &Path, path: std::path::PathBuf) -> Result<Model, Box<dyn Error>> {
+        let (max_points, max_blocks) = self.prebuilt_page_limits.ok_or("prebuilt point cache mode is required")?;
+        let model = self.load(mesh)?;
+        self.point_sources.push(packed_cache::Source::Disk { path, count: self.point_count, max_points, max_blocks });
         Ok(model)
     }
 
     /// Load the original indexed mesh, material factors, and textures from a GLB.
     pub fn load(&mut self, path: &Path) -> Result<Model, Box<dyn Error>> {
         let scale = self.geometry.load_model(path)?;
-        self.finish_model(scale)
+        self.finish_model(scale, false)
+    }
+
+    /// Load exact authored geometry. PROC4 restores or caches shared recipes;
+    /// legacy packed mode keeps library pages in memory.
+    /// IGOR_LIBRARY_DENSE_POINTS controls library density independently.
+    pub fn load_transient_points(&mut self, path: &Path) -> Result<Model, Box<dyn Error>> {
+        let scale = self.geometry.load_model(path)?;
+        self.finish_model(scale, true)
     }
 
     /// Import procedural geometry using the same mesh LOD and shadow builders.
     pub fn add(&mut self, parts: Vec<MeshPart>) -> Result<Model, Box<dyn Error>> {
         let scale = self.geometry.add_mesh(parts)?;
-        self.finish_model(scale)
+        self.finish_model(scale, false)
     }
 
     /// Whether the packed point assets were successfully prepared.
-    pub fn point_enabled(&self)->bool{self.point_count!=0&&!self.point_paths.is_empty()&&self.point_paths.len()==self.draws.len()}
+    pub fn point_enabled(&self)->bool{self.point_count!=0&&!self.point_sources.is_empty()&&self.point_sources.len()==self.draws.len()}
 
-    fn finish_model(&mut self, scale: f32) -> Result<Model, Box<dyn Error>> {
+    fn finish_model(&mut self, scale: f32, transient: bool) -> Result<Model, Box<dyn Error>> {
         let geometry = &mut self.geometry;
         let mesh = geometry.mesh_models.pop().expect("the pending model");
-        let point_path=if self.point_count!=0 && self.prebuilt_page_limits.is_none(){
-            let result=(||->Result<std::path::PathBuf,Box<dyn Error>>{
-                let path=packed_cache::model_path(geometry,self.point_count)?;
-                packed_cache::prepare(&path,geometry,self.draws.len(),self.point_count,packed_cache::MAX_POINTS,packed_cache::MAX_BLOCKS,mesh.lo,mesh.hi)?;
-                Ok(path)
+        let point_source = if self.point_count != 0 && self.prebuilt_page_limits.is_none() {
+            let result = (|| -> Result<packed_cache::Source, Box<dyn Error>> {
+                if self.point_procedural {
+                    let count = if transient {
+                        env("IGOR_LIBRARY_DENSE_POINTS", self.point_count).clamp(1, 100_000_000)
+                    } else { self.point_count };
+                    packed_cache::Source::procedural_cached(geometry, self.draws.len(), count)
+                } else if transient {
+                    let count = env("IGOR_LIBRARY_DENSE_POINTS", self.point_count.min(1_000_000usize))
+                        .clamp(1, 100_000_000);
+                    packed_cache::Source::transient(geometry, self.draws.len(), count, mesh.lo, mesh.hi)
+                } else {
+                    let path = packed_cache::model_path(geometry, self.point_count)?;
+                    packed_cache::prepare(&path, geometry, self.draws.len(), self.point_count,
+                        packed_cache::MAX_POINTS, packed_cache::MAX_BLOCKS, mesh.lo, mesh.hi)?;
+                    Ok(packed_cache::Source::Disk {
+                        path, count: self.point_count, max_points: packed_cache::MAX_POINTS, max_blocks: packed_cache::MAX_BLOCKS,
+                    })
+                }
             })();
-            match result{Ok(path)=>Some(path),Err(err)=>{eprintln!("Igor point cache unavailable: {err}; retaining hybrid fallback");self.point_count=0;self.point_paths.clear();None}}
-        }else{None};
+            match result {
+                Ok(source) => Some(source),
+                Err(err) => {
+                    eprintln!("Igor point model unavailable: {err}");
+                    self.point_count = 0;
+                    self.point_sources.clear();
+                    None
+                }
+            }
+        } else { None };
         let baked =
             scene_canopy::build_template(geometry, &mesh, self.model_count, &mut self.proxies)
                 .map(|(mid, template)| (mid, template, shadow::template(geometry)));
@@ -170,7 +245,7 @@ impl Models {
                 hi: mesh.hi,
             },
         };
-        if let Some(path)=point_path{self.point_paths.push(path);}
+        if let Some(source)=point_source{self.point_sources.push(source);}
         self.draws.push(start..end);
         self.mid.push(mid);
         self.templates.push(template);
@@ -187,7 +262,7 @@ pub struct Tree {
     pub root: Vec3,
     /// Rotation around the local up axis in radians.
     pub yaw: f32,
-    /// Scale relative to the original source asset dimensions.
+    /// Uniform instance variation applied to the normalized model.
     pub scale: f32,
 }
 
@@ -243,9 +318,7 @@ impl Region {
         let mut placed = Vec::with_capacity(trees.len());
         let mut bounds = Bounds::empty();
         for tree in trees {
-            // Invert only Igor's normalization of the source asset so world-client
-            // retains its authored tree scale and roots.
-            let scale = tree.scale / tree.model.scale;
+            let scale = tree.scale;
             let (s, c) = tree.yaw.sin_cos();
             let mut instance = Instance {
                 translation: Vec3::ZERO.extend(scale).to_array(),

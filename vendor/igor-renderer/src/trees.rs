@@ -2,7 +2,46 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use std::{error::Error, path::Path};
 
-use crate::tree_texture::{TextureAtlas, TextureRect};
+use crate::{
+    Bounds, ModelDimensions,
+    tree_texture::{TextureAtlas, TextureRect},
+};
+
+pub(crate) fn measure_glb(path: &Path) -> Result<ModelDimensions, Box<dyn Error>> {
+    let gltf = gltf::Gltf::open(path)?;
+    let blob = gltf.blob.as_deref().ok_or("missing GLB geometry buffer")?;
+    let scene = gltf.default_scene().or_else(|| gltf.scenes().next()).ok_or("missing tree scene")?;
+    let mut bounds = Bounds::empty();
+    for node in scene.nodes() {
+        measure_node(node, Mat4::IDENTITY, blob, &mut bounds)?;
+    }
+    ModelDimensions::from_bounds(bounds.lo, bounds.hi)
+}
+
+fn measure_node(
+    node: gltf::Node<'_>,
+    parent: Mat4,
+    blob: &[u8],
+    bounds: &mut Bounds,
+) -> Result<(), Box<dyn Error>> {
+    let transform = parent * Mat4::from_cols_array_2d(&node.transform().matrix());
+    if let Some(mesh) = node.mesh() {
+        for primitive in mesh.primitives() {
+            let reader = primitive.reader(|buffer| match buffer.source() {
+                gltf::buffer::Source::Bin => Some(blob),
+                _ => None,
+            });
+            let positions = reader.read_positions().ok_or("missing tree positions")?;
+            for position in positions {
+                bounds.add(transform.transform_point3(Vec3::from_array(position)));
+            }
+        }
+    }
+    for child in node.children() {
+        measure_node(child, transform, blob, bounds)?;
+    }
+    Ok(())
+}
 
 /// Fine-cell-local disk center and radius, with a reference to its material
 /// coordinates. Packing uses 0.244 mm position and 0.015 mm radius increments.
@@ -93,6 +132,7 @@ impl Patch {
         )
     }
 
+    pub(crate) fn point_sample_uv(&self,b:Vec2)->Vec2{self.base_uv(b)}
     fn base_uv(&self, b: Vec2) -> Vec2 {
         Vec2::from_slice(&self.uv01)
             + Vec2::from_slice(&self.uv01[2..]) * b.x
@@ -244,12 +284,8 @@ impl TreeGeometry {
             hi = hi.max(v.pos);
         }
 
-        if !lo.is_finite() || !hi.is_finite() || lo == hi {
-            return Err("empty tree geometry".into());
-        }
-
         // Preserve proportions and make room for every disk inside its owner cell.
-        let scale = (15.52 / (hi - lo).max_element()).min(1.0);
+        let scale = ModelDimensions::from_bounds(lo, hi)?.source_scale;
         let center = (lo + hi) * 0.5;
         let root = Vec3::new(center.x, lo.y, center.z);
         // Keep the original indexed GLB geometry, with the same coordinate
@@ -520,6 +556,45 @@ impl TreeGeometry {
         let leaf = m.params[0] >= 0.0;
         (c, leaf, !leaf || c.w >= m.params[0])
     }
+
+    /// Shared thresholded alpha masks, not per recipe or instance.
+    /// Word 0: resolution; words 1..=materials.len(): absolute word offsets.
+    /// u32::MAX is fully opaque, u32::MAX-1 is fully transparent.
+    /// Center sampling approximates the original bilinear alpha at boundaries.
+    pub fn procedural_alpha_masks(&self, resolution:u32)->Vec<u32>{
+        let resolution=resolution.clamp(64,1024).next_power_of_two();
+        let mut words=vec![u32::MAX;1+self.materials.len()];
+        words[0]=resolution;
+        let mut cache=std::collections::HashMap::<(u32,u32,u32),u32>::new();
+        for (i,mat) in self.materials.iter().enumerate(){
+            let cutoff=mat.params[0];let factor=mat.factor[3];
+            if cutoff<0.0{continue;}
+            if mat.base[0]==0{
+                words[i+1]=if factor>=cutoff{u32::MAX}else{u32::MAX-1};
+                continue;
+            }
+            let key=(mat.base[0],factor.to_bits(),cutoff.to_bits());
+            if let Some(&offset)=cache.get(&key){words[i+1]=offset;continue;}
+            let mut mask=vec![0u32;(resolution*resolution/32) as usize];
+            let mut accepted=0u32;
+            for y in 0..resolution{for x in 0..resolution{
+                let uv=Vec2::new((x as f32+0.5)/resolution as f32,(y as f32+0.5)/resolution as f32);
+                if self.textures.sample(mat.base,uv,false).w*factor>=cutoff{
+                    let bit=y*resolution+x;mask[(bit>>5) as usize]|=1u32<<(bit&31);accepted+=1;
+                }
+            }}
+            let offset=if accepted==0{u32::MAX-1}else if accepted==resolution*resolution{u32::MAX}else{
+                let offset=words.len() as u32;words.extend(mask);offset
+            };
+            cache.insert(key,offset);words[i+1]=offset;
+        }
+        println!("alpha masks: {resolution}x{resolution}, {} unique thresholded textures, {:.3} MiB",cache.len(),words.len() as f64*4.0/1048576.0);
+        words
+    }
+
+    pub fn texture_bytes(&self) -> u64 { self.textures.gpu_bytes() }
+
+    pub(crate) fn texture_extent(&self) -> wgpu::Extent3d { self.textures.gpu_extent() }
 
     pub fn upload_textures(
         &self,

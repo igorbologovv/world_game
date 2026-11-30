@@ -27,7 +27,7 @@ use bevy::{
 };
 use world_core::{canopy::ForestCanopy, runtime::WorldAssets, SurfaceHeights};
 
-use super::bake::{self, Mip, FACES, MIPS, PREVIEW_MIP, SIDE};
+use super::{TreeDimensions, bake::{self, Mip, FACES, MIPS, PREVIEW_MIP, SIDE}};
 
 const BYTES_PER_FRAME: u32 = 1024 * 1024;
 
@@ -87,14 +87,14 @@ impl Globe {
         }
     }
 
-    pub(super) fn start(&self, assets: &WorldAssets, heights: &SurfaceHeights) {
+    pub(super) fn start(&self, assets: &WorldAssets, heights: &SurfaceHeights, dimensions: Arc<TreeDimensions>) {
         let path = assets.directory().to_owned();
         let heights = heights.clone();
         let transfer = self.transfer.clone();
         let worker = thread::Builder::new()
             .name("planet-canopy".into())
             .spawn(move || {
-                if let Err(error) = bake::load_or_bake(&path, &heights, |mips| {
+                if let Err(error) = bake::load_or_bake(&path, &heights, &dimensions, |mips| {
                     transfer.pending.lock().unwrap().extend(mips);
                 }) {
                     warn!("Orbital forest canopy: {error}");

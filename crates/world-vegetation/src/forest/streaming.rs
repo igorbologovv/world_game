@@ -16,7 +16,7 @@ use world_core::{
 };
 
 use super::{
-    hybrid::{ModelLoading, RenderChunk},
+    hybrid::{ModelLoading, RenderChunk, TreeDimensions},
     lod::VegetationSettings,
     placement::{NodeKey, PatchKey, Site},
     within_horizon, CoconutPalm, ForestClearing, Species,
@@ -295,7 +295,8 @@ pub(super) fn stream(
             stats.unsampled += 1;
             continue;
         };
-        if models.is_none() || sites.is_empty() {
+        let Some(models) = models else { continue };
+        if sites.is_empty() {
             continue;
         }
         if let RegionState::Building(task) = &mut leaf.region {
@@ -306,7 +307,7 @@ pub(super) fn stream(
             }
         }
         let distance = eye.distance(leaf.anchor);
-        update_palms(&mut commands, &root, planet_frame, leaf, distance);
+        update_palms(&mut commands, &root, planet_frame, leaf, distance, &models.dimensions);
         if matches!(leaf.region, RegionState::Waiting)
             && distance <= f64::from(band.y + preload)
             && within_horizon(eye, leaf.anchor, 60.0)
@@ -341,6 +342,7 @@ fn update_palms(
     frame: &world_core::runtime::ReferenceFrame,
     leaf: &mut Leaf,
     distance: f64,
+    dimensions: &TreeDimensions,
 ) {
     if distance > PALM_MARKER_RANGE {
         for marker in leaf.palms.drain(..) {
@@ -356,7 +358,7 @@ fn update_palms(
             let (cell, translation) = frame.translation_to_grid(site.position);
             let transform = Transform::from_translation(translation)
                 .with_rotation(site.rotation())
-                .with_scale(Vec3::splat(site.scale));
+                .with_scale(Vec3::splat(site.source_scale(dimensions.at(*site))));
             leaf.palms
                 .push(root.spawn(commands, (cell, transform, CoconutPalm)).id());
         }

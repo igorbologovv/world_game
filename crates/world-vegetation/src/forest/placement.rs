@@ -2,7 +2,7 @@
 use bevy::{math::DVec3, prelude::*};
 use world_core::{planet::RADIUS, SurfaceHeights};
 
-use super::{library, packed_models, tree_height, tree_site, ForestClearing, Random, Species};
+use super::{library, packed_models, tree_site, ForestClearing, Random, Species};
 
 pub(super) const PATCH_METERS: f64 = 145.0;
 const ANGLE: f64 = PATCH_METERS / RADIUS;
@@ -28,8 +28,8 @@ pub(super) struct Site {
 }
 
 impl Site {
-    pub fn height(self) -> f32 {
-        tree_height(self.species, self.variant as u64) * self.scale
+    pub fn source_scale(self, dimensions: igor_renderer::ModelDimensions) -> f32 {
+        self.scale * dimensions.source_scale
     }
 
     pub fn rotation(self) -> Quat {
@@ -105,6 +105,7 @@ impl PatchKey {
         seed ^= seed >> 31;
         debug_assert_eq!(CANDIDATES % stride, 0);
         let first = (seed % stride as u64) as usize;
+        let packed = packed_models::enabled();
         (first..CANDIDATES)
             .step_by(stride)
             .filter_map(move |candidate| {
@@ -121,8 +122,9 @@ impl PatchKey {
                 }
                 let (ground, species) = tree_site(heights, up, &mut rng)?;
                 let variant = library::choose(species, rng.next_u32() as usize, up.y.abs(), ground);
-                // Keep the canonical pose and skip candidates outside the cache.
-                packed_models::model_index(species, variant)?;
+                if packed {
+                    packed_models::model_index(species, variant)?;
+                }
                 let scale = rng.range(0.84, 1.28);
                 let yaw = rng.range(0.0, std::f32::consts::TAU);
                 let sink = match (species, variant) {
