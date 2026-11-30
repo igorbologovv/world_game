@@ -67,7 +67,7 @@ fn clear_native(
     let (color,depth)=view.into_inner();
     let mut attachment=color.get_color_attachment();
     attachment.ops.load=bevy::render::render_resource::LoadOp::Clear(
-        bevy::render::render_resource::Color { r:0.23,g:0.34,b:0.48,a:1.0 }
+        Color::linear_rgba(0.23, 0.34, 0.48, 1.0).into()
     );
     let mut depth_attachment=depth.get_attachment(StoreOp::Store);
     if let Some(ops)=depth_attachment.depth_ops.as_mut(){
