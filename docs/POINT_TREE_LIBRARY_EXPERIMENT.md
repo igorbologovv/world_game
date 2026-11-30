@@ -82,3 +82,21 @@ reports pool size, culling/sort time, IDX/job planning time (including serial
 budget), and merge/batch time. The pool size is configured by Bevy, not Igor.
 No WGSL, quality, LOD, shadow or budget changes are intended. Test the scope
 ordering unit test and compare identical-camera counts and frame times.
+
+## Hard camera sample budget
+IGOR_POINT_BUDGET (default 20000000; 0 disables the limit) now caps the sum
+of the full selected camera LOD sample counts before IDX and GPU culling.
+No per-block stride approximation is used. First reserve coarsest LODs in
+near-to-far order. Allocate the remaining budget proportionally to desired
+sample counts above those floors, with weights 4/2/1 for near (<16 m), mid
+(<48 m) and other trees. Redistribute unused capacity in near-to-far rounds
+of single LOD upgrades. All visible trees are retained when their minimum
+coverage fits; otherwise omitted trees are counted explicitly. This can
+change visual density and may introduce LOD transitions under load. Shadow
+cascades retain their independent original LOD selection; their full sample
+counts appear separately. The cap is per camera pass, not an aggregate GPU
+operation count across depth/owner/shadows or a guarantee of frame time.
+Adaptive seed uses the actual allocated block workload. F8 reports requested
+samples, selected/budget, minimum coverage, degraded/omitted trees and shadow
+samples. Run the point_budget tests and compare fixed-camera screenshots
+with IGOR_POINT_BUDGET=0, 20000000 and 40000000.

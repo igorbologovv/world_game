@@ -6,6 +6,7 @@ mod packed_points;
 mod packed_cache;
 mod procedural_points;
 mod directional_index;
+mod point_budget;
 mod shadow_receiver;
 mod point_gpu;
 pub use point_gpu::{PointRenderer,PointRegion,PointWork};

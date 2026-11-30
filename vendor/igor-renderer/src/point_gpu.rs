@@ -2,6 +2,7 @@
 use crate::{Camera, Models, Region, PipelineKey, Stats, packed_cache, env};
 use glam::{Vec3,Mat3,Quat,DVec3,DQuat};
 use crate::directional_index::{self,DirectionalIndex,RangeSet,MIN_INDEX_BLOCKS};
+use crate::point_budget::{self,Request};
 use bytemuck::{Pod,Zeroable};
 use bevy_tasks::ComputeTaskPool;
 use std::{collections::{BTreeMap,HashMap},mem::size_of};
@@ -101,6 +102,7 @@ pub struct PointWork {
  pub scheduled:u64,pub seed_blocks:u64,pub selected:u64,pub dispatches:usize,
  pub lods:[usize;32],pub plan_ms:f32,pub index_mode:u32,
  pub workers:usize,pub cull_ms:f32,pub index_ms:f32,pub merge_ms:f32,
+ pub requested:u64,pub minimum:u64,pub sample_budget:u64,pub degraded:usize,pub omitted:usize,pub shadow_samples:u64,
 }
 /// Packed point renderer using a single shared visibility buffer across streamed chunks.
 pub struct PointRenderer{
@@ -346,36 +348,43 @@ impl PointRenderer{
   candidates.truncate(65535);
   let cull_ms=cull_start.elapsed().as_secs_f32()*1000.0;
   let index_start=std::time::Instant::now();
-  let mut stats=Stats::default();let mut selected=0u64;
+  let mut stats=Stats::default();
   let step=env("IGOR_FOREST_PIXEL_STEP",0.6f32).clamp(0.1,4.0);let budget=env("IGOR_POINT_BUDGET",20_000_000u64);
   let shadow_step=env("IGOR_SHADOW_PIXEL_STEP",0.9f32).clamp(0.5,3.0);
   let lod_factor=if self.procedural{2.0}else{1.0};
   let level_for=|m:&Template,scale:f32,spacing:f32|((spacing/(m.spacing*scale).max(0.000001)).log2()*lod_factor).floor().max(0.0).min((m.levels.len()-1) as f32) as usize;
-  let load=candidates.iter().filter(|t|t.visible).map(|t|{
-   let m=&self.templates[t.model];let level=level_for(m,t.scale,step*t.near/focal);
-   m.levels[level].iter().map(|&p|u64::from(self.pages[p].n)).sum::<u64>()
-  }).sum::<u64>();
+  // Determine screen-space demand once. The allocator reserves the
+  // cheapest full LOD for every visible tree before assigning detail.
+  let visible_ids:Vec<_>=candidates.iter().enumerate().filter_map(|(id,t)|t.visible.then_some(id)).collect();
+  let requests:Vec<_>=visible_ids.iter().map(|&id|{
+   let t=&candidates[id];let m=&self.templates[t.model];
+   let desired=level_for(m,t.scale,step*t.near/focal);
+   let weight=if t.near<16.0{4}else if t.near<48.0{2}else{1};
+   Request{counts:&m.counts,desired,weight}
+  }).collect();
+  let allocation=point_budget::allocate(&requests,budget);
+  let mut work=PointWork{index_mode:self.index_mode,workers:planner_workers(),cull_ms,
+   requested:allocation.requested,minimum:allocation.minimum,selected:allocation.selected,
+   sample_budget:budget,degraded:allocation.degraded,omitted:allocation.omitted,..Default::default()};
+  let mut plans=vec![None;candidates.len()];
+  let mut load=0u64;
+  for (&id,level) in visible_ids.iter().zip(allocation.levels){
+   let Some(level)=level else{continue;};
+   let t=&candidates[id];let m=&self.templates[t.model];
+   self.submitted[t.model]+=1;
+   let band=if t.near<16.0{0}else if t.near<48.0{1}else if t.near<128.0{2}else{3};
+   stats.levels[if level==0{0}else if level<=if self.procedural{6}else{3}{1}else{2}]+=1;
+   work.lods[level.min(31)]+=1;
+   // Full LOD counts are exact, unlike per-block stride estimates.
+   plans[id]=Some((level,1u32,band));
+   load+=m.levels[level].iter().map(|&p|u64::from(self.pages[p].n)).sum::<u64>();
+  }
+  // Adaptive seed follows the allocated workload, not unconstrained demand.
   let seed_on=env("IGOR_SEED_ON_BLOCKS",500_000u64).max(1);
   let seed_off=env("IGOR_SEED_OFF_BLOCKS",350_000u64).min(seed_on);
   self.adaptive=self.index_mode==4&&if self.adaptive{load>=seed_off}else{load>=seed_on};
   let seed_mode=self.index_mode==3||self.adaptive;
   let shadow_index=env("IGOR_SHADOW_INDEX",1u32)!=0&&self.index_mode!=0;
-  let mut work=PointWork{index_mode:self.index_mode,workers:planner_workers(),cull_ms,..Default::default()};
-  // The reference budget is a prefix sum over near-to-far candidates.
-  let mut plans=Vec::with_capacity(candidates.len());
-  for t in &candidates{
-   if !t.visible{plans.push(None);continue;}
-   let m=&self.templates[t.model];
-   self.submitted[t.model]+=1;
-   let level=level_for(m,t.scale,step*t.near/focal);
-   let stride=if t.near>=16.0&&budget!=0&&selected+m.counts[level] as u64>budget{2}else{1};
-   selected+=(m.counts[level] as u64).div_ceil(stride as u64);
-   let band=if t.near<16.0{0}else if t.near<48.0{1}else if t.near<128.0{2}else{3};
-   stats.levels[if level==0{0}else if level<=if self.procedural{6}else{3}{1}else{2}]+=1;
-   work.lods[level.min(31)]+=1;
-   plans.push(Some((level,stride,band)));
-  }
-  work.selected=selected;
   let pages=&self.pages;let templates=&self.templates;let dirs=&self.dirs;
   let parts=parallel_chunks(&candidates,128,|offset,part|{
    let mut groups=BTreeMap::<(usize,u32,bool),Vec<Job>>::new();
@@ -409,6 +418,7 @@ impl PointRenderer{
      let delta=center-centers[k];
      if delta.dot(sun_r).abs()>spans[k]*0.5+extent.dot(sun_r.abs())||delta.dot(sun_u).abs()>spans[k]*0.5+extent.dot(sun_u.abs()){continue;}
      let texel=spans[k]/SHADOW_RES as f32;let level=level_for(m,t.scale,texel*shadow_step);
+     work.shadow_samples+=m.counts[level] as u64;
      let edge=spans[k]*0.5+texel;
      let indexed=shadow_index&&m.levels[level].iter().any(|&p|pages[p].index.is_some());
      let local=if indexed{directional_index::local_planes(t.translation,t.rotation,t.scale,[centers[k]-sun_r*edge,centers[k]+sun_r*edge,centers[k]-sun_u*edge,centers[k]+sun_u*edge],[sun_r,-sun_r,sun_u,-sun_u],t.motion,dirs)}else{None};
@@ -433,7 +443,7 @@ impl PointRenderer{
    for (key,mut jobs) in s{shadows.entry(key).or_default().append(&mut jobs);}
    work.baseline+=counters.baseline;work.kept+=counters.kept;
    work.shadow_baseline+=counters.shadow_baseline;work.shadow_kept+=counters.shadow_kept;
-   work.seed_blocks+=counters.seed_blocks;
+   work.seed_blocks+=counters.seed_blocks;work.shadow_samples+=counters.shadow_samples;
   }
   let mut jobs=Vec::new();let mut batches=Vec::new();let mut shadow_batches=Vec::new();
   for (map,out) in [(groups,&mut batches),(shadows,&mut shadow_batches)]{
