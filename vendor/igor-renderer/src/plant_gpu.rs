@@ -1,5 +1,5 @@
 //! Independent, pre-baked vegetation point clouds. No source connectivity in the renderer.
-use std::{collections::{BTreeMap,HashMap},error::Error,sync::Arc,time::Instant};
+use std::{collections::{HashMap,HashSet},error::Error,sync::Arc,time::Instant};
 use bytemuck::{Pod,Zeroable};
 use glam::{DVec3,Vec3};
 use crate::{PipelineKey,terrain::TerrainView};
@@ -70,7 +70,7 @@ struct TileDesc{offset:[f32;4],rotation:[f32;4],scale:[f32;4],lo:[f32;4],extent:
 #[derive(Clone,Copy,Pod,Zeroable)]
 struct Params{clip:[[f32;4];4],eye:[f32;4],right:[f32;4],up:[f32;4],forward:[f32;4],light:[f32;4],clearing:[f32;4],extent:[u32;4],tasks:[u32;4]}
 #[derive(Default,Debug)]
-pub struct PlantWork{pub patches:usize,pub cells:usize,pub upload_bytes:u64,pub cpu_ms:f64}
+pub struct PlantWork{pub patches:usize,pub cells:usize,pub upload_bytes:u64,pub cpu_ms:f64,pub resident_models:usize,pub pending_models:usize,pub deferred_instances:usize,pub cache_bytes:u64}
 struct Buffer{gpu:wgpu::Buffer,capacity:u64}
 impl Buffer{
  fn new(d:&wgpu::Device,label:&str,size:u64,usage:wgpu::BufferUsages)->Self{
@@ -94,36 +94,59 @@ fn bind(d:&wgpu::Device,l:&wgpu::BindGroupLayout,buffers:&[(u32,&wgpu::Buffer)])
 }
 fn usage()->wgpu::BufferUsages{wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_DST}
 fn identity(g:&Arc<PlantGeometry>)->usize{Arc::as_ptr(g) as usize}
+// Fixed-size GPU pages: no relocation or re-upload when the active set changes.
+// Allocation and eviction operate on point ranges, never on a global point budget.
+const PAGE_BYTES:u64=32*1024*1024;
+const CACHE_TARGET:u64=512*1024*1024;
+const UPLOAD_BYTES:u64=8*1024*1024;
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct Span{start:u32,len:u32}
+struct FreeList{spans:Vec<Span>}
+impl FreeList{
+ fn new(n:u32)->Self{Self{spans:vec![Span{start:0,len:n}]}}
+ fn take(&mut self,n:u32)->Option<u32>{
+  let i=self.spans.iter().position(|s|s.len>=n)?;
+  let at=self.spans[i].start;
+  self.spans[i].start+=n;self.spans[i].len-=n;
+  if self.spans[i].len==0{self.spans.remove(i);}
+  Some(at)
+ }
+ fn release(&mut self,span:Span){
+  let i=self.spans.partition_point(|s|s.start<span.start);
+  self.spans.insert(i,span);
+  let mut i=i.saturating_sub(1);
+  while i+1<self.spans.len(){
+   let a=self.spans[i];let b=self.spans[i+1];
+   debug_assert!(a.start+a.len<=b.start);
+   if a.start+a.len==b.start{self.spans[i].len+=b.len;self.spans.remove(i+1);}
+   else{i+=1;}
+  }
+ }
+}
+struct Resident{
+ geometry:Arc<PlantGeometry>,page:usize,offset:u32,uploaded:u32,last_used:u64,
+}
 struct Page{
- points:Buffer,tiles:Buffer,jobs:Buffer,models:Vec<Arc<PlantGeometry>>,offsets:HashMap<usize,u32>,
+ points:Buffer,tiles:Buffer,jobs:Buffer,free:FreeList,
  bind:Option<wgpu::BindGroup>,vertices:u32,
 }
 impl Page{
- fn new(d:&wgpu::Device)->Self{Self{points:Buffer::new(d,"plant cloud page",16,usage()),tiles:Buffer::new(d,"plant instances",16,usage()),jobs:Buffer::new(d,"plant point jobs",16,usage()),models:Vec::new(),offsets:HashMap::new(),bind:None,vertices:0}}
- fn sync(&mut self,d:&wgpu::Device,q:&wgpu::Queue,models:Vec<Arc<PlantGeometry>>)->Result<u64>{
-  if self.models.len()==models.len()&&self.models.iter().zip(&models).all(|(a,b)|Arc::ptr_eq(a,b)){return Ok(0);}
-  let count=models.iter().map(|m|m.points.len()).sum::<usize>();
-  let bytes=(count*std::mem::size_of::<PlantPoint>()) as u64;
-  self.points.ensure(d,"plant cloud page",bytes,usage());
-  self.offsets.clear();let mut offset=0usize;
-  for m in &models{
-   self.offsets.insert(identity(m),u32::try_from(offset)?);
-   if !m.points.is_empty(){q.write_buffer(&self.points.gpu,(offset*16) as u64,bytemuck::cast_slice(&m.points));}
-   offset+=m.points.len();
-  }
-  self.models=models;Ok(bytes)
+ fn new(d:&wgpu::Device,bytes:u64)->Self{
+  Self{points:Buffer::new(d,"stable plant cloud page",bytes,usage()),
+   tiles:Buffer::new(d,"plant instances",16,usage()),jobs:Buffer::new(d,"plant point jobs",16,usage()),
+   free:FreeList::new((bytes/16) as u32),bind:None,vertices:0}
  }
 }
 pub struct PlantRenderer{
  draw_layout:wgpu::BindGroupLayout,shader:wgpu::ShaderModule,draws:HashMap<PipelineKey,wgpu::RenderPipeline>,uniform:Buffer,
- pages:Vec<Page>,
+ pages:Vec<Page>,resident:HashMap<usize,Resident>,frame:u64,
 }
 impl PlantRenderer{
  pub fn new(d:&wgpu::Device)->Result<Self>{
   let v=wgpu::ShaderStages::VERTEX;let f=wgpu::ShaderStages::FRAGMENT;
   let draw_layout=layout(d,"plant clouds",&[entry(0,v|f,buffer(wgpu::BufferBindingType::Uniform)),entry(1,v,storage(true)),entry(2,v,storage(true)),entry(3,v,storage(true))]);
   let shader=shader(d,"plant cloud points",include_str!("plant_cloud.wgsl").to_owned());
-  Ok(Self{draw_layout,shader,draws:HashMap::new(),uniform:Buffer::new(d,"plant cloud view",std::mem::size_of::<Params>() as u64,wgpu::BufferUsages::UNIFORM|wgpu::BufferUsages::COPY_DST),pages:Vec::new()})
+  Ok(Self{draw_layout,shader,draws:HashMap::new(),uniform:Buffer::new(d,"plant cloud view",std::mem::size_of::<Params>() as u64,wgpu::BufferUsages::UNIFORM|wgpu::BufferUsages::COPY_DST),pages:Vec::new(),resident:HashMap::new(),frame:0})
  }
  /// Select a prefix from the progressive cloud, based on the projected surface
  /// area. There is no global point budget or triangle/coverage reconstruction.
@@ -150,34 +173,74 @@ impl PlantRenderer{
   for page in &mut self.pages{page.bind=None;page.vertices=0;}
   if patches.is_empty()||view.size.contains(&0){return Ok(PlantWork::default());}
   let limits=d.limits();let limit=u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
-  // Pages stay under the binding limit, with no global density cap. Retain the
-  // whole resident model set so camera motion alone never repacks geometry.
-  let mut unique=BTreeMap::<usize,Arc<PlantGeometry>>::new();
-  for p in patches{if !p.geometry.points.is_empty(){unique.entry(identity(&p.geometry)).or_insert_with(||Arc::clone(&p.geometry));}}
-  let mut sets=Vec::<Vec<Arc<PlantGeometry>>>::new();let mut current=Vec::new();let mut bytes=0u64;
-  let page_limit=limit.min(128*1024*1024);
-  for (_,g) in unique{
-   let n=g.points.len() as u64*16;if n>page_limit{return Err("single plant cloud exceeds GPU page size".into());}
-   if bytes+n>page_limit&&!current.is_empty(){sets.push(std::mem::take(&mut current));bytes=0;}
-   bytes+=n;current.push(g);
-  }
-  if !current.is_empty(){sets.push(current);}
-  while self.pages.len()<sets.len(){self.pages.push(Page::new(d));}
-  self.pages.truncate(sets.len());
-  let mut uploaded=0;let mut lookup=HashMap::new();
-  for (i,(page,models)) in self.pages.iter_mut().zip(sets).enumerate(){
-   uploaded+=page.sync(d,q,models)?;
-   for (&id,&offset) in &page.offsets{lookup.insert(id,(i,offset));}
-  }
+  self.frame=self.frame.wrapping_add(1);
   let eye=DVec3::from_array(view.eye);
+  let page_bytes=(limit.min(PAGE_BYTES)/16)*16;
+  if page_bytes<16{return Err("plant page size unsupported".into());}
+  // Keep the entire currently streamed set protected, including off-screen
+  // instances. A camera turn therefore cannot evict their models.
+  let active:HashSet<_>=patches.iter().map(|p|identity(&p.geometry)).collect();
+  for id in &active{if let Some(r)=self.resident.get_mut(id){r.last_used=self.frame;}}
+  let mut visible=Vec::new();
+  let mut needed=HashMap::<usize,(Arc<PlantGeometry>,f64)>::new();
+  for (i,p) in patches.iter().enumerate(){
+   if p.coverage<=0.0||p.geometry.points.is_empty(){continue;}
+   let n=Self::count(&p.geometry,p,&view,eye);
+   if n==0{continue;}
+   visible.push((i,n));
+   let id=identity(&p.geometry);
+   let dist=eye.distance_squared(DVec3::from_array(p.anchor));
+   needed.entry(id).and_modify(|v|v.1=v.1.min(dist)).or_insert_with(||(Arc::clone(&p.geometry),dist));
+  }
+  let mut needed:Vec<_>=needed.into_iter().collect();
+  needed.sort_unstable_by(|a,b|a.1.1.total_cmp(&b.1.1).then(a.0.cmp(&b.0)));
+  let mut remaining=UPLOAD_BYTES;
+  let mut uploaded=0u64;
+  let mut pending=0usize;
+  for (id,(geometry,_)) in needed{
+   let n=u32::try_from(geometry.points.len())?;
+   if u64::from(n)*16>page_bytes{return Err("single plant cloud exceeds stable GPU page size".into());}
+   if !self.resident.contains_key(&id){
+    if remaining==0{pending+=1;continue;}
+    let mut slot=self.pages.iter_mut().enumerate().find_map(|(i,p)|p.free.take(n).map(|at|(i,at)));
+    // Only evict inactive models when another page would exceed the soft
+    // cache target. Active geometry is never reduced or evicted.
+    if slot.is_none()&&(self.pages.len() as u64+1)*page_bytes>CACHE_TARGET{
+     let mut victims:Vec<_>=self.resident.iter().filter(|(k,_)|!active.contains(*k)).map(|(&k,r)|(r.last_used,k)).collect();
+     victims.sort_unstable();
+     for (_,victim) in victims{
+      let old=self.resident.remove(&victim).expect("cache victim");
+      self.pages[old.page].free.release(Span{start:old.offset,len:old.geometry.points.len() as u32});
+      slot=self.pages[old.page].free.take(n).map(|at|(old.page,at));
+      if slot.is_some(){break;}
+     }
+    }
+    let (page,offset)=if let Some(slot)=slot{slot}else{
+     let mut page=Page::new(d,page_bytes);
+     let offset=page.free.take(n).expect("validated cloud size");
+     let index=self.pages.len();self.pages.push(page);(index,offset)
+    };
+    self.resident.insert(id,Resident{geometry,page,offset,uploaded:0,last_used:self.frame});
+   }
+   let r=self.resident.get_mut(&id).expect("stable slot");
+   let count=(n-r.uploaded).min((remaining/16) as u32);
+   if count>0{
+    let start=r.uploaded as usize;let end=start+count as usize;
+    q.write_buffer(&self.pages[r.page].points.gpu,u64::from(r.offset+r.uploaded)*16,bytemuck::cast_slice(&r.geometry.points[start..end]));
+    r.uploaded+=count;let bytes=u64::from(count)*16;remaining-=bytes;uploaded+=bytes;
+   }
+   if r.uploaded<n{pending+=1;}
+  }
   let mut tiles:Vec<Vec<TileDesc>>=(0..self.pages.len()).map(|_|Vec::new()).collect();
   let mut jobs:Vec<Vec<[u32;2]>>=(0..self.pages.len()).map(|_|Vec::new()).collect();
-  let mut selected=0usize;
-  for p in patches{
-   if p.coverage<=0.0{continue;}
-   let Some(&(page,offset))=lookup.get(&identity(&p.geometry)) else{continue;};
-   let g=&p.geometry;let n=Self::count(g,p,&view,eye);
-   if n==0{continue;}
+  let mut selected=0usize;let mut deferred=0usize;
+  for (index,n) in visible{
+   let p=&patches[index];let g=&p.geometry;
+   let Some(r)=self.resident.get(&identity(g)) else{deferred+=1;continue;};
+   // A newly streamed model waits for its requested prefix, never draws
+   // uninitialized storage. Once resident, its density is unchanged.
+   if (r.uploaded as usize)<n{deferred+=1;continue;}
+   let (page,offset)=(r.page,r.offset);
    let id=u32::try_from(tiles[page].len())?;let n32=u32::try_from(n)?;
    tiles[page].push(TileDesc{offset:(DVec3::from_array(p.anchor)-eye).as_vec3().extend(p.coverage).to_array(),rotation:p.rotation,
     scale:Vec3::from_array(p.scale).extend(p.phase).to_array(),lo:g.min.extend(0.0).to_array(),extent:g.extent.extend(0.0).to_array(),data:[offset,n32,u32::from(p.instance_wind),0]});
@@ -205,7 +268,7 @@ impl PlantRenderer{
     multisample:wgpu::MultisampleState{count:key.samples,..Default::default()},multiview_mask:None,cache:None})
   });
 
-  Ok(PlantWork{patches:patches.len(),cells:selected,upload_bytes:uploaded,cpu_ms:clock.elapsed().as_secs_f64()*1000.0})
+  Ok(PlantWork{patches:patches.len(),cells:selected,upload_bytes:uploaded,cpu_ms:clock.elapsed().as_secs_f64()*1000.0,resident_models:self.resident.len(),pending_models:pending,deferred_instances:deferred,cache_bytes:self.pages.len() as u64*page_bytes})
  }
  pub fn draw(&self,pass:&mut wgpu::RenderPass<'_>,key:PipelineKey){
   if let Some(pipeline)=self.draws.get(&key){
@@ -216,6 +279,7 @@ impl PlantRenderer{
 }
 #[cfg(test)] mod tests{
  use super::*;
+ #[test]fn stable_slots_and_reuse(){let mut f=FreeList::new(100);assert_eq!(f.take(20),Some(0));assert_eq!(f.take(30),Some(20));assert_eq!(f.take(10),Some(50));f.release(Span{start:20,len:30});assert_eq!(f.take(25),Some(20));f.release(Span{start:0,len:20});f.release(Span{start:20,len:25});f.release(Span{start:50,len:10});assert_eq!(f.spans,vec![Span{start:0,len:100}]);assert_eq!(f.take(100),Some(0));assert_eq!(f.take(1),None);}
  #[test]fn bake_deterministic_and_bounded(){
   let v=|p|SourceVertex{position:p,normal:[0.0,0.0,1.0],color:[0.3,0.5,0.1,1.0],wind:[0.0;2]};
   let src=[v([0.0,0.0,0.0]),v([1.0,0.0,0.0]),v([0.0,1.0,0.0])];

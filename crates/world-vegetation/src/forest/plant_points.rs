@@ -84,11 +84,11 @@ fn draw(view:ViewQuery<(&ExtractedCamera,&ExtractedView,&ViewTarget,&ViewDepthSt
    return;
   }
  };
- if work.cells==0{return;}
  if state.last_report.is_none()||(std::env::var("IGOR_PLANT_GPU_STATS").as_deref()==Ok("1")&&state.last_report.is_some_and(|t|t.elapsed().as_secs_f32()>=1.0)){
-  info!("Colibri GPU plants: {} batches/instances, {} selected points, {} geometry upload bytes, CPU {:.3} ms; NO mesh fallback",work.patches,work.cells,work.upload_bytes,work.cpu_ms);
+  info!("Colibri GPU plants: {} batches/instances, {} selected points, {} geometry upload bytes, CPU {:.3} ms, {} resident models, {} pending models, {} deferred instances, {} cache MiB; NO mesh fallback",work.patches,work.cells,work.upload_bytes,work.cpu_ms,work.resident_models,work.pending_models,work.deferred_instances,work.cache_bytes/1048576);
   state.last_report=Some(std::time::Instant::now());
  }
+ if work.cells==0{return;}
  let mut pass=ctx.command_encoder().begin_render_pass(&bevy::render::render_resource::RenderPassDescriptor{
   label:Some("Colibri plant points"),color_attachments:&[Some(color.get_color_attachment())],
   depth_stencil_attachment:Some(depth.get_attachment(bevy::render::render_resource::StoreOp::Store)),..default()});
