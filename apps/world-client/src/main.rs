@@ -7,6 +7,7 @@ use bevy::{asset::AssetPlugin, prelude::*};
 use world_core::{
     coordinates::terrain_aligned_direction,
     runtime::{WorldAssets, WorldSpacePlugin},
+    planet::{saved_spawn_path, ExplorerSpawn, RegionId},
 };
 use world_diagnostics::FrameStatsPlugin;
 use world_player::PlayerPlugin;
@@ -20,11 +21,13 @@ const WORKSPACE_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
 fn main() {
     let Some(region) = spawn_region(std::env::args().skip(1)) else {
-        eprintln!("Expected an optional --spawn palm-coast or --spawn starter-river.");
+        eprintln!("Expected --spawn palm-coast, --spawn starter-river or --spawn saved (save a location with F9 first).");
         std::process::exit(2);
     };
     let location = if region.id == PALM_COAST_REGION.id {
         "Palm Coast"
+    } else if region.id.0 == "saved" {
+        "Saved Island"
     } else {
         "Starter River"
     };
@@ -67,11 +70,31 @@ fn main() {
 fn spawn_region(mut args: impl Iterator<Item = String>) -> Option<Region> {
     match (args.next().as_deref(), args.next().as_deref(), args.next()) {
         (None, None, None) => Some(PALM_COAST_REGION),
+        (Some("--spawn"), Some("saved"), None) => {
+            let path = saved_spawn_path();
+            let data = std::fs::read_to_string(&path)
+                .map_err(|error| eprintln!("Cannot read {}: {error}", path.display()))
+                .ok()?;
+            parse_saved_spawn(&data)
+        }
         (Some("--spawn"), Some(id), None) => [PALM_COAST_REGION, STARTER_REGION]
             .into_iter()
             .find(|region| region.id.0 == id),
         _ => None,
     }
+}
+
+fn parse_saved_spawn(data: &str) -> Option<Region> {
+    let v = data.split_whitespace().map(str::parse::<f64>)
+        .collect::<Result<Vec<_>, _>>().ok()?;
+    if v.len() != 7 || v.iter().any(|x| !x.is_finite()) { return None; }
+    let direction = bevy::math::DVec3::new(v[0], v[1], v[2]).try_normalize()?;
+    let look_at = bevy::math::DVec3::new(v[3], v[4], v[5]).try_normalize()?;
+    if direction.cross(look_at).length_squared() < 1e-18 { return None; }
+    Some(Region {
+        id: RegionId("saved"),
+        spawn: ExplorerSpawn { direction, look_at, elevation: v[6] },
+    })
 }
 
 fn client_assets(
@@ -111,7 +134,7 @@ fn install_world(app: &mut App, assets: WorldAssets, region: Region) {
         });
     }
     let mut player = PlayerPlugin::new(region.spawn);
-    if region.id == PALM_COAST_REGION.id {
+    if region.id == PALM_COAST_REGION.id || region.id.0 == "saved" {
         player = player.with_first_person_view();
         palm_guide::install(app);
         app.add_plugins(settlement::SettlementPlugin);

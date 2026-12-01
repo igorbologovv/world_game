@@ -18,6 +18,13 @@ pub fn terrain_aligned_direction(direction: DVec3) -> DVec3 {
     cube_direction(face, terrain_baked_uv(source))
 }
 
+/// Convert a runtime radial direction back to authored source coordinates.
+/// This undoes the texel-center alignment applied to explorer spawns.
+pub fn terrain_source_direction(direction: DVec3) -> DVec3 {
+    let (face, uv) = surface_uv(direction);
+    cube_direction(face, height_source_uv(uv, DVec2::splat(f64::from(HEIGHT_MAP_SIZE))))
+}
+
 /// Convert normalized source height UVs to the baked tile's texel centers.
 pub fn terrain_baked_uv(source: DVec2) -> DVec2 {
     let size = f64::from(HEIGHT_MAP_SIZE);

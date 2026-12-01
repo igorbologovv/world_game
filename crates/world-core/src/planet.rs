@@ -64,3 +64,11 @@ pub struct ExplorerSpawn {
     /// Initial elevation in meters, until the runtime samples the local terrain.
     pub elevation: f64,
 }
+
+/// Local bookmark shared by the client command-line parser and the player.
+pub fn saved_spawn_path() -> std::path::PathBuf {
+    std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join(".colibri-spawn")
+}

@@ -6,8 +6,8 @@ use bevy::{
     window::{CursorOptions, PrimaryWindow},
 };
 use world_core::{
-    coordinates::terrain_aligned_direction,
-    planet::{ExplorerSpawn, MAX_HEIGHT, RADIUS},
+    coordinates::{terrain_aligned_direction, terrain_source_direction},
+    planet::{saved_spawn_path, ExplorerSpawn, MAX_HEIGHT, RADIUS},
     runtime::{GridTransform, ReferenceFrames, WorldCamera},
     SurfaceHeights, WaterSample,
 };
@@ -542,6 +542,23 @@ pub(super) fn walk(
     let water_at = |up, ground| surface.water_at(up, ground);
     let mut ground = ground_at(player.up);
     let mut water = water_at(player.up, ground);
+    if keys.just_pressed(KeyCode::F9) {
+        // Save the explorer's ground location, not the floating-origin camera.
+        if surface.sample(player.up).is_some() && wadeable(water) {
+            let up = terrain_source_direction(player.up);
+            let heading = (player.up + player.forward * (500.0 / RADIUS)).normalize();
+            let look_at = terrain_source_direction(heading);
+            let data = format!("{:.17} {:.17} {:.17} {:.17} {:.17} {:.17} {:.17}\n",
+                up.x, up.y, up.z, look_at.x, look_at.y, look_at.z, ground);
+            let path = saved_spawn_path();
+            match std::fs::write(&path, data) {
+                Ok(()) => info!("Saved spawn at {}. Restart with --spawn saved", path.display()),
+                Err(error) => warn!("Could not save spawn at {}: {error}", path.display()),
+            }
+        } else {
+            warn!("Choose a dry or wadeable location before saving a spawn");
+        }
+    }
     if toggle_flight {
         let taking_off = player.flight.is_none();
         player.toggle_flight(ground, water);
@@ -755,10 +772,10 @@ pub(super) fn walk(
     camera.transform.rotation = rotation;
 }
 
-pub(super) const WALK_CONTROLS: &str = "F: fly     R: center on explorer     WASD: move     Shift: sprint\nRight-drag: look     Scroll: zoom     V: switch view     Click: travel     T: free camera\nCtrl+Click: debug map teleport";
+pub(super) const WALK_CONTROLS: &str = "F: fly     R: center on explorer     WASD: move     Shift: sprint\nRight-drag: look     Scroll: zoom     V: switch view     Click: travel     T: free camera\nCtrl+Click: debug map teleport     F9: save spawn";
 const SWIM_CONTROLS: &str = "Swimming     WASD: swim     F: fly     R: center on explorer     V: switch view\nRight-drag: look     Scroll: zoom     T: free camera";
-const FLIGHT_CONTROLS: &str = "Flying     WASD: steer     Space: rise     Ctrl: descend     Shift: boost\nF: land     R: center on explorer     Right-drag: look     Scroll: zoom     V: switch view\nCtrl+Click: debug map teleport";
-const WET_FLIGHT_CONTROLS: &str = "Flying     WASD: steer     Space: rise     Ctrl: descend     Shift: boost\nFind dry ground to land     R: center on explorer     Right-drag: look     Scroll: zoom     V: switch view\nCtrl+Click: debug map teleport";
+const FLIGHT_CONTROLS: &str = "Flying     WASD: steer     Space: rise     Ctrl: descend     Shift: boost\nF: land     R: center on explorer     Right-drag: look     Scroll: zoom     V: switch view\nCtrl+Click: debug map teleport     F9: save spawn";
+const WET_FLIGHT_CONTROLS: &str = "Flying     WASD: steer     Space: rise     Ctrl: descend     Shift: boost\nFind dry ground to land     R: center on explorer     Right-drag: look     Scroll: zoom     V: switch view\nCtrl+Click: debug map teleport     F9: save spawn";
 const FREE_CONTROLS: &str = "Free camera     Arrow keys: move     Page Up / Down: rise / descend     Mouse: look\nR: return to explorer     F: toggle explorer flight     T: exit free camera";
 
 #[derive(Component)]
