@@ -107,7 +107,7 @@ fn direction_and_w(v: [f32; 3], w: f32) -> [f32; 4] {
 }
 
 impl Params {
-    fn new(view: OceanView) -> Self {
+    fn new(view: OceanView, angular_count: u32) -> Self {
         let eye = DVec3::from_array(view.eye);
         let wind = DVec3::from_array(view.wind).normalize_or_zero();
         let side = DVec3::from_array(view.wave_up)
@@ -165,7 +165,7 @@ impl Params {
             ],
             sun: direction_and_w(view.sun, 0.0),
             wind: direction_and_w(wind.as_vec3().to_array(), 0.0),
-            wave_side: direction_and_w(side.as_vec3().to_array(), 0.0),
+            wave_side: direction_and_w(side.as_vec3().to_array(), angular_count as f32),
             shelf_origin,
             shelf_east,
             shelf_north,
@@ -508,7 +508,12 @@ impl OceanRenderer {
         let target = self.targets.as_ref().unwrap();
         let focal = 0.5 * (size[1] as f32 * view.projection[1].abs())
             .max(size[0] as f32 * view.projection[0].abs());
-        queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&Params::new(view)));
+        let angular = (focal * std::f32::consts::TAU * 1.25)
+            .ceil().clamp(2048.0, 8192.0) as u32;
+        let radial = (focal * 3.0).ceil().clamp(1024.0, 4096.0) as u32;
+        let angular = angular.div_ceil(TILE) * TILE;
+        let radial = radial.div_ceil(TILE) * TILE;
+        queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&Params::new(view, angular)));
         let compute = self
             .compute
             .entry(key.samples > 1)
@@ -569,10 +574,7 @@ impl OceanRenderer {
             pass.set_bind_group(0, &bindings, &[]);
             pass.set_pipeline(&compute.samples);
             // Density follows screen resolution, without storing a mesh or a point cloud.
-            let angular = (focal * std::f32::consts::TAU * 1.25)
-                .ceil().clamp(2048.0, 8192.0) as u32;
-            let radial = (focal * 3.0).ceil().clamp(1024.0, 4096.0) as u32;
-            pass.dispatch_workgroups(angular.div_ceil(TILE), radial.div_ceil(TILE), 1);
+            pass.dispatch_workgroups(angular.div_ceil(64), radial, 1);
             pass.set_pipeline(&compute.surface);
             pass.dispatch_workgroups(size[0].div_ceil(TILE), size[1].div_ceil(TILE), 1);
         }

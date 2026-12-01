@@ -327,37 +327,89 @@ fn distant_depth(ray: vec3<f32>, ray_length: f32, opaque_z: f32) -> f32 {
     return p.forward.w * ray_length / t;
 }
 
-// Generate genuine world-space surface samples on concentric spherical rings.
-// Logarithmic radial spacing and adaptive angular counts keep the near surface
-// dense and reduce redundant samples further out. Points cover exactly 1 pixel.
-@compute @workgroup_size(8, 8)
+// One workgroup handles a 64-point angular segment of a single ring.
+// Keep the original lattice exactly, including its 8-sample count rounding.
+// The lane-zero computation replaces repeated logarithms and spherical basis
+// calculations. Reject whole segments against the expanded view frustum.
+struct RingSegment {
+    east: vec3<f32>,
+    north: vec3<f32>,
+    ring_radius: f32,
+    vertical_offset: f32,
+    angular_count: u32,
+    visible: u32,
+}
+var<workgroup> ring_segment: RingSegment;
+
+fn sphere_outside_view(center: vec3<f32>, radius: f32) -> bool {
+    let z = dot(center, p.forward.xyz);
+    if z + radius <= p.forward.w { return true; }
+    let x = dot(center, p.right.xyz) * p.projection.x - z * p.projection.z;
+    let y = dot(center, p.up.xyz) * p.projection.y - z * p.projection.w;
+    // Each plane is unnormalized. Account for its exact normal length.
+    let x_positive = length(p.right.xyz * p.projection.x - p.forward.xyz * (p.projection.z + 1.0));
+    let x_negative = length(-p.right.xyz * p.projection.x + p.forward.xyz * (p.projection.z - 1.0));
+    let y_positive = length(p.up.xyz * p.projection.y - p.forward.xyz * (p.projection.w + 1.0));
+    let y_negative = length(-p.up.xyz * p.projection.y + p.forward.xyz * (p.projection.w - 1.0));
+    return x - z > radius * x_positive || -x - z > radius * x_negative
+        || y - z > radius * y_positive || -y - z > radius * y_negative;
+}
+
+@compute @workgroup_size(64)
 fn generate_surface_points(
-    @builtin(global_invocation_id) id: vec3<u32>,
+    @builtin(workgroup_id) group: vec3<u32>,
+    @builtin(local_invocation_index) lane: u32,
     @builtin(num_workgroups) groups: vec3<u32>,
 ) {
-    let counts = groups.xy * 8u;
     let up = p.radial.xyz;
-    let height = p.radial.w;
-    let r = p.sea.x;
-    let horizon_height = max(height + WAVE_BOUND, 0.1);
-    let horizon = sqrt(horizon_height * (2.0 * r + horizon_height))
-        + sqrt(WAVE_BOUND * (2.0 * r + WAVE_BOUND));
-    let ring_extent = min(horizon, GEOMETRY_END / pixel_angle() + WAVE_BOUND + 2.0);
-    let scale = max(abs(height) * 0.45, 0.65);
-    let fraction = f32(id.y) / f32(counts.y - 1u);
-    let distance = scale * (exp(log(1.0 + ring_extent / scale) * fraction) - 1.0);
-    let ratio = distance / max(sqrt(distance * distance + height * height), 0.1);
-    let angular_count = select(max(16u, u32(ceil(f32(counts.x) * clamp(ratio, 0.0, 1.0)))), 1u, id.y == 0u);
-    if id.x >= angular_count { return; }
-    let azimuth = TAU * (f32(id.x) + 0.5 * f32(id.y % 2u)) / f32(angular_count);
-    let axis = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(up.y) > 0.9);
-    let east = normalize(cross(axis, up));
-    let north = cross(up, east);
-    let tangent = east * cos(azimuth) + north * sin(azimuth);
-    let theta = distance / r;
-    let half_sin = sin(theta * 0.5);
-    // Avoid subtracting two planet-sized f32 coordinates.
-    let base = tangent * (r * sin(theta)) - up * (height + 2.0 * r * half_sin * half_sin);
+    let first = group.x * 64u;
+    if lane == 0u {
+        ring_segment.visible = 0u;
+        let counts = vec2<u32>(u32(p.wave_side.w), groups.y);
+        let height = p.radial.w;
+        let r = p.sea.x;
+        let horizon_height = max(height + WAVE_BOUND, 0.1);
+        let horizon = sqrt(horizon_height * (2.0 * r + horizon_height))
+            + sqrt(WAVE_BOUND * (2.0 * r + WAVE_BOUND));
+        let ring_extent = min(horizon, GEOMETRY_END / pixel_angle() + WAVE_BOUND + 2.0);
+        let scale = max(abs(height) * 0.45, 0.65);
+        let fraction = f32(group.y) / f32(counts.y - 1u);
+        let distance = scale * (exp(log(1.0 + ring_extent / scale) * fraction) - 1.0);
+        let ratio = distance / max(sqrt(distance * distance + height * height), 0.1);
+        let angular_count = select(max(16u, u32(ceil(f32(counts.x) * clamp(ratio, 0.0, 1.0)))), 1u, group.y == 0u);
+        if first < angular_count {
+            let axis = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(up.y) > 0.9);
+            let east = normalize(cross(axis, up));
+            let north = cross(up, east);
+            let theta = distance / r;
+            let half_sin = sin(theta * 0.5);
+            let ring_radius = r * sin(theta);
+            let vertical_offset = height + 2.0 * r * half_sin * half_sin;
+            let last = min(first + 63u, angular_count - 1u);
+            let middle = 0.5 * (f32(first) + f32(last));
+            let azimuth = TAU * (middle + 0.5 * f32(group.y % 2u)) / f32(angular_count);
+            let center = (east * cos(azimuth) + north * sin(azimuth)) * ring_radius - up * vertical_offset;
+            // Maximum chord distance from the central angle to either edge.
+            let half_angle = 0.5 * TAU * f32(last - first) / f32(angular_count);
+            let radius = 2.0 * abs(ring_radius) * sin(0.5 * half_angle) + WAVE_BOUND + 0.05;
+            if length(vec2<f32>(ring_radius, vertical_offset)) * pixel_angle() < GEOMETRY_END
+                && !sphere_outside_view(center, radius) {
+                ring_segment.east = east;
+                ring_segment.north = north;
+                ring_segment.ring_radius = ring_radius;
+                ring_segment.vertical_offset = vertical_offset;
+                ring_segment.angular_count = angular_count;
+                ring_segment.visible = 1u;
+            }
+        }
+    }
+    workgroupBarrier();
+    if ring_segment.visible == 0u { return; }
+    let angular_index = first + lane;
+    if angular_index >= ring_segment.angular_count { return; }
+    let azimuth = TAU * (f32(angular_index) + 0.5 * f32(group.y % 2u)) / f32(ring_segment.angular_count);
+    let tangent = ring_segment.east * cos(azimuth) + ring_segment.north * sin(azimuth);
+    let base = tangent * ring_segment.ring_radius - up * ring_segment.vertical_offset;
     if length(base) * pixel_angle() >= GEOMETRY_END { return; }
     let z0 = dot(base, p.forward.xyz);
     if z0 + WAVE_BOUND <= p.forward.w { return; }
@@ -496,6 +548,10 @@ fn generate_ocean(
             }
         }
         var color = vec3<f32>(0.0);
+        var resolved_material = vec3<f32>(0.0);
+        var resolved_bed = Bed(0.0, 0.0, vec3<f32>(0.0));
+        var resolved_up = vec3<f32>(0.0);
+        var has_resolved_material = false;
         // Reject interpolation crossing a crest silhouette or an unrelated
         // depth layer. Reconstructed depth must agree with the wave field.
         // Direct samples were already tested against scene depth and seabed
@@ -515,20 +571,29 @@ fn generate_ocean(
             let error = length(material + displacement.horizontal - spatial);
             let tolerance = max(0.08, length(at) * pixel_angle() * 0.8) + min(error * 0.7, 0.45);
             if bed.ocean < 0.025 || p.forward.w / d >= opaque_z
-                || residual > tolerance || elevation(at) <= bed.height + 0.005 { d = 0.0; }
+                || residual > tolerance || elevation(at) <= bed.height + 0.005 {
+                d = 0.0;
+            } else {
+                resolved_material = material;
+                resolved_bed = bed;
+                resolved_up = up;
+                has_resolved_material = true;
+            }
         }
         if d == 0.0 { d = distant_depth(ray, ray_length, opaque_z); }
         if d > 0.0 {
             let z = p.forward.w / d;
             let at = primary * z;
-            let spatial = mean_position(at);
-            let up = radial(spatial);
-            let bed = seabed(spatial, up);
-            let material = inverse_material_position(spatial, up, bed);
-            let optical = optical_surface(material, up, bed, elevation(at));
-            var normal = normalize(up - optical.gradient);
+            if !has_resolved_material {
+                let spatial = mean_position(at);
+                resolved_up = radial(spatial);
+                resolved_bed = seabed(spatial, resolved_up);
+                resolved_material = inverse_material_position(spatial, resolved_up, resolved_bed);
+            }
+            let optical = optical_surface(resolved_material, resolved_up, resolved_bed, elevation(at));
+            var normal = normalize(resolved_up - optical.gradient);
             if dot(normal, ray) > 0.0 { normal = -normal; }
-            color = shade(pixel, at, ray, up, normal, bed, optical.foam, z);
+            color = shade(pixel, at, ray, resolved_up, normal, resolved_bed, optical.foam, z);
         }
         textureStore(point_depth, pixel, vec4<f32>(d));
         if d > 0.0 {
