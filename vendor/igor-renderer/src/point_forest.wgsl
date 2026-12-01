@@ -96,7 +96,18 @@ fn covered(b:Block)->bool{
   let fe=min(e/4u,vec2<u32>(x,y)*4u+3u);
   for(var fy=fa.y;fy<=fe.y;fy++){for(var fx=fa.x;fx<=fe.x;fx++){
    let v=atomicLoad(&pixels[fine_base()+fx+fy*fine_dims().x]);
-   if v>=key{return false;}
+   if v>=key{
+    // A hole outside the actual block rectangle is not a reason to keep
+    // a small, otherwise fully occluded block. Refine only small footprints.
+    if p.viewport.z<0.5||(e.x-a.x+1u)*(e.y-a.y+1u)>64u{return false;}
+    let tile=vec2<u32>(fx,fy)*4u;
+    let pa=max(a,tile);let pe=min(e,tile+3u);
+    // A complete failed fine tile cannot be certified by re-reading it.
+    if all(pa==tile)&&all(pe==tile+3u){return false;}
+    for(var py=pa.y;py<=pe.y;py++){for(var px=pa.x;px<=pe.x;px++){
+     if atomicLoad(&pixels[index(vec2<u32>(px,py))])>=key{return false;}
+    }}
+   }
   }}
  }}
  return true;
@@ -302,13 +313,22 @@ fn shadow_paint(@builtin(workgroup_id) g:vec3<u32>,@builtin(local_invocation_ind
  if active_block==0u{return;}
  if p.lighting.w>0.5{load_recipe_segments(local_block,lane);workgroupBarrier();}
  let n=local_block.count&0x7fffffffu;
+ let early_z=p.viewport.w>0.5&&p.lighting.w>2.5;
  for(var j=lane;j<n;j+=128u){
-  let sample_point=local_sample(local_block,j,true);if !sample_point.valid{continue;}let pt=sample_point.word;
+  let sample_point=local_sample(local_block,j,!early_z);if !sample_point.valid{continue;}let pt=sample_point.word;
   let rest=world_point(sample_point.pos,job);
   let s=sun_projection(deform_wind(rest,pt,job),job.band);
   if any(s.xy<vec2<f32>(0.0))||any(s.xy>=vec2<f32>(1.0))||s.z<=0.0{continue;}
   let xy=vec2<u32>(s.xy*f32(SHADOW_RES));
-  atomicMin(&sun_depth[job.band*SHADOW_AREA+xy.x+xy.y*SHADOW_RES],bitcast<u32>(s.z));
+  let at=job.band*SHADOW_AREA+xy.x+xy.y*SHADOW_RES;
+  let key=bitcast<u32>(s.z);
+  // Only a valid nearer point can change the shadow depth. Concurrent
+  // atomicMin can only decrease the buffer, so rejecting is safe.
+  if early_z{
+   if atomicLoad(&sun_depth[at])<=key{continue;}
+   if !mask_coverage(sample_point.descriptor,sample_point.bary){continue;}
+  }
+  atomicMin(&sun_depth[at],key);
  }
 }
 fn paint(g:vec3<u32>,lane:u32,color_pass:bool,band:u32){
@@ -335,8 +355,9 @@ fn paint(g:vec3<u32>,lane:u32,color_pass:bool,band:u32){
  workgroupBarrier();
  if active_block==0u{return;}
  if p.lighting.w>0.5{load_recipe_segments(local_block,lane);workgroupBarrier();}
+ let early_z=p.viewport.w>0.5&&p.lighting.w>2.5&&!color_pass&&job.band==3u;
  for(var j=lane*job.stride;j<chosen.count;j+=128u*job.stride){
-  let sample_point=local_sample(local_block,j,!color_pass);if !sample_point.valid{continue;}let pt=sample_point.word;
+  let sample_point=local_sample(local_block,j,!color_pass&&!early_z);if !sample_point.valid{continue;}let pt=sample_point.word;
   let local_pos=sample_point.pos;
   let rest=world_point(local_pos,job);
   let relative=deform_wind(rest,pt,job);
@@ -360,7 +381,13 @@ fn paint(g:vec3<u32>,lane:u32,color_pass:bool,band:u32){
     atomicMin(&pixels[count()+at],((job.pad&65535u)<<16u)|rgb);
    }else{atomicMin(&pixels[count()+at],(job.pad<<8u)|(pt>>24u)|shell);}
   }}
-  else{atomicMin(&pixels[at],key);}
+  else{
+   if early_z{
+    if atomicLoad(&pixels[at])<=key{continue;}
+    if !mask_coverage(sample_point.descriptor,sample_point.bary){continue;}
+   }
+   atomicMin(&pixels[at],key);
+  }
  }
 }
 @compute @workgroup_size(128)

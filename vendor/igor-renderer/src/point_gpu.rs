@@ -580,7 +580,7 @@ impl PointRenderer{
    sun:sun.extend(shadow_on as u32 as f32).to_array(),shadow0:centers[0].extend(spans[0]).to_array(),shadow1:centers[1].extend(spans[1]).to_array(),
    lighting:[lighting as u32 as f32,ao as u32 as f32,0.0,if self.procedural{4.0}else{0.0}],
    atmosphere:[cam.exposure_scale,0.0,pixel_offset[0],pixel_offset[1]],
-   viewport:[view.viewport_origin[0] as f32,view.viewport_origin[1] as f32,0.0,0.0],
+   viewport:[view.viewport_origin[0] as f32,view.viewport_origin[1] as f32,env("IGOR_FOREST_HIZ_REFINE",1u32).min(1) as f32,env("IGOR_FOREST_EARLY_Z",1u32).min(1) as f32],
   };
   if !jobs.is_empty(){q.write_buffer(&target.jobs,0,bytemuck::cast_slice(&jobs));}
   let mut uniforms=vec![0u8;self.stride as usize*(n+1)];
