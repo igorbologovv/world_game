@@ -139,6 +139,9 @@ struct History {
     uniform: UniformBuffer<CloudUniform>,
     point_mode: bool,
     point_buffers: Option<PointBuffers>,
+    point_cache_epoch: u32,
+    point_cache_sun: Vec3,
+    point_cache_time: f64,
 }
 
 struct Pose {
@@ -185,6 +188,9 @@ impl History {
             uniform: UniformBuffer::default(),
             point_mode: false,
             point_buffers: None,
+            point_cache_epoch: 1,
+            point_cache_sun: Vec3::ZERO,
+            point_cache_time: -1.0,
         }
     }
 
@@ -198,6 +204,17 @@ impl History {
         if self.point_mode != camera.points {
             self.previous = None;
             self.point_mode = camera.points;
+        }
+        // Refresh shadow samples when the sun moves appreciably or the
+        // weather advects. Density/optical depth are independent of view.
+        if camera.points && (
+            self.point_cache_sun.dot(camera.sun) < 0.99999
+            || camera.elapsed - self.point_cache_time > 0.75
+            || camera.elapsed < self.point_cache_time
+        ) {
+            self.point_cache_epoch = self.point_cache_epoch.wrapping_add(1).max(1);
+            self.point_cache_sun = camera.sun;
+            self.point_cache_time = camera.elapsed;
         }
         let previous = self.previous.as_ref().filter(|last| {
             let dt = camera.elapsed - last.elapsed;
@@ -235,7 +252,7 @@ impl History {
             ),
             layers: Vec4::new(BASE, LOWER_TOP, UPPER_BASE, TOP) + Vec4::splat(RADIUS as f32),
             viewport: self.viewport,
-            frame: UVec4::new(frame, u32::from(previous.is_some()), 0, 0),
+            frame: UVec4::new(frame, u32::from(previous.is_some()), self.point_cache_epoch, 0),
         });
         self.uniform.write_buffer(device, queue);
         self.previous = Some(Pose {
@@ -394,6 +411,7 @@ fn init_pipelines(
         "colibri cloud point buffers (write)",
         &BindGroupLayoutEntries::sequential(ShaderStages::COMPUTE, (
             storage_buffer_sized(false, None), storage_buffer_sized(false, None),
+            storage_buffer_sized(false, None), storage_buffer_sized(false, None),
         )),
     );
     let point_read = layout(
@@ -549,13 +567,17 @@ fn render_clouds(
             history.previous = None;
             return;
         };
+        let cache_write = history.write;
         let write = make_group(&pipelines.point_write, &BindGroupEntries::sequential((
             buffers.points.as_entire_buffer_binding(), buffers.tiles.as_entire_buffer_binding(),
+            buffers.optical[1 - cache_write].as_entire_buffer_binding(),
+            buffers.optical[cache_write].as_entire_buffer_binding(),
         )));
         let read = make_group(&pipelines.point_read, &BindGroupEntries::sequential((
             buffers.points.as_entire_buffer_binding(), buffers.tiles.as_entire_buffer_binding(),
         )));
         ctx.command_encoder().clear_buffer(&buffers.tiles, 0, None);
+        ctx.command_encoder().clear_buffer(&buffers.optical[cache_write], 0, None);
         {
             let diagnostics = ctx.diagnostic_recorder();
             let mut pass = ctx.command_encoder().begin_compute_pass(&ComputePassDescriptor {
@@ -631,10 +653,13 @@ fn render_clouds(
 const POINT_LIMIT: u64 = 262_144;
 const TILE_EDGE: u32 = 8;
 const TILE_CAPACITY: u64 = 256;
+const OPTICAL_CACHE_SLOTS: u64 = 262_144;
+const OPTICAL_CACHE_STRIDE: u64 = 20;
 
 struct PointBuffers {
     points: Buffer,
     tiles: Buffer,
+    optical: [Buffer; 2],
 }
 
 impl PointBuffers {
@@ -645,7 +670,8 @@ impl PointBuffers {
         let tile_bytes = (2 + tile_x * tile_y * (1 + TILE_CAPACITY)) * 4;
         let limits = device.limits();
         let limit = u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
-        if point_bytes > limit || tile_bytes > limit {
+        let optical_bytes = OPTICAL_CACHE_SLOTS * OPTICAL_CACHE_STRIDE;
+        if point_bytes > limit || tile_bytes > limit || optical_bytes > limit {
             warn!("Colibri clouds: storage buffer limit exceeded");
             return None;
         }
@@ -657,6 +683,7 @@ impl PointBuffers {
         Some(Self {
             points: allocate("colibri cloud points", point_bytes),
             tiles: allocate("colibri cloud tile lists", tile_bytes),
+            optical: std::array::from_fn(|_| allocate("colibri cloud optical cache", optical_bytes)),
         })
     }
 }

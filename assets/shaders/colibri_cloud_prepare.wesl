@@ -230,24 +230,12 @@ fn shadow_span(
     return optical_depth;
 }
 
-fn scattered_light(
-    p: vec3<f32>, radius: f32, sample: Sample, footprint: f32, w: vec4<f32>, profile: vec2<f32>,
-    phase: vec2<f32>,
-) -> vec3<f32> {
+fn cached_shadow(p: vec3<f32>, radius: f32, sample: Sample, footprint: f32, w: vec4<f32>, profile: vec2<f32>) -> f32 {
     let sun = cloud.sun.xyz;
     let zenith = dot(p / radius, sun);
     let ground = cloud.radii.x;
     let horizon = -sqrt(max((radius - ground) * (radius + ground), 0.0)) / radius;
-    let daylight = smoothstep(horizon - 0.0047, horizon + 0.0047, zenith);
-    let sky = smoothstep(horizon - 0.13, 0.27, zenith);
-    let ambient = mix(vec3<f32>(0.0018, 0.003, 0.006), vec3<f32>(0.034, 0.041, 0.051), sky)
-        * mix(0.74, 1.39, sample.height);
-    let ground_bounce = 0.011 * smoothstep(0.0, 0.55, zenith) * (1.0 - sample.height);
-    let sun_rgb = cloud.sunlight.rgb;
-    if daylight < 0.001 {
-        return sun_rgb * ambient;
-    }
-
+    if zenith < horizon - 0.0047 { return 0.0; }
     let sun_line = sphere_line(p, radius, sun);
     let local_top = cloud.layers.x + profile.y + 180.0;
     let liquid_top = select(cloud.layers.y, min(cloud.layers.y, local_top), zenith > 0.60);
@@ -268,6 +256,27 @@ fn scattered_light(
         optical += shadow_span(p, liquid.zw, footprint, w, profile, sample.mass, false)
             + shadow_span(p, ice.zw, footprint, w, profile, -1.0, true);
     }
+    return optical;
+}
+
+fn scattered_light(
+    p: vec3<f32>, radius: f32, sample: Sample, optical: f32,
+    phase: vec2<f32>,
+) -> vec3<f32> {
+    let sun = cloud.sun.xyz;
+    let zenith = dot(p / radius, sun);
+    let ground = cloud.radii.x;
+    let horizon = -sqrt(max((radius - ground) * (radius + ground), 0.0)) / radius;
+    let daylight = smoothstep(horizon - 0.0047, horizon + 0.0047, zenith);
+    let sky = smoothstep(horizon - 0.13, 0.27, zenith);
+    let ambient = mix(vec3<f32>(0.0018, 0.003, 0.006), vec3<f32>(0.034, 0.041, 0.051), sky)
+        * mix(0.74, 1.39, sample.height);
+    let ground_bounce = 0.011 * smoothstep(0.0, 0.55, zenith) * (1.0 - sample.height);
+    let sun_rgb = cloud.sunlight.rgb;
+    if daylight < 0.001 {
+        return sun_rgb * ambient;
+    }
+
     let direct = sun_rgb * air_transmission(radius, max(zenith, horizon)) * daylight;
     let beam = exp(-optical);
     // The narrow single-scattering lobe is visible at backlit edges.
@@ -295,6 +304,53 @@ fn tile_base(tile: vec2<u32>) -> u32 {
 
 @group(2) @binding(0) var<storage, read_write> points: array<CloudPoint>;
 @group(2) @binding(1) var<storage, read_write> tiles: array<atomic<u32>>;
+
+// A record is 20 bytes. Only one invocation may claim a current slot;
+// the previous table is never modified during this dispatch.
+struct OpticalRecord {
+    key: atomic<u32>,
+    epoch: u32,
+    extinction: f32,
+    height: f32,
+    shadow: f32,
+}
+@group(2) @binding(2) var<storage, read_write> optical_previous: array<OpticalRecord>;
+@group(2) @binding(3) var<storage, read_write> optical_current: array<OpticalRecord>;
+const OPTICAL_CACHE_MASK: u32 = 262143u;
+
+fn cache_slot(key: u32) -> u32 {
+    var h = (key ^ (key >> 16u)) * 0x7feb352du;
+    h = (h ^ (h >> 15u)) * 0x846ca68bu;
+    return (h ^ (h >> 16u)) & OPTICAL_CACHE_MASK;
+}
+
+fn optical_sample(key: u32, p: vec3<f32>, radius: f32, spacing: f32, extent: f32, ice: bool) -> vec3<f32> {
+    let slot = cache_slot(key);
+    let epoch = cloud.frame.z;
+    var value = vec3<f32>(0.0);
+    if atomicLoad(&optical_previous[slot].key) == key && optical_previous[slot].epoch == epoch {
+        value = vec3<f32>(optical_previous[slot].extinction, optical_previous[slot].height, optical_previous[slot].shadow);
+    } else {
+        let w = weather(p, spacing);
+        if active_weather(w, ice) {
+            let profile = liquid_profile(w);
+            let sample = density(p, radius, w, profile, extent * 0.45, ice, true, -1.0);
+            value = vec3<f32>(sample.extinction, sample.height, 0.0);
+            if sample.extinction >= 0.000002 {
+                value.z = cached_shadow(p, radius, sample, extent * 0.5, w, profile);
+            }
+        }
+    }
+    // A collision only loses caching, never changes the computed result.
+    let claim = atomicCompareExchangeWeak(&optical_current[slot].key, 0u, key);
+    if claim.exchanged {
+        optical_current[slot].epoch = epoch;
+        optical_current[slot].extinction = value.x;
+        optical_current[slot].height = value.y;
+        optical_current[slot].shadow = value.z;
+    }
+    return value;
+}
 
 fn cube_dir(face: u32, uv: vec2<f32>) -> vec3<f32> {
     switch face {
@@ -337,7 +393,7 @@ fn bounds(center: vec3<f32>, radius: f32) -> Bounds {
                   min(vec2<u32>(b * vec2<f32>(half_size())) / TILE_EDGE, size - 1u), true);
 }
 
-fn emit_point(face: u32, uv: vec2<f32>, grid: f32, layer: u32, stack: u32, ice: bool, seed: u32, weight: f32) {
+fn emit_point(face: u32, uv: vec2<f32>, grid: f32, layer: u32, stack: u32, ice: bool, seed: u32, weight: f32, optical_key: u32) {
     let base = select(cloud.layers.x, cloud.layers.z, ice);
     let top = select(cloud.layers.y, cloud.layers.w, ice);
     let dh = (top - base) / f32(stack);
@@ -360,10 +416,8 @@ fn emit_point(face: u32, uv: vec2<f32>, grid: f32, layer: u32, stack: u32, ice: 
     }
     let rect = bounds(p, extent);
     if !rect.valid { return; }
-    let w = weather(p, spacing);
-    if !active_weather(w, ice) { return; }
-    let profile = liquid_profile(w);
-    let sample = density(p, radius, w, profile, max(horizontal, vertical) * 0.45, ice, true, -1.0);
+    let optical = optical_sample(optical_key, p, radius, spacing, extent, ice);
+    let sample = Sample(optical.x, optical.y, -1.0);
     if sample.extinction < 0.000002 { return; }
     // A compact quartic ellipsoid integrates to 32*pi/105 times a*b*c.
     // Normalize by the cubemap cell volume, preserving integrated optical mass.
@@ -373,7 +427,7 @@ fn emit_point(face: u32, uv: vec2<f32>, grid: f32, layer: u32, stack: u32, ice: 
     let phase = vec2<f32>(
         0.47 * hg(cosine, 0.72) + 0.29 * hg(cosine, 0.88) + 0.18 * hg(cosine, -0.42) + 0.00478,
         0.34 * hg(cosine, 0.43));
-    let light = scattered_light(p, radius, sample, extent * 0.5, w, profile, phase);
+    let light = scattered_light(p, radius, sample, optical.z, phase);
     let index = atomicAdd(&tiles[0], 1u);
     if index >= POINT_LIMIT { atomicStore(&tiles[1], 1u); return; }
     points[index] = CloudPoint(vec4<f32>(eye_delta, horizontal),
@@ -398,8 +452,19 @@ fn prepare_points(@builtin(global_invocation_id) id: vec3<u32>) {
     let r = select((cloud.layers.x + cloud.layers.y) * 0.5, (cloud.layers.z + cloud.layers.w) * 0.5, ice);
     let parent = rotate_wind(cube_dir(face, uv) * r, ice, false);
     let parent_extent = 2.0 * r / 64.0 * 1.8 + (cloud.layers.w - cloud.layers.x);
+    let delta = parent - cloud.eye.xyz;
+    let distance = length(delta);
+    if distance > parent_extent && cloud.eye.w > cloud.radii.x {
+        let dir = delta / distance;
+        let axis = dot(cloud.eye.xyz, dir);
+        let impact = length(cross(cloud.eye.xyz, dir));
+        let ground = cloud.radii.x - parent_extent;
+        if ground > 0.0 && axis < 0.0 && impact < ground {
+            let near_ground = -axis - sqrt(max(0.0, ground * ground - impact * impact));
+            if near_ground < distance - parent_extent { return; }
+        }
+    }
     if !bounds(parent, parent_extent).valid { return; }
-    let distance = length(parent - cloud.eye.xyz);
     // Smoothly fade spatial levels by overlapping optical mass instead of
     // changing the population at a single distance (see level_weight below).
     let fine = 1.0 - smoothstep(4500.0, 8500.0, distance);
@@ -419,7 +484,12 @@ fn prepare_points(@builtin(global_invocation_id) id: vec3<u32>) {
                 let jitter = vec2<f32>(random01(key), random01(key ^ 0x94d049bbu)) - 0.5;
                 let coord = (vec2<f32>(xy * actual + vec2<u32>(x, y)) + 0.5 + jitter * 0.35) * (2.0 / grid) - 1.0;
                 for (var z = 0u; z < count; z += 1u) {
-                    emit_point(face, coord, grid, z, count, ice, key + z * 37u, weight);
+                    // Stable, collision-free logical id, independent of camera or time.
+                    // Per parent: 4 coarse, 96 medium, 3072 fine slots.
+                    let local = select(select(0u, 4u, lod == 1u), 100u, lod == 2u)
+                        + (y * actual + x) * count + z;
+                    let optical_key = 1u + (cell + id.y * 24576u) * 4096u + local;
+                    emit_point(face, coord, grid, z, count, ice, key + z * 37u, weight, optical_key);
                 }
             }
         }
