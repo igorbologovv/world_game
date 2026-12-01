@@ -5,6 +5,32 @@
 fn fused_key(depth:u32,owner:u32)->u64{
  return (u64(~depth)<<32u)|u64(~owner);
 }
+// 0: unsupported footprint, 1: not fully hidden, 2: fully hidden.
+// Work on the live winner buffer, including winners in the current band.
+// Preserve all equal-depth candidates and fail open near the near plane.
+fn live_small_occlusion(b:Block)->u32{
+ let near=near_depth(b);
+ if near<=p.eye_near.w+0.001{return 0u;}
+ let key=bitcast<u32>(max(p.eye_near.w,near-0.0001*max(1.0,abs(near))));
+ var lo=vec2<f32>(1e30);var hi=vec2<f32>(-1e30);
+ for(var k=0u;k<8u;k++){
+  let q=vec3<f32>(select(b.lo.x,b.hi.x,(k&1u)!=0u),select(b.lo.y,b.hi.y,(k&2u)!=0u),select(b.lo.z,b.hi.z,(k&4u)!=0u));
+  let z=dot(q,p.forward.xyz);
+  if z<=p.eye_near.w{return 0u;}
+  let xy=projected_pixel(q,z);
+  lo=min(lo,xy);hi=max(hi,xy);
+ }
+ let upper=vec2<f32>(padded()-1u);
+ // A full pixel of margin guards projection rounding at pixel boundaries.
+ let a=vec2<u32>(clamp(floor(lo-1.0),vec2<f32>(0.0),upper));
+ let e=vec2<u32>(clamp(ceil(hi+1.0),vec2<f32>(0.0),upper));
+ if (e.x-a.x+1u)*(e.y-a.y+1u)>16u{return 0u;}
+ for(var y=a.y;y<=e.y;y++){for(var x=a.x;x<=e.x;x++){
+  let d=~u32(atomicLoad(&fused_keys[index(vec2<u32>(x,y))])>>32u);
+  if d>=key{return 1u;}
+ }}
+ return 2u;
+}
 @compute @workgroup_size(128)
 fn fused_paint(@builtin(workgroup_id) g:vec3<u32>,@builtin(local_invocation_index) lane:u32){
  let job=jobs[p.flags.x+g.y];
@@ -16,7 +42,14 @@ fn fused_paint(@builtin(workgroup_id) g:vec3<u32>,@builtin(local_invocation_inde
   let swept=Block(chosen.lo-margin,chosen.start,chosen.hi+margin,chosen.count);
   active_block=select(0u,1u,visible(swept));
   if hierarchy_on()&&atomicLoad(&pixels[marks_base()+job._pad1])==0u{active_block=0u;}
-  if active_block!=0u&&p.up.w>0.5&&p.flags.y!=0u&&covered(swept){
+  var occluded=false;
+  if active_block!=0u&&p.up.w>0.5{
+   var live=0u;
+   if (u32(p.atmosphere.y)&256u)!=0u&&job.band==3u&&p.flags.z==0u{live=live_small_occlusion(swept);}
+   occluded=live==2u;
+   if live==0u&&p.flags.y!=0u{occluded=covered(swept);}
+  }
+  if occluded{
    atomicAdd(&pixels[count()*2u+2u],1u);
    atomicAdd(&pixels[count()*2u+3u],(b.count+job.stride-1u)/job.stride);
    active_block=0u;

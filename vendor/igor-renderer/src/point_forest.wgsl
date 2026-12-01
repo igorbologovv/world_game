@@ -208,7 +208,7 @@ fn load_recipe_segments(b:Block,lane:u32){
   recipe_segments[i]=vec3<u32>(points[at],points[at+1u],points[at+2u]);
  }
  // Cooperatively load the geometry headers for up to 16 segments.
- if shared_recipes(){
+ if shared_recipes()||((u32(p.atmosphere.y)&128u)!=0u&&n<=4u){
   for(var i=lane;i<min(n,16u)*13u;i+=128u){
    let descriptor=points[b.start+1u+(i/13u)*3u];
    recipe_headers[i]=recipe_word(descriptor+i%13u);
@@ -232,7 +232,7 @@ fn recipe_word(i:u32)->u32{
  return points[i];
 }
 fn header_word(d:u32,segment:u32,word:u32)->u32{
- if shared_recipes()&&segment<16u{return recipe_headers[segment*13u+word];}
+ if (shared_recipes()||((u32(p.atmosphere.y)&128u)!=0u&&recipe_segment_count<=4u))&&segment<16u{return recipe_headers[segment*13u+word];}
  return recipe_word(d+word);
 }
 fn recipe_uv(d:u32,b:vec2<f32>)->vec2<f32>{
@@ -329,6 +329,9 @@ fn shadow_clear(@builtin(global_invocation_id) id:vec3<u32>){
  let i=id.x+id.y*SHADOW_RES;
  atomicStore(&sun_depth[i],EMPTY);atomicStore(&sun_depth[i+SHADOW_AREA],EMPTY);
 }
+var<workgroup> shadow_r:vec3<f32>;
+var<workgroup> shadow_u:vec3<f32>;
+var<workgroup> shadow_region:vec4<f32>;
 @compute @workgroup_size(128)
 fn shadow_paint(@builtin(workgroup_id) g:vec3<u32>,@builtin(local_invocation_index) lane:u32){
  let job=jobs[p.flags.x+g.y];
@@ -340,6 +343,7 @@ fn shadow_paint(@builtin(workgroup_id) g:vec3<u32>,@builtin(local_invocation_ind
   let lo=bounds.lo-margin;let hi=bounds.hi+margin;
   let region=sun_region(job.band);let c=(lo+hi)*0.5-region.xyz;let e=(hi-lo)*0.5;
   let r=sun_right();let u=sun_up();
+  if (u32(p.atmosphere.y)&512u)!=0u{shadow_r=r;shadow_u=u;shadow_region=region;}
   active_block=select(0u,1u,abs(dot(c,r))<=region.w*0.5+dot(e,abs(r))&&abs(dot(c,u))<=region.w*0.5+dot(e,abs(u)));
  }
  workgroupBarrier();
@@ -350,7 +354,12 @@ fn shadow_paint(@builtin(workgroup_id) g:vec3<u32>,@builtin(local_invocation_ind
  for(var j=lane;j<n;j+=128u){
   let sample_point=local_sample(local_block,j,!early_z,0u);if !sample_point.valid{continue;}let pt=sample_point.word;
   let rest=world_point(sample_point.pos,job);
-  let s=sun_projection(deform_wind(rest,pt,job),job.band);
+  let world=deform_wind(rest,pt,job);
+  var s:vec3<f32>;
+  if (u32(p.atmosphere.y)&512u)!=0u{
+   let rel=world-shadow_region.xyz;
+   s=vec3<f32>(vec2<f32>(dot(rel,shadow_r),dot(rel,shadow_u))/shadow_region.w+0.5,2048.0-dot(rel,p.sun.xyz));
+  }else{s=sun_projection(world,job.band);}
   if any(s.xy<vec2<f32>(0.0))||any(s.xy>=vec2<f32>(1.0))||s.z<=0.0{continue;}
   let xy=vec2<u32>(s.xy*f32(SHADOW_RES));
   let at=job.band*SHADOW_AREA+xy.x+xy.y*SHADOW_RES;

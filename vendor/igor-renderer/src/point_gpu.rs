@@ -518,6 +518,7 @@ impl PointRenderer{
   let horizon_stride=env("IGOR_FOREST_HORIZON_STRIDE",far_stride).clamp(far_stride,32);
   let horizon_start=env("IGOR_FOREST_HORIZON_START",1024.0f32).clamp(128.0,2000.0);
   let smooth=env("IGOR_POINT_SMOOTH",1u32)!=0;
+  let far_bands=self.fused&&env("IGOR_FOREST_FAR_BANDS",0u32)!=0;
   let mut visible_ids:Vec<_>=candidates.iter().enumerate().filter_map(|(id,t)|t.visible.then_some(id)).collect();
   visible_ids.sort_unstable_by(|&a,&b|candidates[a].near.total_cmp(&candidates[b].near));
   let mut work=PointWork{index_mode:self.index_mode,workers:planner_workers(),cull_ms,sample_budget:budget,radius:self.radius,smooth,..Default::default()};
@@ -603,6 +604,8 @@ impl PointRenderer{
     Job{origin_scale:t.translation.extend(t.scale).to_array(),lo:t.lo.to_array(),_pad0:0,hi:t.hi.to_array(),n,_pad1:0,stride,band,pad:id as u32|((t.model as u32)<<16),wind:t.motion,rotation:t.rotation.to_array(),range_starts,range_ends,sector_lo:t.sector_lo.extend(0.0).to_array(),sector_hi:t.sector_hi.extend(0.0).to_array()}
    };
    if let Some((level,stride,band))=plans[id]{
+    // Keep the 2-bit shader band unchanged; only the dispatch stage changes.
+    let stage_band=if far_bands&&band==3{if t.near>=1024.0{6}else if t.near>=512.0{5}else if t.near>=256.0{4}else{3}}else{band};
     if let Some(spatial)=&spatial_plans[id]{
      let seed_dir=if seed_mode&&!dirs.is_empty(){Some(directional_index::nearest_direction(t.rotation.conjugate()*(-cam.forward),dirs))}else{None};
      for &(page,ranges) in spatial{
@@ -611,7 +614,7 @@ impl PointRenderer{
       for (is_seed,ranges) in [(true,seed),(false,rest)]{
        let j=job(ranges,band,stride);if j.n==0{continue;}
        work.kept+=u64::from(j.n);if is_seed{work.seed_blocks+=u64::from(j.n);}
-       groups.entry((page,band,is_seed)).or_default().push(j);
+       groups.entry((page,stage_band,is_seed)).or_default().push(j);
       }
      }
     }else{
@@ -625,7 +628,7 @@ impl PointRenderer{
      for (is_seed,ranges) in [(true,seed),(false,rest)]{
       let j=job(ranges,band,stride);if j.n==0{continue;}
       work.kept+=u64::from(j.n);if is_seed{work.seed_blocks+=u64::from(j.n);}
-      groups.entry((page,band,is_seed)).or_default().push(j);
+      groups.entry((page,stage_band,is_seed)).or_default().push(j);
      }
     }
     }
@@ -692,6 +695,9 @@ impl PointRenderer{
   // Camera-only, opt-in expansion of existing procedural sampling domains.
   let near_density=env("IGOR_FOREST_NEAR_DENSITY",1u32).clamp(1,8);
   let far_smooth=env("IGOR_FOREST_FAR_SMOOTH",0u32).min(1);
+  let small_headers=env("IGOR_FOREST_SMALL_HEADERS",0u32).min(1);
+  let live_z=if self.fused{env("IGOR_FOREST_LIVE_Z",0u32).min(1)}else{0};
+  let shadow_basis=env("IGOR_FOREST_SHADOW_BASIS",0u32).min(1);
   let mark_owner=!self.fused&&env("IGOR_FOREST_OWNER_MARKS",0u32)!=0;
   let mut mark_count=0u32;
   if mark_owner{
@@ -760,7 +766,7 @@ impl PointRenderer{
    wind:[wind_dir.x,wind_dir.z,if native_view(){ref_anchor.length() as f32}else{0.0},env("IGOR_FOG_DENSITY",0.0018f32).clamp(0.0,0.03)],
    sun:map_sun.extend(shadow_on as u32 as f32).to_array(),shadow0:map_centers[0].extend(spans[0]).to_array(),shadow1:map_centers[1].extend(spans[1]).to_array(),
    lighting:[lighting as u32 as f32,ao as u32 as f32,mark_owner as u32 as f32,if self.procedural{4.0}else{0.0}],
-   atmosphere:[cam.exposure_scale,(u32::from(hierarchy)| (u32::from(shared)<<1) | (near_density<<2) | (far_smooth<<6)) as f32,pixel_offset[0],pixel_offset[1]],
+   atmosphere:[cam.exposure_scale,(u32::from(hierarchy)| (u32::from(shared)<<1) | (near_density<<2) | (far_smooth<<6) | (small_headers<<7) | (live_z<<8) | (shadow_basis<<9)) as f32,pixel_offset[0],pixel_offset[1]],
    viewport:[view.viewport_origin[0] as f32,view.viewport_origin[1] as f32,env("IGOR_FOREST_HIZ_REFINE",1u32).min(1) as f32,env("IGOR_FOREST_EARLY_Z",1u32).min(1) as f32],
   };
   if !job_bytes.is_empty(){q.write_buffer(&target.jobs,0,job_bytes);}
@@ -814,9 +820,9 @@ impl PointRenderer{
    if self.fused{stage(encoder,"igor_unpack_seed",&[(14,0,0,pw.div_ceil(8),ph.div_ceil(8))]);}
    stage(encoder,"igor_hiz_seed",&hiz);
   }
-  let depth_names=["igor_depth_0","igor_depth_1","igor_depth_2","igor_depth_3"];
-  let hiz_names=["igor_hiz_0","igor_hiz_1","igor_hiz_2","igor_hiz_3"];
-  for band in 0..4{
+  let depth_names=["igor_depth_0","igor_depth_1","igor_depth_2","igor_depth_3","igor_depth_4","igor_depth_5","igor_depth_6"];
+  let hiz_names=["igor_hiz_0","igor_hiz_1","igor_hiz_2","igor_hiz_3","igor_hiz_4","igor_hiz_5","igor_hiz_6"];
+  for band in 0..if far_bands{7}else{4}{
    let commands:Vec<_>=batches.iter().enumerate().filter(|(_,b)|!b.seed&&b.band==band).map(|(i,b)|(if self.fused{13}else{1+band as usize},b.page,i+1,b.width,b.len)).collect();
    if !commands.is_empty(){
     if hierarchy{let c:Vec<_>=commands.iter().map(|&(_,p,s,_,y)|(12,p,s,y.div_ceil(64),1)).collect();stage(encoder,"igor_cull_jobs",&c);}
