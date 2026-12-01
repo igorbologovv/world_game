@@ -115,8 +115,22 @@ fn covered(b:Block)->bool{
 }
 // One job per visible instance; one group per 512-point block.
 // Jobs carry world AABBs and instance transform; points remain model-local.
-struct Job { origin_scale:vec4<f32>, lo:vec3<f32>, _pad0:u32, hi:vec3<f32>, n:u32, _pad1:u32, stride:u32, band:u32, pad:u32, wind:vec4<f32>, rotation:vec4<f32>, range_starts:vec4<u32>, range_ends:vec4<u32> }
+struct Job { origin_scale:vec4<f32>, lo:vec3<f32>, _pad0:u32, hi:vec3<f32>, n:u32, _pad1:u32, stride:u32, band:u32, pad:u32, wind:vec4<f32>, rotation:vec4<f32>, range_starts:vec4<u32>, range_ends:vec4<u32>, sector_lo:vec4<f32>, sector_hi:vec4<f32> }
 @group(0) @binding(6) var<storage,read> jobs:array<Job>;
+fn hierarchy_on()->bool{return (u32(p.atmosphere.y)&1u)!=0u;}
+fn shared_recipes()->bool{return (u32(p.atmosphere.y)&2u)!=0u;}
+@compute @workgroup_size(64)
+fn cull_jobs(@builtin(global_invocation_id) id:vec3<u32>){
+ if id.x>=u32(p.forward.w){return;}
+ let ji=p.flags.x+id.x;let job=jobs[ji];
+ let sector=Block(job.sector_lo.xyz,0u,job.sector_hi.xyz,0u);
+ let margin=vec3<f32>(abs(job.wind.x)+job.wind.w,job.wind.w*0.28,abs(job.wind.y)+job.wind.w)+vec3<f32>(0.002);
+ let tree=Block(job.lo-margin,0u,job.hi+margin,0u);
+ var keep=visible(sector)&&visible(tree);
+ // Only a hierarchy from an earlier completed depth stage is valid.
+ if keep&&p.flags.y!=0u{keep=!covered(sector)&&!covered(tree);}
+ atomicStore(&pixels[marks_base()+job._pad1],u32(keep));
+}
 fn job_block_index(job:Job,i:u32)->u32{
  if i<job.range_ends.x{return job.range_starts.x+i;}
  if i<job.range_ends.y{return job.range_starts.y+i-job.range_ends.x;}
@@ -184,12 +198,20 @@ var<workgroup> depth_winner:atomic<u32>;
 // segment table maps sample IDs to neighboring surface recipes.
 var<workgroup> recipe_segments:array<vec3<u32>,512>;
 var<workgroup> recipe_segment_count:u32;
+var<workgroup> recipe_headers:array<u32,208>;
 fn load_recipe_segments(b:Block,lane:u32){
  let n=points[b.start];
  if lane==0u{recipe_segment_count=n;}
  for(var i=lane;i<n;i+=128u){
   let at=b.start+1u+i*3u;
   recipe_segments[i]=vec3<u32>(points[at],points[at+1u],points[at+2u]);
+ }
+ // Cooperatively load the geometry headers for up to 16 segments.
+ if shared_recipes(){
+  for(var i=lane;i<min(n,16u)*13u;i+=128u){
+   let descriptor=points[b.start+1u+(i/13u)*3u];
+   recipe_headers[i]=recipe_word(descriptor+i%13u);
+  }
  }
 }
 struct Material{factor:vec4<f32>,base:vec4<u32>,normal:vec4<u32>,params:vec4<f32>}
@@ -207,6 +229,10 @@ fn wrap_uv(t:f32,mode:u32)->f32{
 fn recipe_word(i:u32)->u32{
  if p.lighting.w>3.5{return palette[i];}
  return points[i];
+}
+fn header_word(d:u32,segment:u32,word:u32)->u32{
+ if shared_recipes()&&segment<16u{return recipe_headers[segment*13u+word];}
+ return recipe_word(d+word);
 }
 fn recipe_uv(d:u32,b:vec2<f32>)->vec2<f32>{
  let uv0=bitcast<vec2<f32>>(vec2<u32>(recipe_word(d+14u),recipe_word(d+15u)));
@@ -246,25 +272,27 @@ fn local_sample(b:Block,j:u32,check_mask:bool)->LocalSample{
   // The common one-segment case needs no search. Binary search bounds
   // lookup to nine iterations even for a block of tiny sampling domains.
   var lo=0u;var hi=recipe_segment_count;
-  loop{
-   if lo>=hi{break;}
-   let mid=(lo+hi)/2u;
-   if j<recipe_segments[mid].z{hi=mid;}else{lo=mid+1u;}
+  if recipe_segment_count>1u{
+   loop{
+    if lo>=hi{break;}
+    let mid=(lo+hi)/2u;
+    if j<recipe_segments[mid].z{hi=mid;}else{lo=mid+1u;}
+   }
   }
   let seg=recipe_segments[lo];
   var first=0u;if lo>0u{first=recipe_segments[lo-1u].z;}
   let id=seg.y+j-first;
   let d=seg.x;
-  let a=bitcast<vec3<f32>>(vec3<u32>(recipe_word(d),recipe_word(d+1u),recipe_word(d+2u)));
-  let e1=bitcast<vec3<f32>>(vec3<u32>(recipe_word(d+3u),recipe_word(d+4u),recipe_word(d+5u)));
-  let e2=bitcast<vec3<f32>>(vec3<u32>(recipe_word(d+6u),recipe_word(d+7u),recipe_word(d+8u)));
-  let seq=id*0x9e3779b9u+recipe_word(d+9u);
-  let k=((seq>>16u)*recipe_word(d+12u))>>16u;
+  let a=bitcast<vec3<f32>>(vec3<u32>(header_word(d,lo,0u),header_word(d,lo,1u),header_word(d,lo,2u)));
+  let e1=bitcast<vec3<f32>>(vec3<u32>(header_word(d,lo,3u),header_word(d,lo,4u),header_word(d,lo,5u)));
+  let e2=bitcast<vec3<f32>>(vec3<u32>(header_word(d,lo,6u),header_word(d,lo,7u),header_word(d,lo,8u)));
+  let seq=id*0x9e3779b9u+header_word(d,lo,9u);
+  let k=((seq>>16u)*header_word(d,lo,12u))>>16u;
   let word=recipe_word(d+select(13u,21u,p.lighting.w>1.5)+(k>>1u));
   let entry=(word>>((k&1u)*16u))&65535u;
   let cell=entry&255u;
-  let u=f32((id*0xab0e9b2du+recipe_word(d+10u))>>8u)/16777216.0;
-  let v=f32((id*0x8cb92ba7u+recipe_word(d+11u))>>8u)/16777216.0;
+  let u=f32((id*0xab0e9b2du+header_word(d,lo,10u))>>8u)/16777216.0;
+  let v=f32((id*0x8cb92ba7u+header_word(d,lo,11u))>>8u)/16777216.0;
   var uv=(vec2<f32>(f32(cell&7u),f32(cell>>3u))+vec2<f32>(u,v))*0.125;
   if uv.x+uv.y>1.0{uv=vec2<f32>(1.0)-uv;}
   let pos=a+e1*uv.x+e2*uv.y;
@@ -349,6 +377,7 @@ fn paint(g:vec3<u32>,lane:u32,color_pass:bool,band:u32){
   let margin=vec3<f32>(abs(job.wind.x)+job.wind.w,job.wind.w*0.28,abs(job.wind.y)+job.wind.w);
   let swept=Block(chosen.lo-margin,chosen.start,chosen.hi+margin,chosen.count);
   active_block=select(0u,1u,visible(swept));
+  if hierarchy_on()&&atomicLoad(&pixels[marks_base()+job._pad1])==0u{active_block=0u;}
   if color_pass&&track_owner&&atomicLoad(&pixels[mark])==0u{active_block=0u;}
   // Owner runs after the final depth reduction, even for seed batches.
   if active_block!=0u&&enabled&&(color_pass||p.flags.y!=0u)&&covered(swept){

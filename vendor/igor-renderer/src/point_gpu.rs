@@ -55,12 +55,12 @@ struct Params{
 #[repr(C)]
 #[derive(Clone,Copy,Pod,Zeroable)]
 struct Job{
- origin_scale:[f32;4],lo:[f32;3],_pad0:u32,hi:[f32;3],n:u32,_pad1:u32,stride:u32,band:u32,pad:u32,wind:[f32;4],rotation:[f32;4],range_starts:[u32;4],range_ends:[u32;4],
+ origin_scale:[f32;4],lo:[f32;3],_pad0:u32,hi:[f32;3],n:u32,_pad1:u32,stride:u32,band:u32,pad:u32,wind:[f32;4],rotation:[f32;4],range_starts:[u32;4],range_ends:[u32;4],sector_lo:[f32;4],sector_hi:[f32;4],
 }
 struct Page{points:wgpu::Buffer,blocks:wgpu::Buffer,n:u32,model:usize,index:Option<DirectionalIndex>}
 struct Template{levels:Vec<Vec<usize>>,counts:Vec<usize>,spacing:f32,bounds:Bounds}
 struct Batch{page:usize,band:u32,start:u32,len:u32,width:u32,seed:bool}
-struct Candidate{model:usize,translation:Vec3,rotation:Quat,scale:f32,lo:Vec3,hi:Vec3,near:f32,motion:[f32;4],visible:bool}
+struct Candidate{model:usize,translation:Vec3,rotation:Quat,scale:f32,lo:Vec3,hi:Vec3,near:f32,motion:[f32;4],visible:bool,sector_lo:Vec3,sector_hi:Vec3}
 /// One resident chunk with its stable planetary frame.
 pub struct PointRegion<'a>{
     /// Models and placements in the chunk's local frame.
@@ -106,6 +106,7 @@ fn pixel_bytes(w:u32,h:u32,r:u32)->u64{
  let w=u64::from(w+2*r);let h=u64::from(h+2*r);
  w*h*8+16+4*(w.div_ceil(4)*h.div_ceil(4)+w.div_ceil(16)*h.div_ceil(16))
 }
+struct ShadowCache{eye:DVec3,rotation:DQuat,centers:[Vec3;2],sun:Vec3,scene:u64,time:f32,age:u32}
 struct Targets{width:u32,height:u32,radius:u32,job_capacity:u64,uniform_capacity:u64,mark_capacity:u64,pixels:wgpu::Buffer,jobs:wgpu::Buffer,uniform:wgpu::Buffer,binds:Vec<wgpu::BindGroup>,present:wgpu::BindGroup}
 /// CPU-side submission counters; GPU culling can reject more blocks.
 #[derive(Clone,Copy,Debug,Default)]
@@ -126,6 +127,7 @@ pub struct PointRenderer{
  targets:Option<Targets>,stride:u64,static_bytes:u64,budget:u64,radius:u32,
  dirs:Vec<Vec3>,index_mode:u32,adaptive:bool,work:PointWork,
  receiver:crate::shadow_receiver::Receiver,
+ shadow_cache:Option<ShadowCache>,
 }
 fn native_view()->bool{std::env::var("IGOR_NATIVE_VIEW").as_deref()==Ok("1")&&env("IGOR_POINT_FOREST",1u32)!=0}
 const COMPOSITE:&str=r#"
@@ -279,14 +281,14 @@ impl PointRenderer{
   ]});
   let pl=d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor{label:Some("Igor point compute layout"),bind_group_layouts:&[Some(&layout)],immediate_size:0});
   let shader=d.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("Igor packed point shader"),source:wgpu::ShaderSource::Wgsl(include_str!("point_forest.wgsl").into())});
-  let compute=["clear","depth","depth1","depth2","depth3","owner","hiz_fine","hiz_coarse","resolve","resolve_smooth","shadow_clear","shadow_paint"].into_iter().map(|name|d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor{label:Some(name),layout:Some(&pl),module:&shader,entry_point:Some(name),compilation_options:Default::default(),cache:None})).collect();
+  let compute=["clear","depth","depth1","depth2","depth3","owner","hiz_fine","hiz_coarse","resolve","resolve_smooth","shadow_clear","shadow_paint","cull_jobs"].into_iter().map(|name|d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor{label:Some(name),layout:Some(&pl),module:&shader,entry_point:Some(name),compilation_options:Default::default(),cache:None})).collect();
   let f=wgpu::ShaderStages::FRAGMENT;
   let composite_layout=d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor{label:Some("Igor point composite"),entries:&[entry(0,f,texture_binding()),entry(1,f,texture_binding()),entry(2,f,buffer_binding(wgpu::BufferBindingType::Uniform,false,size_of::<Params>() as u64))]});
   let composite_pl=d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor{label:None,bind_group_layouts:&[Some(&composite_layout)],immediate_size:0});
   let composite_shader=d.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("Igor point depth composite"),source:wgpu::ShaderSource::Wgsl(COMPOSITE.into())});
   let stride=(size_of::<Params>() as u64).div_ceil(u64::from(limits.min_uniform_buffer_offset_alignment).max(1))*u64::from(limits.min_uniform_buffer_offset_alignment).max(1);
   let radius=env("IGOR_SPLAT_RADIUS",2u32).min(12);
-  Ok(Self{pages,templates,palettes,sun_depth,materials,atlas,atlas_sampler,alpha_masks,procedural,submitted:[0;128],dirs,index_mode,adaptive:false,work:PointWork::default(),receiver:crate::shadow_receiver::Receiver::new(d),layout,composite_layout,composite_pl,composite_shader,pipelines:HashMap::new(),compute,targets:None,stride,static_bytes,budget,radius})
+  Ok(Self{pages,templates,palettes,sun_depth,materials,atlas,atlas_sampler,alpha_masks,procedural,submitted:[0;128],dirs,index_mode,adaptive:false,work:PointWork::default(),receiver:crate::shadow_receiver::Receiver::new(d),shadow_cache:None,layout,composite_layout,composite_pl,composite_shader,pipelines:HashMap::new(),compute,targets:None,stride,static_bytes,budget,radius})
  }
  fn ensure_targets(&mut self,d:&wgpu::Device,w:u32,h:u32,jobs:u64,uniforms:u64,mark_bytes:u64)->Result<(),Error>{
   let r=self.radius;
@@ -433,7 +435,7 @@ impl PointRenderer{
      let bend=(wind_dir*sway+side*((phase*1.21+across).sin()*0.35))*(wind_strength*gust*fade);
      [bend.x,bend.z,time*2.2+along+across,flutter*leaf_fade]
     }else{[0.0;4]};
-    candidates.push(Candidate{model,translation,rotation,scale,lo,hi,near,motion,visible});
+    candidates.push(Candidate{model,translation,rotation,scale,lo,hi,near,motion,visible,sector_lo:region_center-region_extent,sector_hi:region_center+region_extent});
    }
   }
    candidates
@@ -493,7 +495,7 @@ impl PointRenderer{
    let m=&templates[t.model];
    let job=|ranges:RangeSet,band:u32,stride:u32|{
     let (range_starts,range_ends,n)=ranges.packed();
-    Job{origin_scale:t.translation.extend(t.scale).to_array(),lo:t.lo.to_array(),_pad0:0,hi:t.hi.to_array(),n,_pad1:0,stride,band,pad:id as u32|((t.model as u32)<<16),wind:t.motion,rotation:t.rotation.to_array(),range_starts,range_ends}
+    Job{origin_scale:t.translation.extend(t.scale).to_array(),lo:t.lo.to_array(),_pad0:0,hi:t.hi.to_array(),n,_pad1:0,stride,band,pad:id as u32|((t.model as u32)<<16),wind:t.motion,rotation:t.rotation.to_array(),range_starts,range_ends,sector_lo:t.sector_lo.extend(0.0).to_array(),sector_hi:t.sector_hi.extend(0.0).to_array()}
    };
    if let Some((level,stride,band))=plans[id]{
     let indexed=m.levels[level].iter().any(|&p|pages[p].index.is_some());
@@ -567,6 +569,8 @@ impl PointRenderer{
    }
   }
   // Each camera job owns a disjoint range of per-block depth-winner flags.
+  let hierarchy=env("IGOR_FOREST_HIERARCHY",0u32)!=0;
+  let shared=env("IGOR_FOREST_SHARED_RECIPES",0u32)!=0;
   let mark_owner=env("IGOR_FOREST_OWNER_MARKS",0u32)!=0;
   let mut mark_count=0u32;
   if mark_owner{
@@ -577,6 +581,14 @@ impl PointRenderer{
     }
    }
   }
+  if hierarchy{
+   for b in &batches{
+    for j in &mut jobs[b.start as usize..(b.start+b.len) as usize]{
+     j._pad1=mark_count;
+     mark_count=mark_count.checked_add(1).ok_or("forest hierarchy count overflow")?;
+    }
+   }
+  }
   let mark_bytes=u64::from(mark_count)*4;
   work.merge_ms=merge_start.elapsed().as_secs_f32()*1000.0;
   work.plan_ms=plan_start.elapsed().as_secs_f32()*1000.0;
@@ -584,15 +596,48 @@ impl PointRenderer{
   self.ensure_targets(d,w,h,jobs.len() as u64*size_of::<Job>() as u64,self.stride*(n+1) as u64,mark_bytes)?;
   self.pipeline(d,key);
   let target=self.targets.as_ref().unwrap();
+  // A short temporal reuse window, invalidated on stream or reference-frame
+  // changes. Rebase cached light-space origins into the current eye frame.
+  let cache_frames=env("IGOR_FOREST_SHADOW_CACHE",0u32).min(3);
+  let mut scene_hash=std::collections::hash_map::DefaultHasher::new();
+  if cache_frames>0{
+   use std::hash::Hasher;
+   for region in regions{
+    scene_hash.write_usize(region.region as *const Region as usize);
+    scene_hash.write_usize(region.region.placed.len());
+    for x in region.anchor.iter().chain(region.rotation.iter()){scene_hash.write_u64(x.to_bits());}
+   }
+  }
+  let scene=std::hash::Hasher::finish(&scene_hash);
+  let mut reused=false;
+  let mut map_centers=centers;
+  let mut map_sun=sun;
+  if cache_frames>0&&shadow_on&&work.shadow_kept>0{
+   if let Some(old)=self.shadow_cache.as_mut(){
+    let delta=(ref_from_world*(old.eye-eye)).as_vec3();
+    let rebased=old.centers.map(|c|c+delta);
+    if old.scene==scene&&old.rotation==ref_from_world&&old.age<cache_frames
+     &&time>=old.time&&time-old.time<=0.10&&old.sun.dot(sun)>0.999999
+     &&delta.length_squared()<=0.25
+     &&(0..2).all(|k|rebased[k].distance_squared(centers[k])<=0.25){
+      map_centers=rebased;map_sun=old.sun;old.age+=1;reused=true;
+    }
+   }
+  }
+  if !reused{
+   self.shadow_cache=if cache_frames>0&&shadow_on&&work.shadow_kept>0{
+    Some(ShadowCache{eye,rotation:ref_from_world,centers,sun,scene,time,age:0})
+   }else{None};
+  }
   let p=Params{
    eye_near:eye_in_chunk.extend(near_plane).to_array(),
    forward:cam.forward.extend(0.0).to_array(),right:cam.right.extend(focal_x).to_array(),up:cam.up.extend(1.0).to_array(),
    screen:[w as f32,h as f32,focal,env("IGOR_SMOOTH_STRENGTH",0.85f32).clamp(0.0,1.0)],
    flags:[0,0,self.radius,env("IGOR_SHELL_REACH",0u32).min(16)],
    wind:[wind_dir.x,wind_dir.z,if native_view(){ref_anchor.length() as f32}else{0.0},env("IGOR_FOG_DENSITY",0.0018f32).clamp(0.0,0.03)],
-   sun:sun.extend(shadow_on as u32 as f32).to_array(),shadow0:centers[0].extend(spans[0]).to_array(),shadow1:centers[1].extend(spans[1]).to_array(),
+   sun:map_sun.extend(shadow_on as u32 as f32).to_array(),shadow0:map_centers[0].extend(spans[0]).to_array(),shadow1:map_centers[1].extend(spans[1]).to_array(),
    lighting:[lighting as u32 as f32,ao as u32 as f32,mark_owner as u32 as f32,if self.procedural{4.0}else{0.0}],
-   atmosphere:[cam.exposure_scale,0.0,pixel_offset[0],pixel_offset[1]],
+   atmosphere:[cam.exposure_scale,(u32::from(hierarchy)| (u32::from(shared)<<1)) as f32,pixel_offset[0],pixel_offset[1]],
    viewport:[view.viewport_origin[0] as f32,view.viewport_origin[1] as f32,env("IGOR_FOREST_HIZ_REFINE",1u32).min(1) as f32,env("IGOR_FOREST_EARLY_Z",1u32).min(1) as f32],
   };
   if !jobs.is_empty(){q.write_buffer(&target.jobs,0,bytemuck::cast_slice(&jobs));}
@@ -603,6 +648,7 @@ impl PointRenderer{
   for (i,b) in batches.iter().chain(shadow_batches.iter()).enumerate(){
    let mut bparams=p;
    bparams.flags[0]=b.start;
+   bparams.forward[3]=b.len as f32;
    // Empty earlier bands leave Hi-Z from the previous frame. The first
    // depth stage can only read it if this frame already ran a seed pass.
    bparams.flags[1]=u32::from(!b.seed&&(has_seed||first_depth_band.is_some_and(|band|band<b.band)));
@@ -628,7 +674,7 @@ impl PointRenderer{
    });
   };
   if mark_bytes>0{encoder.clear_buffer(&target.pixels,pixel_bytes(w,h,self.radius),Some(mark_bytes));}
-  if shadow_on{
+  if shadow_on&&!reused{
    stage(encoder,"igor_shadow_clear",&[(10,0,0,SHADOW_RES.div_ceil(8),SHADOW_RES.div_ceil(8))]);
    let commands:Vec<_>=shadow_batches.iter().enumerate().map(|(i,b)|(11,b.page,batches.len()+i+1,b.width,b.len)).collect();
    stage(encoder,"igor_shadows",&commands);
@@ -638,6 +684,7 @@ impl PointRenderer{
   let hiz=[(6,0,0,pw.div_ceil(32),ph.div_ceil(32)),(7,0,0,pw.div_ceil(128),ph.div_ceil(128))];
   if has_seed{
    let commands:Vec<_>=batches.iter().enumerate().filter(|(_,b)|b.seed).map(|(i,b)|(1+b.band as usize,b.page,i+1,b.width,b.len)).collect();
+   if hierarchy{let c:Vec<_>=commands.iter().map(|&(_,p,s,_,y)|(12,p,s,y.div_ceil(64),1)).collect();stage(encoder,"igor_cull_seed",&c);}
    stage(encoder,"igor_seed",&commands);
    stage(encoder,"igor_hiz_seed",&hiz);
   }
@@ -646,6 +693,7 @@ impl PointRenderer{
   for band in 0..4{
    let commands:Vec<_>=batches.iter().enumerate().filter(|(_,b)|!b.seed&&b.band==band).map(|(i,b)|(1+band as usize,b.page,i+1,b.width,b.len)).collect();
    if !commands.is_empty(){
+    if hierarchy{let c:Vec<_>=commands.iter().map(|&(_,p,s,_,y)|(12,p,s,y.div_ceil(64),1)).collect();stage(encoder,"igor_cull_jobs",&c);}
     stage(encoder,depth_names[band as usize],&commands);
     stage(encoder,hiz_names[band as usize],&hiz);
    }
