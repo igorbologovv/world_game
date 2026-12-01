@@ -367,7 +367,7 @@ fn shadow_paint(@builtin(workgroup_id) g:vec3<u32>,@builtin(local_invocation_ind
 // Expand only nearby procedural blocks, and only when their projected
 // footprint suggests insufficient samples. Never change the sample radius.
 fn near_density(b:Block,job:Job)->u32{
- let cap=max(1u,u32(p.atmosphere.y)>>2u);
+ let cap=max(1u,(u32(p.atmosphere.y)>>2u)&15u);
  if cap<=1u||p.lighting.w<3.5||job.band!=0u||job.stride!=1u||b.count==0u{return 1u;}
  let distance=length(clamp(vec3<f32>(0.0),b.lo,b.hi));
  if distance>=3.0{return 1u;}
@@ -633,6 +633,25 @@ fn shade_surface(rgb:vec3<f32>,world:vec3<f32>,n:vec4<f32>,ao:f32,ground:bool)->
  let transmission=vec3<f32>(0.12,0.19,0.045)*leaf*(0.25+0.75*vis);
  return sqrt(clamp(rgb*rgb*(ambient+direct+transmission),vec3<f32>(0.0),vec3<f32>(1.0)));
 }
+// Distance-weighted bilateral color filter. Only measured samples of the
+// same tree contribute, and no new coverage or depth is synthesized.
+fn far_filter(q:vec2<i32>,depth:f32,owner_id:u32,rgb:vec3<f32>)->vec3<f32>{
+ if (u32(p.atmosphere.y)&64u)==0u||depth<=128.0||owner_id==EMPTY{return rgb;}
+ let strength=0.85*smoothstep(128.0,512.0,depth);
+ let tolerance=clamp(3.0*depth/p.screen.z,0.25,3.0);
+ var sum=rgb*rgb*2.0;var weights=2.0;
+ for(var y=-1;y<=1;y++){for(var x=-1;x<=1;x++){
+  if x==0&&y==0{continue;}
+  let s=sample_at(q+vec2<i32>(x,y));
+  if !same_tree(s,owner_id){continue;}
+  let dz=abs(bitcast<f32>(s.d)-depth);
+  if dz>=tolerance{continue;}
+  let c=owner_rgb(s.owner);let dc=c-rgb;
+  let w=(1.0-dz/tolerance)/(1.0+4.0*dot(dc,dc)+0.5*f32(x*x+y*y));
+  sum+=c*c*w;weights+=w;
+ }}
+ return mix(rgb,sqrt(sum/weights),strength);
+}
 // Output only measured forest coverage. The host owns ground, sky, fog,
 // exposure and reverse-Z depth testing against all other scene geometry.
 fn finish_pixel(id:vec2<u32>,center:vec2<i32>,depth_key:u32,base_rgb:vec3<f32>,owner_id:u32,winner_q:vec2<i32>){
@@ -647,6 +666,7 @@ fn finish_pixel(id:vec2<u32>,center:vec2<i32>,depth_key:u32,base_rgb:vec3<f32>,o
   return;
  }
  let depth=bitcast<f32>(z);
+ rgb=far_filter(winner_q,depth,owner_id,rgb);
  let world=point_world(winner_q,depth);
  if p.lighting.x>0.5{
   rgb=shade_surface(rgb,world,surface_normal(winner_q,depth,owner_id),ambient_visibility(winner_q,depth),false);

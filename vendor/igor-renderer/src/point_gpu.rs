@@ -582,6 +582,7 @@ impl PointRenderer{
   let shared=env("IGOR_FOREST_SHARED_RECIPES",0u32)!=0;
   // Camera-only, opt-in expansion of existing procedural sampling domains.
   let near_density=env("IGOR_FOREST_NEAR_DENSITY",1u32).clamp(1,8);
+  let far_smooth=env("IGOR_FOREST_FAR_SMOOTH",0u32).min(1);
   let mark_owner=env("IGOR_FOREST_OWNER_MARKS",0u32)!=0;
   let mut mark_count=0u32;
   if mark_owner{
@@ -648,7 +649,7 @@ impl PointRenderer{
    wind:[wind_dir.x,wind_dir.z,if native_view(){ref_anchor.length() as f32}else{0.0},env("IGOR_FOG_DENSITY",0.0018f32).clamp(0.0,0.03)],
    sun:map_sun.extend(shadow_on as u32 as f32).to_array(),shadow0:map_centers[0].extend(spans[0]).to_array(),shadow1:map_centers[1].extend(spans[1]).to_array(),
    lighting:[lighting as u32 as f32,ao as u32 as f32,mark_owner as u32 as f32,if self.procedural{4.0}else{0.0}],
-   atmosphere:[cam.exposure_scale,(u32::from(hierarchy)| (u32::from(shared)<<1) | (near_density<<2)) as f32,pixel_offset[0],pixel_offset[1]],
+   atmosphere:[cam.exposure_scale,(u32::from(hierarchy)| (u32::from(shared)<<1) | (near_density<<2) | (far_smooth<<6)) as f32,pixel_offset[0],pixel_offset[1]],
    viewport:[view.viewport_origin[0] as f32,view.viewport_origin[1] as f32,env("IGOR_FOREST_HIZ_REFINE",1u32).min(1) as f32,env("IGOR_FOREST_EARLY_Z",1u32).min(1) as f32],
   };
   if !jobs.is_empty(){q.write_buffer(&target.jobs,0,bytemuck::cast_slice(&jobs));}
