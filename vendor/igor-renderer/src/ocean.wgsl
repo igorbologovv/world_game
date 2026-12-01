@@ -177,7 +177,7 @@ fn group_gradient(phases: vec2<f32>, up: vec3<f32>) -> vec3<f32> {
     return g - up * dot(g, up);
 }
 fn shallow_scale(depth: f32) -> f32 {
-    return 0.24 + 0.76 * smoothstep(0.0, 4.0, depth);
+    return 0.24 + 0.76 * smoothstep(0.0, 2.4, depth);
 }
 // Gerstner-type displacement: horizontal convergence sharpens the crest.
 // The same world-space phase drives all samples, regardless of sampling LOD.
@@ -266,7 +266,7 @@ struct WaveOptics {
 fn optical_surface(base: vec3<f32>, up: vec3<f32>, bed: Bed, surface_height: f32) -> WaveOptics {
     let depth = max(-bed.height, 0.0);
     let scale = shallow_scale(depth);
-    let scale_gradient = -0.76 * bed.slope * smooth_derivative(depth, 0.0, 4.0);
+    let scale_gradient = -0.76 * bed.slope * smooth_derivative(depth, 0.0, 2.4);
     let coastal = coastal_factor(depth);
     let skew = 0.10 + 0.12 * coastal;
     let lean = 0.10 * coastal;
@@ -286,6 +286,7 @@ fn optical_surface(base: vec3<f32>, up: vec3<f32>, bed: Bed, surface_height: f32
     var carrier_sum = 0.0;
     var crest_sum = 0.0;
     var wake_sum = 0.0;
+    var front_sum = 0.0;
     for (var i = 0u; i < 8u; i++) {
         let w = p.waves[i];
         let k = w.direction.w;
@@ -314,6 +315,7 @@ fn optical_surface(base: vec3<f32>, up: vec3<f32>, bed: Bed, surface_height: f32
             // At a fixed world point the phase decreases with time. Negative
             // phase is the wake of a crest that has already passed.
             wake_sum += amplitude * max(0.0, c * 0.45 - sn * 0.89);
+            front_sum += amplitude * max(0.0, c * 0.72 + sn * 0.69);
         }
     }
     let raw = gradient * scale * envelope
@@ -340,10 +342,11 @@ fn optical_surface(base: vec3<f32>, up: vec3<f32>, bed: Bed, surface_height: f32
         var detail = 0.5;
         if footprint < 0.45 { detail = foam_noise(drift * 2.0 + vec2<f32>(large * 2.1, 0.0), 8191u); }
         let lace = smoothstep(0.31, 0.68, large * 0.70 + detail * 0.30);
-        let whitecap = surf * crest * max(breaking, compression * 0.72);
-        let trail = surf * wake * lace * 0.70;
-        foam = clamp(max(whitecap * mix(0.68, 1.0, lace),
-            max(trail, wash * mix(0.18, 0.96, lace)))
+        let front = smoothstep(0.35, 1.12, front_sum * scale * envelope);
+        let whitecap = surf * max(crest, front * 0.9) * max(breaking, compression * 0.85);
+        let trail = surf * wake * mix(0.20, 1.0, lace) * 0.86;
+        foam = clamp(max(whitecap * mix(0.88, 1.0, lace),
+            max(trail, wash * mix(0.40, 1.0, lace)))
             * smoothstep(0.18, 0.8, p.optics.y)
             * (1.0 - smoothstep(0.8, 2.5, footprint)), 0.0, 1.0);
     }
@@ -560,43 +563,60 @@ fn shade(pixel: vec2<i32>, relative: vec3<f32>, ray: vec3<f32>, up: vec3<f32>, n
     return mix(clean, white, foam * 0.93);
 }
 
-// A separate bounded world-space emitter grid. Each lane reconstructs a
-// droplet's birth from the historical wave phase and advances a ballistic arc.
-// No persistent particle allocation and no triangle or expanded splat.
+// Dense, coherent breaking lip: samples span a traveling carrier crest
+// and its ballistic sheet, rather than unrelated airborne white particles.
+// Each age row is born at the historical crest position. The sheet's
+// forward velocity exceeds the phase velocity so its leading edge overtakes
+// the underlying crest and falls. This is a visual breaker, not a fluid solver.
 @compute @workgroup_size(8, 8)
 fn generate_surf_spray(@builtin(global_invocation_id) id: vec3<u32>) {
-    if p.shelf_origin.w == 0.0 || p.optics.y < 0.24 || abs(p.radial.w) > 160.0 { return; }
-    // 2 m grid aligns exactly with the wrapped 4096 m world coordinates.
-    let cell = vec2<i32>(floor(p.optics.zw * 0.5)) + vec2<i32>(id.xy) - 64;
-    let wrapped = bitcast<vec2<u32>>(cell) & vec2<u32>(2047u);
-    let seed = wrapped.x * 0x9e3779b9u + wrapped.y * 0x85ebca6bu + id.z * 0x27d4eb2du;
-    let clock = p.sea.w + hash01(seed + 13u);
-    let age = fract(clock);
-    let life = 0.55 + 0.43 * hash01(seed + 31u);
-    if age >= life { return; }
-    let birth = seed + (u32(floor(clock)) & 4095u) * 0x165667b1u;
-    let jitter = vec2<f32>(hash01(birth + 3u), hash01(birth + 7u));
-    let offset = (vec2<f32>(cell) + jitter) * 2.0 - p.optics.zw;
-    let tangent = p.wind.xyz * offset.x + p.wave_side.xyz * offset.y;
-    let origin = tangent - p.radial.xyz * p.radial.w;
-    let base = mean_position(origin);
-    let up = radial(base);
+    if p.shelf_origin.w == 0.0 || p.optics.y < 0.24 || abs(p.radial.w) > 110.0 { return; }
+    let camera_up = p.radial.xyz;
+    let carrier = p.waves[4u];
+    let projected_travel = carrier.direction.xyz - camera_up * dot(carrier.direction.xyz, camera_up);
+    let travel = unit(projected_travel, p.wind.xyz);
+    let across = unit(cross(camera_up, travel), p.wave_side.xyz);
+    let k = carrier.direction.w;
+    let tangent_k = k * max(length(projected_travel), 0.1);
+    let c = carrier.phase.z / tangent_k;
+
+    // 512 points across each crest, 8 crests, 48 age samples along each lip.
+    // The full strip follows the same world phase as the water.
+    let cross_distance = (f32(id.x) - 255.5) * 0.25;
+    let age_fraction = f32(id.z) / 47.0;
+    let age = age_fraction * 0.85;
+    let local_center = -camera_up * p.radial.w;
+    let cross_base = local_center + across * cross_distance;
+    let phase_at_center = dot(cross_base, carrier.direction.xyz) * k + carrier.phase.y;
+    let crest_number = round(phase_at_center / TAU) + f32(id.y) - 4.0;
+    let along = (crest_number * TAU - phase_at_center - carrier.phase.z * age) / tangent_k;
+    let base = mean_position(cross_base + travel * along);
     let z0 = dot(base, p.forward.xyz);
-    if z0 < -8.0 || z0 > 190.0 { return; }
-    if sphere_outside_view(base, 14.0) { return; }
+    if z0 < -10.0 || z0 > 160.0 || sphere_outside_view(base, 17.0) { return; }
+    let up = radial(base);
     let bed = seabed(base, up);
-    if bed.ocean < 0.025 || bed.height < -9.0 || bed.height > 0.2 { return; }
-    let depth = max(-bed.height, 0.25);
+    if bed.ocean < 0.025 || bed.height < -6.5 || bed.height > 0.35 { return; }
+    let depth = max(-bed.height, 0.20);
     let born = wave_displacement_at(base, up, bed, age);
-    if born.height < max(0.17, depth * 0.20) || born.height <= bed.height + 0.08 { return; }
-    let travel = unit(p.wind.xyz - up * dot(p.wind.xyz, up), p.wind.xyz);
-    let side = unit(cross(up, travel), p.wave_side.xyz);
-    let speed = (2.1 + 4.5 * hash01(birth + 17u)) * p.optics.y;
-    let vertical = (2.4 + 3.2 * hash01(birth + 19u)) * p.optics.y;
-    let lift = vertical * age - 4.905 * age * age;
-    if lift <= 0.015 { return; }
-    let velocity = travel * speed + side * ((hash01(birth + 29u) - 0.5) * 4.0);
-    let at = base + born.horizontal + up * (born.height + lift + 0.045) + velocity * age;
+    // Attach to substantial positive crests in the breaking-depth band.
+    let activity = smoothstep(0.12, 0.50, born.height / max(depth, 0.55))
+        * smoothstep(0.22, 0.75, born.height)
+        * (1.0 - smoothstep(3.0, 6.5, depth));
+    if activity < 0.12 || born.height <= bed.height + 0.10 { return; }
+
+    let direction = unit(travel - up * dot(travel, up), travel);
+    let side = unit(cross(up, direction), across);
+    let uv = p.optics.zw + vec2<f32>(dot(base, p.wind.xyz), dot(base, p.wave_side.xyz));
+    let irregularity = foam_noise(uv * 0.5, 2047u);
+    let speed = c + mix(0.65, 3.8, activity) * p.optics.y;
+    // The crest lip is ejected forward; its descending front gains speed
+    // under gravity. Keep the vertical arc close to the originating water.
+    let launch = mix(0.30, 2.0, activity) * p.optics.y;
+    let drop = launch * age - 4.905 * age * age;
+    let forward = speed * age + 0.65 * age * age * activity;
+    let lateral = (irregularity - 0.5) * 0.36 * sin(age_fraction * 3.14159265);
+    let at = base + born.horizontal + direction * forward + side * lateral
+        + up * (born.height + drop + 0.025);
     let z = dot(at, p.forward.xyz);
     if z <= p.forward.w { return; }
     let projected = project(at, z);
@@ -604,14 +624,53 @@ fn generate_surf_spray(@builtin(global_invocation_id) id: vec3<u32>) {
     let pixel = vec2<u32>(projected);
     let frame_pixel = vec2<i32>(pixel + p.viewport.zw);
     if z >= scene_z(frame_pixel) { return; }
-    let fade = smoothstep(0.0, 0.055, age) * (1.0 - smoothstep(life * 0.58, life, age))
-        * (1.0 - smoothstep(80.0, 190.0, z));
-    let opacity = u32(round(clamp(fade * (0.50 + 0.48 * hash01(birth + 37u)), 0.0, 1.0) * 255.0));
+    // A dense white sheet with transparent edges, not individual bright dots.
+    let fade = smoothstep(0.0, 0.10, age_fraction)
+        * (1.0 - smoothstep(0.72, 1.0, age_fraction))
+        * smoothstep(0.12, 0.38, activity)
+        * (1.0 - smoothstep(80.0, 160.0, z));
+    let opacity = u32(round(clamp(fade * mix(0.72, 0.98, irregularity), 0.0, 1.0) * 255.0));
     if opacity == 0u { return; }
     let d = p.forward.w / z;
     let packed = (bitcast<u32>(d) & 0xffffff00u) | opacity;
     let index = p.viewport.x * p.viewport.y + pixel.x + pixel.y * p.viewport.x;
     atomicMax(&surface_samples[index], packed);
+}
+
+fn lip_sample(pixel: vec2<i32>) -> u32 {
+    if any(pixel < vec2<i32>(0)) || any(pixel >= vec2<i32>(p.viewport.xy)) { return 0u; }
+    let index = p.viewport.x * p.viewport.y + u32(pixel.x) + u32(pixel.y) * p.viewport.x;
+    return atomicLoad(&surface_samples[index]);
+}
+
+// Fill only bracketed gaps on the same depth layer of the lip. No dilation,
+// no splat expansion, and no blending across large depth discontinuities.
+fn lip_resolve(pixel: vec2<i32>) -> u32 {
+    let own = lip_sample(pixel);
+    if own != 0u { return own; }
+    var result = 0u;
+    var best = 0.035;
+    for (var axis = 0u; axis < 4u; axis++) {
+        var direction = vec2<i32>(1, 0);
+        switch axis {
+            case 1u: { direction = vec2<i32>(0, 1); }
+            case 2u: { direction = vec2<i32>(1, 1); }
+            case 3u: { direction = vec2<i32>(1, -1); }
+            default: {}
+        }
+        let a = lip_sample(pixel - direction);
+        let b = lip_sample(pixel + direction);
+        if a == 0u || b == 0u { continue; }
+        let da = bitcast<f32>(a & 0xffffff00u);
+        let db = bitcast<f32>(b & 0xffffff00u);
+        let difference = abs(da - db) / max(da, db);
+        if difference < best {
+            best = difference;
+            result = (bitcast<u32>((da + db) * 0.5) & 0xffffff00u)
+                | ((a & 255u) + (b & 255u)) / 2u;
+        }
+    }
+    return result;
 }
 
 var<workgroup> tile_visible: atomic<u32>;
@@ -691,8 +750,14 @@ fn generate_ocean(
         }
         // Composite only the nearest visible droplet, using the existing
         // point presentation and reverse-Z depth (one final point per pixel).
-        let spray_index = p.viewport.x * p.viewport.y + id.x + id.y * p.viewport.x;
-        let spray_key = atomicLoad(&surface_samples[spray_index]);
+        var spray_key = lip_sample(pixel);
+        // Neighborhood reads only where a nearby water surface is already
+        // visible, avoiding full-screen spray reconstruction.
+        if spray_key == 0u && d > 0.0 && p.optics.y > 0.24
+            && p.shelf_origin.w != 0.0 && abs(p.radial.w) <= 110.0
+            && p.forward.w / d < 160.0 {
+            spray_key = lip_resolve(pixel);
+        }
         let spray_depth = bitcast<f32>(spray_key & 0xffffff00u);
         if spray_depth > max(d, p.forward.w / opaque_z) {
             if d == 0.0 { color = textureLoad(scene_color, frame_pixel, 0).rgb; }

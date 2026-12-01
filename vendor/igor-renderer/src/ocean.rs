@@ -579,7 +579,7 @@ impl OceanRenderer {
             // Density follows screen resolution, without storing a mesh or a point cloud.
             pass.dispatch_workgroups(angular.div_ceil(64), radial, 1);
             pass.set_pipeline(&compute.spray);
-            pass.dispatch_workgroups(16, 16, 4);
+            pass.dispatch_workgroups(64, 1, 48);
             pass.set_pipeline(&compute.surface);
             pass.dispatch_workgroups(size[0].div_ceil(TILE), size[1].div_ceil(TILE), 1);
         }
