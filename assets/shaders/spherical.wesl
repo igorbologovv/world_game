@@ -46,6 +46,8 @@ var crown_sampler: sampler;
 var globe_canopy: texture_cube<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(14)
 var globe_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(18)
+var<uniform> point_transition: vec4<f32>;
 
 // Sand, grass, dirt, rock, snow. Distances are in meters.
 const MATERIAL_PERIODS = array(96.0, 128.0, 112.0, 160.0, 96.0);
@@ -406,6 +408,17 @@ fn surface_detail(
     return result;
 }
 
+fn colibri_ground_lighting(color:vec3<f32>,normal:vec3<f32>,direction:vec3<f32>,toward_eye:vec3<f32>,sun:vec3<f32>,roughness:f32,occlusion:f32,exposure:f32)->vec3<f32>{
+ let daylight=smoothstep(-0.04,0.15,dot(sun,direction));
+ let diffuse=max(dot(normal,sun),0.0);
+ let ambient=vec3<f32>(0.48,0.57,0.69)*(0.85+0.15*max(dot(normal,direction),0.0))*occlusion;
+ let direct=vec3<f32>(1.05,0.93,0.73)*0.80*diffuse*daylight;
+ let h=sun+toward_eye;
+ let r=clamp(roughness,0.0,1.0);
+ let shine=pow(max(dot(normal,h/max(length(h),0.0001)),0.0),mix(64.0,4.0,r));
+ let spec=vec3<f32>(0.025)*shine*daylight*diffuse*(1.0-r);
+ return max((color*(ambient+direct)+spec)*exposure,vec3<f32>(0.0));
+}
 @fragment
 fn fragment(input: VertexOutput) -> FragmentOutput {
     let position = input.color.xyz;
@@ -446,8 +459,10 @@ fn fragment(input: VertexOutput) -> FragmentOutput {
         let local_dy = dpdy(local);
         let surface_footprint = max(length(local_dx), length(local_dy));
         let snow = weights[4];
-        let detail_range = (1.0 - smoothstep(310.0, 850.0, forest_distance))
-            * (1.0 - smoothstep(1.25, 4.6, surface_footprint))
+        let legacy_range = (1.0 - smoothstep(310.0, 850.0, forest_distance))
+            * (1.0 - smoothstep(1.25, 4.6, surface_footprint));
+        let local_range = 1.0 - smoothstep(8000.0, 16000.0, forest_distance);
+        let detail_range = select(legacy_range, local_range, point_transition.z > 0.5)
             * smoothstep(-9.0, 1.0, height) * (1.0 - smoothstep(0.93, 1.0, snow));
         if biome_enabled != 0u && detail_range > 0.0 {
             let origin = round((position - local) / 128.0);
@@ -456,7 +471,7 @@ fn fragment(input: VertexOutput) -> FragmentOutput {
                 distance(direction, clearing.xyz) * planet_radius);
             let ground = biome_ground(local, origin, local_dx, local_dy, direction, surface_normal,
                 height, slope, input.uv_b.y, biome.moisture, biome.temperature, clearing_edge,
-                planet_radius, forest_distance);
+                planet_radius, forest_distance, point_transition.z > 0.5);
             surface = ground.surface;
             occlusion = ground.occlusion;
             if snow > 0.0 {
@@ -604,6 +619,22 @@ fn fragment(input: VertexOutput) -> FragmentOutput {
     }
     let lit = apply_pbr_lighting(pbr_input);
     var final_color = main_pass_post_lighting_processing(pbr_input, lit);
+    if point_transition.z > 0.5 {
+        // The distant mesh never underlays point tiles. Match its illumination
+        // at the seam, then return smoothly to the original orbital PBR.
+        let reach = point_transition.x;
+        let weight = 1.0 - smoothstep(reach * 1.7, reach * 3.0, forest_distance);
+        if weight > 0.0 {
+            var sun = vec3<f32>(-0.57735, 0.57735, -0.57735);
+            if lights.n_directional_lights > 0u {
+                sun = normalize(lights.directional_lights[0].direction_to_light);
+            }
+            let toward_eye = normalize(view.world_position.xyz - input.world_position.xyz);
+            let colibri = colibri_ground_lighting(pbr_input.material.base_color.rgb, pbr_input.N,
+                direction, toward_eye, sun, pbr_input.material.perceptual_roughness, occlusion, point_transition.y);
+            final_color = mix(final_color, vec4<f32>(colibri, 1.0), weight);
+        }
+    }
 
     if terrain_debug_mode != 0u {
         // Preserve detailed terrain within 650 m even while inspecting

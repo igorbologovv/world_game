@@ -219,3 +219,7 @@ CLOUD_CASE=celestial CLOUD_CAPTURE_DIR=target/celestial-cycle \\
 ### Screen-adaptive terrain V2
 
 The regular 128×128 sample lattice is replaced by perspective-correct inverse mapping for each screen pixel in a conservative projected heightfield region. No triangles are submitted to the GPU rasterizer; the source surface is still piecewise affine. Each accepted pixel emits an actual terrain point and competes for depth. `IGOR_TERRAIN_POINT_RANGE` now defaults to 256 m (maximum 1024 m); `IGOR_TERRAIN_POINT_STEP` is obsolete. Cross-LOD source geometry seams and near/far lighting transitions may still need work.
+
+### V3 — extended point terrain
+
+`IGOR_TERRAIN_POINT_RANGE` now defaults to 2000 m (maximum 20000 m). Every resident tile intersecting the conservative local range is eligible, regardless of its geometric LOD. Selected tiles are hidden from the mesh pass and evaluated only as pixel-aligned surface points; distant tiles remain the planet mesh. Small projected regions share GPU workgroups without dropping any pixel candidates. Biome color persists into the far region, with a continuous fade to texture-array average color/roughness instead of switching prematurely to base sand. Distant mesh lighting uses the same Colibri ground approximation near the handoff, blending back to orbital PBR farther away. No guarantee of identical colors/lighting across all tile LODs, or of gap-free mismatched heightfield edges. For the original terrain use `IGOR_TERRAIN_POINTS=0`.

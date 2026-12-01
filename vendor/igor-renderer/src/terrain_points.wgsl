@@ -29,7 +29,10 @@ fn ground_sample(cell_id:u32,pixel:vec2<u32>)->GroundVertex{
 fn paint(@builtin(workgroup_id) g:vec3<u32>,@builtin(local_invocation_index) lane:u32){
  let task_index=g.x+g.y*p.tasks.y;
  if task_index>=p.tasks.x{return;}
- let task=tasks[task_index];let cell=task.x;let i=task.y+lane;
+ var at=task_index;var offset=lane;
+ if task_index>=p.tasks.w{at=p.tasks.w+(task_index-p.tasks.w)*128u+lane;offset=0u;}
+ let task=tasks[at];let cell=task.x;let i=task.y+offset;
+ if cell==0xffffffffu{return;}
  let c=cells[cell];let n=c.bounds.zw;
  if i>=n.x*n.y{return;}
  let pixel=c.bounds.xy+vec2<u32>(i%n.x,i/n.x);

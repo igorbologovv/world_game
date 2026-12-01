@@ -21,7 +21,7 @@ struct Cell{corners:[GroundVertex;3],row0:[f32;4],row1:[f32;4],row2:[f32;4],boun
 #[derive(Clone,Copy,Pod,Zeroable)]
 struct Params{clip:[[f32;4];4],eye:[f32;4],right:[f32;4],up:[f32;4],forward:[f32;4],light:[f32;4],clearing:[f32;4],extent:[u32;4],tasks:[u32;4]}
 #[derive(Default,Debug)]
-pub struct TerrainWork{pub cells:usize,pub samples:u64,pub tasks:usize}
+pub struct TerrainWork{pub cells:usize,pub samples:u64,pub tasks:usize,pub packed_tasks:usize}
 struct Buffer{gpu:wgpu::Buffer,capacity:u64}
 impl Buffer{
  fn new(d:&wgpu::Device,label:&str,size:u64,usage:wgpu::BufferUsages)->Self{
@@ -89,7 +89,7 @@ fn make_cell(corners:[GroundVertex;3],q:[Vec4;3],size:[u32;2])->Option<Cell>{
 fn plan(patches:&[Patch],view:TerrainView)->Result<(Vec<Cell>,Vec<[u32;2]>,TerrainWork)>{
  let eye=DVec3::from_array(view.eye);let right=Vec3::from_array(view.right);let up=Vec3::from_array(view.up);let forward=Vec3::from_array(view.forward);
  let clip=Mat4::from_cols_array_2d(&view.clip);
- let mut cells=Vec::new();let mut tasks=Vec::new();let mut work=TerrainWork::default();
+ let mut cells=Vec::new();let mut tasks=Vec::new();let mut small=Vec::new();let mut work=TerrainWork::default();
  let project=|v:Vec3|clip*Vec4::new(v.dot(right),v.dot(up),-v.dot(forward),1.0);
  for patch in patches{
   let grid=patch.grid;let stride=grid+1;
@@ -108,11 +108,19 @@ fn plan(patches:&[Patch],view:TerrainView)->Result<(Vec<Cell>,Vec<[u32;2]>,Terra
     let n=cell.bounds[2].checked_mul(cell.bounds[3]).ok_or("terrain pixel region overflow")?;
     let id=u32::try_from(cells.len())?;
     cells.push(cell);work.samples+=u64::from(n);
-    for i in 0..n.div_ceil(128){tasks.push([id,i*128]);}
+    // Compact short regions into mixed-cell workgroups. Every candidate
+    // is still evaluated exactly once; no coverage stride or point budget.
+    if n<=64{for i in 0..n{small.push([id,i]);}}
+    else{for i in 0..n.div_ceil(128){tasks.push([id,i*128]);}}
    }
   }}
  }
- work.cells=cells.len();work.tasks=tasks.len();Ok((cells,tasks,work))
+ let large=tasks.len();
+ work.packed_tasks=small.len().div_ceil(128);
+ work.tasks=large+work.packed_tasks;
+ small.resize(work.packed_tasks*128,[u32::MAX,0]);
+ tasks.extend(small);
+ work.cells=cells.len();Ok((cells,tasks,work))
 }
 pub struct TerrainTextures<'a>{pub sampler:&'a wgpu::Sampler,pub arrays:[&'a wgpu::TextureView;6]}
 pub struct TerrainRenderer{
@@ -143,11 +151,11 @@ impl TerrainRenderer{
   let limits=d.limits();let limit=u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
   let cb=bytemuck::cast_slice::<Cell,u8>(&cells);let tb=bytemuck::cast_slice::<[u32;2],u8>(&tasks);let wb=u64::from(pixels)*8;
   if (cb.len() as u64).max(tb.len() as u64).max(wb)>limit{return Err("terrain storage exceeds device limit".into());}
-  let n=u32::try_from(tasks.len())?;let width=n.min(limits.max_compute_workgroups_per_dimension);let height=n.div_ceil(width);
+  let n=u32::try_from(work.tasks)?;let large=u32::try_from(work.tasks-work.packed_tasks)?;let width=n.min(limits.max_compute_workgroups_per_dimension);let height=n.div_ceil(width);
   if height>limits.max_compute_workgroups_per_dimension{return Err("terrain dispatch exceeds device limit".into());}
   let s=wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_DST;
   self.cells.ensure(d,"terrain cells",cb.len() as u64,s);self.tasks.ensure(d,"terrain tasks",tb.len() as u64,s);self.winners.ensure(d,"terrain winners",wb,s);
-  let params=Params{clip:view.clip,eye:DVec3::from_array(view.eye).as_vec3().extend(view.radius).to_array(),right:Vec3::from_array(view.right).extend(0.0).to_array(),up:Vec3::from_array(view.up).extend(0.0).to_array(),forward:Vec3::from_array(view.forward).extend(0.0).to_array(),light:Vec3::from_array(view.sun).extend(view.exposure).to_array(),clearing:view.clearing,extent:[view.size[0],view.size[1],u32::from(view.biome),u32::from(view.detail)],tasks:[n,width,u32::from(view.debug),0]};
+  let params=Params{clip:view.clip,eye:DVec3::from_array(view.eye).as_vec3().extend(view.radius).to_array(),right:Vec3::from_array(view.right).extend(0.0).to_array(),up:Vec3::from_array(view.up).extend(0.0).to_array(),forward:Vec3::from_array(view.forward).extend(0.0).to_array(),light:Vec3::from_array(view.sun).extend(view.exposure).to_array(),clearing:view.clearing,extent:[view.size[0],view.size[1],u32::from(view.biome),u32::from(view.detail)],tasks:[n,width,u32::from(view.debug),large]};
   q.write_buffer(&self.uniform.gpu,0,bytemuck::bytes_of(&params));q.write_buffer(&self.cells.gpu,0,cb);q.write_buffer(&self.tasks.gpu,0,tb);
   let common=||vec![wgpu::BindGroupEntry{binding:0,resource:self.uniform.gpu.as_entire_binding()},wgpu::BindGroupEntry{binding:1,resource:self.cells.gpu.as_entire_binding()},wgpu::BindGroupEntry{binding:2,resource:self.winners.gpu.as_entire_binding()}];
   let mut ce=common();ce.push(wgpu::BindGroupEntry{binding:3,resource:self.tasks.gpu.as_entire_binding()});

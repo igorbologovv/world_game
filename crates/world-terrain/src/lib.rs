@@ -47,6 +47,7 @@ impl Plugin for TerrainPlugin {
             )
             .add_systems(Update, toggle_canopy_debug)
             .add_systems(Update, update_canopy)
+            .add_systems(Update, sync_point_exposure)
             .add_systems(Update, terrain_surface::stream.after(WorldMovement));
     }
 }
@@ -86,6 +87,8 @@ struct TerrainMaterial {
     biome_normal_roughness: Handle<Image>,
     #[uniform(17)]
     biome_enabled: u32,
+    #[uniform(18)]
+    point_transition: Vec4,
 }
 
 impl TerrainMaterial {
@@ -115,6 +118,7 @@ impl TerrainMaterial {
             biome_albedo_height: albedo.clone(),
             biome_normal_roughness: normal_roughness.clone(),
             biome_enabled: 0,
+            point_transition: Vec4::new(point_surface::range(), 1.0, u32::from(point_surface::enabled()) as f32, 0.0),
             albedo,
             normal_roughness,
             detail_enabled: 0,
@@ -125,6 +129,20 @@ impl TerrainMaterial {
             crown_detail: None,
             globe_canopy: None,
         }
+    }
+}
+
+fn sync_point_exposure(
+    terrain: Option<Res<terrain_surface::TerrainSurface>>,
+    cameras: Query<&bevy::camera::Exposure, With<world_core::runtime::WorldCamera>>,
+    mut materials: ResMut<Assets<TerrainMaterial>>,
+) {
+    if !point_surface::enabled() { return; }
+    let Some(terrain) = terrain else { return; };
+    let Ok(exposure) = cameras.single() else { return; };
+    let scale = exposure.exposure() / (bevy::camera::Exposure { ev100: 13.0 }).exposure();
+    if materials.get(&terrain.material).is_some_and(|m| m.point_transition.y != scale) {
+        if let Some(material) = materials.get_mut(&terrain.material) { material.point_transition.y = scale; }
     }
 }
 

@@ -154,10 +154,22 @@ fn sample_ground(
 
 fn material_texture(
     layer: i32, fine_axes: array<Projection, 3>, medium_axes: array<Projection, 3>,
-    medium: f32, normal_strength: f32,
+    medium: f32, normal_strength: f32, coarse: f32,
 ) -> GroundTexture {
     // Tile periods 2 m and 8 m (4 m and 16 m on rock) divide the 128 m origin interval.
     let scale = select(0.5, 0.25, layer / 2 == 14);
+    if coarse > 0.0 {
+        // Preserve the very same material/variant selection and relief
+        // weighting. Only spatial frequency and normal detail disappear.
+        let cm = i32(textureNumLevels(biome_albedo_height)) - 1;
+        let fm = i32(textureNumLevels(biome_normal_roughness)) - 1;
+        let color = textureLoad(biome_albedo_height, vec2<i32>(0), layer, cm);
+        let finish = textureLoad(biome_normal_roughness, vec2<i32>(0), layer, fm);
+        let average = GroundTexture(SurfaceSample(color.rgb, vec3<f32>(0.0), finish.a), color.a);
+        if coarse >= 1.0 { return average; }
+        let wide = sample_ground(layer, scale * 0.25, medium_axes, normal_strength);
+        return GroundTexture(blend_surface(wide.surface, average.surface, coarse), mix(wide.height, average.height, coarse));
+    }
     if medium >= 1.0 {
         return sample_ground(layer, scale * 0.25, medium_axes, normal_strength);
     }
@@ -172,7 +184,7 @@ fn material_texture(
 fn biome_ground(
     position: vec3<f32>, origin: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>,
     direction: vec3<f32>, normal: vec3<f32>, height: f32, grade: f32, water: f32,
-    moisture: f32, temperature: f32, clearing: f32, radius: f32, distance: f32,
+    moisture: f32, temperature: f32, clearing: f32, radius: f32, distance: f32, point_mode: bool,
 ) -> BiomeGround {
     let projected = max(length(dx), length(dy));
     let patch_field = material_noise(origin, position, 32.0, vec3<f32>(7.0, 23.0, -16.0));
@@ -205,7 +217,8 @@ fn biome_ground(
     let weights = relative * relative;
     let coverage = smoothstep(0.0, 0.0004, span);
 
-    let medium = max(smoothstep(17.0, 63.0, distance), smoothstep(0.075, 0.35, projected));
+    let coarse = select(0.0, max(smoothstep(280.0, 700.0, distance), smoothstep(1.0, 4.0, projected)), point_mode);
+    let medium = max(max(smoothstep(17.0, 63.0, distance), smoothstep(0.075, 0.35, projected)), select(0.0, 1.0, coarse > 0.0));
     let normal_strength = 0.75 * (1.0 - smoothstep(0.55, 3.0, projected));
     let projection_normal = normalize(mix(direction, normal, smoothstep(0.14, 0.62, grade)));
     var fine_axes: array<Projection, 3>;
@@ -215,7 +228,7 @@ fn biome_ground(
         fine_axes = triplanar_projections(warped, dx, dy, projection_normal);
     }
     var medium_axes: array<Projection, 3>;
-    if medium > 0.0 {
+    if medium > 0.0 && coarse < 1.0 {
         let warped = position + vec3<f32>(patch_field + variety * 0.48,
             variety * 1.3, patch_field - variety * 0.92) * 8.3;
         medium_axes = triplanar_projections(warped, dx, dy, projection_normal);
@@ -230,7 +243,7 @@ fn biome_ground(
         if weights[i] <= 0.0 {
             continue;
         }
-        let material = material_texture(candidates[i].layer, fine_axes, medium_axes, medium, normal_strength);
+        let material = material_texture(candidates[i].layer, fine_axes, medium_axes, medium, normal_strength, coarse);
         // Relief biases existing overlap without creating a new high-frequency edge.
         let weight = weights[i] * mix(0.68, 1.32, material.height);
         color += material.surface.color * weight;

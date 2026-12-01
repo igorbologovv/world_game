@@ -14,7 +14,7 @@ pub(super) fn enabled()->bool{std::env::var("IGOR_TERRAIN_POINTS").as_deref()==O
 fn number(name:&str,default:f32,min:f32,max:f32)->f32{
  std::env::var(name).ok().and_then(|v|v.parse::<f32>().ok()).filter(|v|v.is_finite()).unwrap_or(default).clamp(min,max)
 }
-pub(super) fn range()->f32{number("IGOR_TERRAIN_POINT_RANGE",256.0,8.0,1024.0)}
+pub(super) fn range()->f32{number("IGOR_TERRAIN_POINT_RANGE",2000.0,8.0,20000.0)}
 #[derive(Resource,Default)]
 struct Frame{camera:Option<Entity>,eye:DVec3,patches:Vec<Patch>,material:Option<TerrainMaterial>,sun:Vec3,debug:bool}
 pub(super) fn install(app:&mut App){
@@ -79,7 +79,7 @@ fn draw(view:ViewQuery<(&ExtractedCamera,&ExtractedView,&ViewTarget,&ViewDepthSt
  let work=match work{Ok(w)=>w,Err(e)=>{warn!("Colibri terrain point frame (no mesh fallback): {e}");state.failed=true;return;}};
  if work.cells==0{return;}
  if !state.reported{
-  info!("Colibri terrain points: {} heightfield regions, {} pixel candidates, {} tasks; near mesh hidden, NO underlay",work.cells,work.samples,work.tasks);
+  info!("Colibri terrain points: {} heightfield regions, {} pixel candidates, {} groups ({} packed); near mesh hidden, NO underlay",work.cells,work.samples,work.tasks,work.packed_tasks);
   state.reported=true;
  }
  let mut pass=ctx.command_encoder().begin_render_pass(&bevy::render::render_resource::RenderPassDescriptor{

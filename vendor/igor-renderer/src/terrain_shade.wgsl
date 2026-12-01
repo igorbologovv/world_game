@@ -236,10 +236,22 @@ fn sample_ground(
 
 fn material_texture(
     layer: i32, fine_axes: array<Projection, 3>, medium_axes: array<Projection, 3>,
-    medium: f32, normal_strength: f32,
+    medium: f32, normal_strength: f32, coarse: f32,
 ) -> GroundTexture {
     // Tile periods 2 m and 8 m (4 m and 16 m on rock) divide the 128 m origin interval.
     let scale = select(0.5, 0.25, layer / 2 == 14);
+    if coarse > 0.0 {
+        // Preserve the very same material/variant selection and relief
+        // weighting. Only spatial frequency and normal detail disappear.
+        let cm = i32(textureNumLevels(biome_albedo_height)) - 1;
+        let fm = i32(textureNumLevels(biome_normal_roughness)) - 1;
+        let color = textureLoad(biome_albedo_height, vec2<i32>(0), layer, cm);
+        let finish = textureLoad(biome_normal_roughness, vec2<i32>(0), layer, fm);
+        let average = GroundTexture(SurfaceSample(color.rgb, vec3<f32>(0.0), finish.a), color.a);
+        if coarse >= 1.0 { return average; }
+        let wide = sample_ground(layer, scale * 0.25, medium_axes, normal_strength);
+        return GroundTexture(blend_surface(wide.surface, average.surface, coarse), mix(wide.height, average.height, coarse));
+    }
     if medium >= 1.0 {
         return sample_ground(layer, scale * 0.25, medium_axes, normal_strength);
     }
@@ -254,7 +266,7 @@ fn material_texture(
 fn biome_ground(
     position: vec3<f32>, origin: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>,
     direction: vec3<f32>, normal: vec3<f32>, height: f32, grade: f32, water: f32,
-    moisture: f32, temperature: f32, clearing: f32, radius: f32, distance: f32,
+    moisture: f32, temperature: f32, clearing: f32, radius: f32, distance: f32, point_mode: bool,
 ) -> BiomeGround {
     let projected = max(length(dx), length(dy));
     let patch_field = material_noise(origin, position, 32.0, vec3<f32>(7.0, 23.0, -16.0));
@@ -287,7 +299,8 @@ fn biome_ground(
     let weights = relative * relative;
     let coverage = smoothstep(0.0, 0.0004, span);
 
-    let medium = max(smoothstep(17.0, 63.0, distance), smoothstep(0.075, 0.35, projected));
+    let coarse = select(0.0, max(smoothstep(280.0, 700.0, distance), smoothstep(1.0, 4.0, projected)), point_mode);
+    let medium = max(max(smoothstep(17.0, 63.0, distance), smoothstep(0.075, 0.35, projected)), select(0.0, 1.0, coarse > 0.0));
     let normal_strength = 0.75 * (1.0 - smoothstep(0.55, 3.0, projected));
     let projection_normal = normalize(mix(direction, normal, smoothstep(0.14, 0.62, grade)));
     var fine_axes: array<Projection, 3>;
@@ -297,7 +310,7 @@ fn biome_ground(
         fine_axes = triplanar_projections(warped, dx, dy, projection_normal);
     }
     var medium_axes: array<Projection, 3>;
-    if medium > 0.0 {
+    if medium > 0.0 && coarse < 1.0 {
         let warped = position + vec3<f32>(patch_field + variety * 0.48,
             variety * 1.3, patch_field - variety * 0.92) * 8.3;
         medium_axes = triplanar_projections(warped, dx, dy, projection_normal);
@@ -312,7 +325,7 @@ fn biome_ground(
         if weights[i] <= 0.0 {
             continue;
         }
-        let material = material_texture(candidates[i].layer, fine_axes, medium_axes, medium, normal_strength);
+        let material = material_texture(candidates[i].layer, fine_axes, medium_axes, medium, normal_strength, coarse);
         // Relief biases existing overlap without creating a new high-frequency edge.
         let weight = weights[i] * mix(0.68, 1.32, material.height);
         color += material.surface.color * weight;
@@ -533,13 +546,25 @@ fn vs(@builtin(vertex_index) i:u32)->PointOutput{
  let ndc=xy*vec2<f32>(2.0,-2.0)+vec2<f32>(-1.0,1.0);
  return PointOutput(vec4<f32>(ndc,bitcast<f32>(u32(key>>32u)),1.0),v.position_height,v.normal_water,v.local);
 }
-fn bounded_gradient(v:vec3<f32>)->vec3<f32>{return v*min(1.0,8.0/max(length(v),0.00001));}
+fn bounded_gradient(v:vec3<f32>)->vec3<f32>{return v*min(1.0,256.0/max(length(v),0.00001));}
+fn colibri_ground_lighting(color:vec3<f32>,normal:vec3<f32>,direction:vec3<f32>,toward_eye:vec3<f32>,sun:vec3<f32>,roughness:f32,occlusion:f32,exposure:f32)->vec3<f32>{
+ let daylight=smoothstep(-0.04,0.15,dot(sun,direction));
+ let diffuse=max(dot(normal,sun),0.0);
+ let ambient=vec3<f32>(0.48,0.57,0.69)*(0.85+0.15*max(dot(normal,direction),0.0))*occlusion;
+ let direct=vec3<f32>(1.05,0.93,0.73)*0.80*diffuse*daylight;
+ let h=sun+toward_eye;
+ let r=clamp(roughness,0.0,1.0);
+ let shine=pow(max(dot(normal,h/max(length(h),0.0001)),0.0),mix(64.0,4.0,r));
+ let spec=vec3<f32>(0.025)*shine*daylight*diffuse*(1.0-r);
+ return max((color*(ambient+direct)+spec)*exposure,vec3<f32>(0.0));
+}
 @fragment
 fn fs(input:PointOutput)->@location(0) vec4<f32>{
  if p.tasks.z!=0u{return vec4<f32>(0.85,0.03,0.65,1.0);}
     let relative=input.position_height.xyz;
     let position=p.eye.xyz+relative;
     let height=input.position_height.w;
+    let forest_distance=length(relative);
     let direction=normalize(position);
     let surface_normal=normalize(input.normal_water.xyz);
     let slope=length(cross(direction,surface_normal));
@@ -569,7 +594,6 @@ fn fs(input:PointOutput)->@location(0) vec4<f32>{
     // F9 diagnostics are composited after terrain PBR lighting, and
     // never replace the actual grass/soil/rock directly under the camera.
     var weights = biome.weights;
-    let forest_distance = length(relative);
     var surface = SurfaceSample(vec3<f32>(0.0), vec3<f32>(0.0), 0.0);
     var occlusion = 1.0;
     var biome_blend = 0.0;
@@ -579,8 +603,9 @@ fn fs(input:PointOutput)->@location(0) vec4<f32>{
         let local_dy = dy;
         let surface_footprint = max(length(local_dx), length(local_dy));
         let snow = weights[4];
-        let detail_range = (1.0 - smoothstep(310.0, 850.0, forest_distance))
-            * (1.0 - smoothstep(1.25, 4.6, surface_footprint))
+        // Keep the biome palette across the entire local point terrain.
+        // Fine material frequency is faded inside biome_ground instead.
+        let detail_range = (1.0 - smoothstep(8000.0, 16000.0, forest_distance))
             * smoothstep(-9.0, 1.0, height) * (1.0 - smoothstep(0.93, 1.0, snow));
         if p.extent.z != 0u && detail_range > 0.0 {
             let origin = round((position - local) / 128.0);
@@ -589,7 +614,7 @@ fn fs(input:PointOutput)->@location(0) vec4<f32>{
                 distance(direction, clearing.xyz) * p.eye.w);
             let ground = biome_ground(local, origin, local_dx, local_dy, direction, surface_normal,
                 height, slope, input.normal_water.w, biome.moisture, biome.temperature, clearing_edge,
-                p.eye.w, forest_distance);
+                p.eye.w, forest_distance, true);
             surface = ground.surface;
             occlusion = ground.occlusion;
             if snow > 0.0 {
@@ -680,12 +705,5 @@ fn fs(input:PointOutput)->@location(0) vec4<f32>{
  let tangent_offset=(surface.normal_offset-surface_normal*dot(surface_normal,surface.normal_offset))*0.70;
  let n=normalize(surface_normal+tangent_offset);
  let sun=normalize(p.light.xyz);
- let daylight=smoothstep(-0.04,0.15,dot(sun,direction));
- let diffuse=max(dot(n,sun),0.0);
- let ambient=vec3<f32>(0.48,0.57,0.69)*(0.85+0.15*max(dot(n,direction),0.0))*occlusion;
- let direct=vec3<f32>(1.05,0.93,0.73)*0.80*diffuse*daylight;
- let h=sun-normalize(relative);
- let shine=pow(max(dot(n,h/max(length(h),0.0001)),0.0),mix(64.0,4.0,clamp(surface.roughness,0.0,1.0)));
- let spec=vec3<f32>(0.025)*shine*daylight*diffuse*(1.0-clamp(surface.roughness,0.0,1.0));
- return vec4<f32>(max((surface.color*tint*(ambient+direct)+spec)*p.light.w,vec3<f32>(0.0)),1.0);
+ return vec4<f32>(colibri_ground_lighting(surface.color*tint,n,direction,-normalize(relative),sun,surface.roughness,occlusion,p.light.w),1.0);
 }

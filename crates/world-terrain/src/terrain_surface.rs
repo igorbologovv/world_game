@@ -221,7 +221,9 @@ impl TerrainSurface {
     // The identical selection controls both mesh visibility and point submission.
     // No mesh is drawn under any selected point tile.
     fn point_tile(tile:Tile,anchor:DVec3,eye:DVec3,range:f64)->bool{
-        tile.level>=14 && eye.distance(anchor)<=range+RADIUS*tile.unit()*1.65*0.5
+        // Coarse tiles are valid point sources as well. The bounding radius
+        // includes tiles straddling the cutoff; no gaps caused by a LOD index.
+        eye.distance(anchor)<=range+RADIUS*tile.unit()*1.65*0.75
     }
     pub(super) fn point_patches(&self,eye:DVec3,range:f64)->Vec<Patch>{
         let mut out:Vec<_>=self.leaves.iter().filter_map(|(tile,chunk)|{
