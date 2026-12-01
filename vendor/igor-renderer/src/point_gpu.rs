@@ -2,6 +2,7 @@
 use crate::{Bounds, Camera, Models, Region, PipelineKey, Stats, packed_cache, env};
 use glam::{Vec3,Vec4,Mat4,Quat,DVec3,DQuat};
 use crate::directional_index::{self,DirectionalIndex,RangeSet,MIN_INDEX_BLOCKS};
+#[path="spatial_lod.rs"] mod spatial_lod;
 use bytemuck::{Pod,Zeroable};
 use bevy_tasks::ComputeTaskPool;
 use std::{collections::{BTreeMap,HashMap},mem::size_of};
@@ -58,7 +59,7 @@ struct Job{
  origin_scale:[f32;4],lo:[f32;3],_pad0:u32,hi:[f32;3],n:u32,_pad1:u32,stride:u32,band:u32,pad:u32,wind:[f32;4],rotation:[f32;4],range_starts:[u32;4],range_ends:[u32;4],sector_lo:[f32;4],sector_hi:[f32;4],
 }
 struct Page{points:wgpu::Buffer,blocks:wgpu::Buffer,n:u32,model:usize,index:Option<DirectionalIndex>}
-struct Template{levels:Vec<Vec<usize>>,counts:Vec<usize>,spacing:f32,bounds:Bounds}
+struct Template{levels:Vec<Vec<usize>>,counts:Vec<usize>,spacing:f32,bounds:Bounds,sectors:Vec<spatial_lod::Sector>}
 struct Batch{page:usize,band:u32,start:u32,len:u32,width:u32,seed:bool}
 struct Candidate{model:usize,translation:Vec3,rotation:Quat,scale:f32,lo:Vec3,hi:Vec3,near:f32,motion:[f32;4],visible:bool,sector_lo:Vec3,sector_hi:Vec3}
 /// One resident chunk with its stable planetary frame.
@@ -210,6 +211,7 @@ impl PointRenderer{
   let model_bytes=models.point_sources.iter().try_fold(0u64,|total,source|source.bytes().map(|n|total.saturating_add(n)))?;
   if model_bytes.saturating_add(SHADOW_BYTES)>budget{return Err("packed models exceed GPU budget; lower IGOR_DENSE_POINTS or IGOR_LIBRARY_DENSE_POINTS".into());}
   let procedural=models.point_procedural;
+  let spatial=procedural&&env("IGOR_FOREST_SPATIAL_LOD",0u32)!=0;
   let binding=u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
   let material_words=if procedural{bytemuck::cast_slice(&models.geometry.materials)}else{&[0u8;64]};
   let masks=if procedural{models.geometry.procedural_alpha_masks(env("IGOR_ALPHA_MASK_RES",512u32))}else{vec![u32::MAX;2]};
@@ -236,6 +238,7 @@ impl PointRenderer{
   for (id,source) in models.point_sources.iter().enumerate(){
    let mut levels=Vec::<Vec<usize>>::new();
    let mut bounds=Bounds::empty();
+   let mut sectors=BTreeMap::<spatial_lod::Cell,spatial_lod::Sector>::new();
    if procedural{
     let words=source.recipes();let bytes=words.len() as u64*4;
     if words.len()<=256||bytes>binding||static_bytes+bytes>budget{return Err("PROC4 per-model shared descriptors exceed GPU binding or budget".into());}
@@ -243,6 +246,7 @@ impl PointRenderer{
     static_bytes+=bytes;
    }
    let (spacing,counts)=source.upload(|level,pts,blocks,pal|{
+    let mut emit=|pts:&[u32],blocks:&[crate::dense_points::Block],runs:&[spatial_lod::Run]|->Result<(),Error>{
     let bytes=pts.len() as u64*4+blocks.len() as u64*32;
     if static_bytes+bytes>budget||pts.len() as u64*4>binding||blocks.len() as u64*32>binding{return Err("point pages exceed device binding or budget".into());}
     if !procedural&&colors.len()==id*256{colors.extend_from_slice(pal);}
@@ -257,15 +261,29 @@ impl PointRenderer{
     let index=if !dirs.is_empty()&&blocks.len()>=MIN_INDEX_BLOCKS{Some(DirectionalIndex::build_fine(blocks,&dirs))}else{None};
     index_bytes+=index.as_ref().map_or(0,DirectionalIndex::bytes);
     if blocks.len()>limits.max_compute_workgroups_per_dimension as usize{return Err("PROC4 page exceeds dispatch dimension".into());}
+    let page=pages.len();
+    for run in runs{
+     let sector=sectors.entry(run.cell).or_insert_with(spatial_lod::Sector::new);
+     sector.bounds.merge(run.bounds);
+     sector.levels[level].push(spatial_lod::Span{page,first:run.first,end:run.end,samples:run.samples});
+    }
     pages.push(Page{points:upload(d,"Igor XYZ8 palette8",bytemuck::cast_slice(pts)),blocks:upload(d,"Igor point blocks",bytemuck::cast_slice(blocks)),n:blocks.len() as u32,model:id,index});
     static_bytes+=bytes;Ok(())
+    };
+    if spatial&&level<spatial_lod::LEVELS{
+     let max_blocks=(limits.max_compute_workgroups_per_dimension as usize).min(16_384);
+     let max_words=(binding/4).min(8_388_608) as usize;
+     for p in spatial_lod::repack(pts,blocks,source.recipes(),max_blocks,max_words){emit(&p.words,&p.blocks,&p.runs)?;}
+    }else{emit(pts,blocks,&[])?;}
+    Ok(())
    })?;
    if prebuilt{
     // Retire one model's upload staging before allocating the next.
     let submission=q.submit([]);
     d.poll(wgpu::PollType::Wait{submission_index:Some(submission),timeout:None})?;
    }
-   templates.push(Template{levels,counts,spacing,bounds});
+   if spatial{eprintln!("Igor spatial LOD model {id}: {} sectors",sectors.len());}
+   templates.push(Template{levels,counts,spacing,bounds,sectors:sectors.into_values().collect()});
   }
   eprintln!("Igor forest PROC{}: {} models, {} pages, {:.1} MiB static",if procedural{4}else{0},templates.len(),pages.len(),static_bytes as f64/1048576.0);
   eprintln!("Igor IDX{index_mode}: {:.1} MiB CPU lookup tables",index_bytes as f64/1048576.0);
@@ -462,6 +480,7 @@ impl PointRenderer{
   visible_ids.sort_unstable_by(|&a,&b|candidates[a].near.total_cmp(&candidates[b].near));
   let mut work=PointWork{index_mode:self.index_mode,workers:planner_workers(),cull_ms,sample_budget:budget,radius:self.radius,smooth,..Default::default()};
   let mut plans=vec![None;candidates.len()];
+  let mut spatial_plans:Vec<Option<Vec<(usize,RangeSet)>>>=vec![None;candidates.len()];
   let mut load=0u64;
   for id in visible_ids{
    let t=&candidates[id];let m=&self.templates[t.model];
@@ -480,13 +499,48 @@ impl PointRenderer{
    if t.near>=horizon_start{stride=stride.max(horizon_stride);}
    else if t.near>=128.0{stride=stride.max(far_stride);}
    work.requested+=samples;
-   work.selected+=samples.div_ceil(u64::from(stride));
+   // Only the expensive near/high-detail trees use mixed sector LODs.
+   // Each recipe belongs to exactly one sector at every stored level.
+   if lod&&level<=3&&t.near<48.0&&!m.sectors.is_empty(){
+    let mut by_page=BTreeMap::<usize,Vec<(u32,u32)>>::new();
+    let mut selected=0u64;let mut blocks=0u64;
+    for sector in &m.sectors{
+     let c=(sector.bounds.lo+sector.bounds.hi)*0.5;
+     let e=(sector.bounds.hi-sector.bounds.lo)*0.5*t.scale;
+     let center=t.rotation*c*t.scale+t.translation;
+     let extent=(t.rotation*Vec3::X).abs()*e.x+(t.rotation*Vec3::Y).abs()*e.y+(t.rotation*Vec3::Z).abs()*e.z+Vec3::splat(wind_margin+0.002);
+     if center.dot(cam.forward)+extent.dot(cam.forward.abs())<=near_plane||index_planes.iter().any(|p|center.dot(*p)+extent.dot(p.abs())<0.0){continue;}
+     let near=(center.dot(cam.forward)-extent.dot(cam.forward.abs())).max(near_plane);
+     let distance=Vec3::ZERO.clamp(center-extent,center+extent).length();
+     let spacing=m.spacing*t.scale*focal/near;
+     let desired=if distance<=3.0{level}else{((step/spacing.max(0.000001)).log2().floor().max(0.0) as usize).max(level)};
+     let mut chosen=desired.min(spatial_lod::LEVELS-1).min(m.levels.len()-1);
+     while chosen>0&&sector.levels[chosen].is_empty(){chosen-=1;}
+     for span in &sector.levels[chosen]{
+      by_page.entry(span.page).or_default().push((span.first,span.end));
+      selected+=span.samples.div_ceil(u64::from(stride));blocks+=u64::from(span.end-span.first);
+     }
+    }
+    let mut ranges=Vec::new();
+    for (page,mut intervals) in by_page{
+     intervals.sort_unstable();
+     let mut merged:Vec<(u32,u32)>=Vec::new();
+     for (a,b) in intervals{
+      if let Some(last)=merged.last_mut().filter(|last|last.1==a){last.1=b;}else{merged.push((a,b));}
+     }
+     for part in merged.chunks(4){ranges.push((page,RangeSet::exact(part)));}
+    }
+    spatial_plans[id]=Some(ranges);
+    work.selected+=selected;load+=blocks;
+   }else{
+    work.selected+=samples.div_ceil(u64::from(stride));
+    load+=m.levels[level].iter().map(|&p|u64::from(self.pages[p].n)).sum::<u64>();
+   }
    self.submitted[t.model]+=1;
    let band=if t.near<16.0{0}else if t.near<48.0{1}else if t.near<128.0{2}else{3};
    stats.levels[if level==0{0}else if level<=3{1}else{2}]+=1;
    work.lods[level.min(31)]+=1;
    plans[id]=Some((level,stride,band));
-   load+=m.levels[level].iter().map(|&p|u64::from(self.pages[p].n)).sum::<u64>();
   }
   // V4 switches seed traversal using the pre-index block count of the chosen LODs.
   let seed_on=env("IGOR_SEED_ON_BLOCKS",500_000u64).max(1);
@@ -507,6 +561,18 @@ impl PointRenderer{
     Job{origin_scale:t.translation.extend(t.scale).to_array(),lo:t.lo.to_array(),_pad0:0,hi:t.hi.to_array(),n,_pad1:0,stride,band,pad:id as u32|((t.model as u32)<<16),wind:t.motion,rotation:t.rotation.to_array(),range_starts,range_ends,sector_lo:t.sector_lo.extend(0.0).to_array(),sector_hi:t.sector_hi.extend(0.0).to_array()}
    };
    if let Some((level,stride,band))=plans[id]{
+    if let Some(spatial)=&spatial_plans[id]{
+     let seed_dir=if seed_mode&&!dirs.is_empty(){Some(directional_index::nearest_direction(t.rotation.conjugate()*(-cam.forward),dirs))}else{None};
+     for &(page,ranges) in spatial{
+      let pg=&pages[page];work.baseline+=u64::from(ranges.packed().2);
+      let (seed,rest)=match (&pg.index,seed_dir){(Some(index),Some(dir))=>index.split_seed(ranges,dir),_=>(RangeSet::EMPTY,ranges)};
+      for (is_seed,ranges) in [(true,seed),(false,rest)]{
+       let j=job(ranges,band,stride);if j.n==0{continue;}
+       work.kept+=u64::from(j.n);if is_seed{work.seed_blocks+=u64::from(j.n);}
+       groups.entry((page,band,is_seed)).or_default().push(j);
+      }
+     }
+    }else{
     let indexed=m.levels[level].iter().any(|&p|pages[p].index.is_some());
     let local=if indexed{directional_index::local_planes(t.translation,t.rotation,t.scale,[Vec3::ZERO;4],index_planes,t.motion,dirs)}else{None};
     let seed_dir=if indexed&&seed_mode{Some(directional_index::nearest_direction(t.rotation.conjugate()*(-cam.forward),dirs))}else{None};
@@ -519,6 +585,7 @@ impl PointRenderer{
       work.kept+=u64::from(j.n);if is_seed{work.seed_blocks+=u64::from(j.n);}
       groups.entry((page,band,is_seed)).or_default().push(j);
      }
+    }
     }
    }
    if shadow_on{

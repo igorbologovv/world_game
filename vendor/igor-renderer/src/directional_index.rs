@@ -18,6 +18,11 @@ use glam::{Vec3,Quat};
  impl RangeSet{
      pub(super) const EMPTY:Self=Self{items:[(0,0);MAX_RANGES],len:0};
      pub(super) fn single(a:u32,b:u32)->Self{let mut s=Self::EMPTY;s.push(a,b);s}
+     // Spatial LOD ranges must never fill a gap belonging to another LOD.
+     pub(super) fn exact(items:&[(u32,u32)])->Self{
+         assert!(items.len()<=MAX_RANGES);
+         let mut s=Self::EMPTY;for &(a,b) in items{s.push(a,b);}s
+     }
      fn push(&mut self,a:u32,b:u32){
          if a>=b{return;}
          if self.len>0&&a<=self.items[self.len-1].1{
