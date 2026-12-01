@@ -28,7 +28,8 @@ pub(super) fn install(app: &mut App) {
     app.add_plugins(MaterialPlugin::<CloudMaterial>::default())
         .init_resource::<CloudMode>()
         .add_systems(Startup, spawn.after(WorldReady))
-        .add_systems(Update, select_renderer);
+        .add_systems(Update, select_renderer)
+        .add_systems(PostUpdate, sync_legacy_sun);
     if std::env::var("COLIBRI_CLOUDS").as_deref() == Ok("1") {
         app.insert_resource(CloudMode::Colibri);
     }
@@ -36,12 +37,38 @@ pub(super) fn install(app: &mut App) {
 }
 
 #[derive(Default, Resource, Clone, Copy, PartialEq, Eq)]
-enum CloudMode {
+/// Selected cloud renderer; Colibri may still use its whole-frame overflow fallback.
+pub enum CloudMode {
     #[default]
+    /// Original full volumetric renderer with atmospheric scattering.
     Volumetric,
+    /// Experimental Colibri point renderer.
     Colibri,
+    /// Older proxy-sphere cloud renderer, not the volumetric reference.
     Legacy,
+    /// No clouds.
     Clear,
+}
+
+impl CloudMode {
+    /// Human-readable label for the gameplay diagnostics.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Volumetric => "VOLUMETRIC / ray march",
+            Self::Colibri => "COLIBRI / points (auto fallback)",
+            Self::Legacy => "LEGACY / proxy shell",
+            Self::Clear => "OFF",
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            Self::Volumetric => Self::Colibri,
+            Self::Colibri => Self::Legacy,
+            Self::Legacy => Self::Clear,
+            Self::Clear => Self::Volumetric,
+        }
+    }
 }
 
 #[derive(Component)]
@@ -62,12 +89,9 @@ fn select_renderer(
     mut proxy: Query<&mut Visibility, With<LegacyProxy>>,
 ) {
     if keyboard.is_some_and(|keys| keys.just_pressed(KeyCode::F6)) {
-        *mode = match *mode {
-            CloudMode::Volumetric => CloudMode::Colibri,
-            CloudMode::Colibri => CloudMode::Legacy,
-            CloudMode::Legacy => CloudMode::Clear,
-            CloudMode::Clear => CloudMode::Volumetric,
-        };
+        *mode = mode.next();
+    }
+    if mode.is_changed() {
         info!(
             "Planetary clouds (F6): {}",
             match *mode {
@@ -77,8 +101,6 @@ fn select_renderer(
                 CloudMode::Clear => "clear",
             }
         );
-    }
-    if mode.is_changed() {
         if let Ok(mut visibility) = proxy.single_mut() {
             *visibility = if *mode == CloudMode::Legacy {
                 Visibility::Inherited
@@ -99,6 +121,33 @@ struct CloudMaterial {
     #[texture(3, dimension = "cube")]
     #[sampler(4)]
     weather: Handle<Image>,
+    // Explicit primary star: the first extracted directional light is not
+    // necessarily the Sun when the planet also has two moon lights.
+    #[uniform(5)]
+    sun_direction: Vec4,
+    #[uniform(6)]
+    solar_illuminance: Vec4,
+}
+
+fn sync_legacy_sun(
+    mode: Res<CloudMode>,
+    sun: Query<(&DirectionalLight, &Transform), With<super::celestial::PrimarySun>>,
+    proxy: Query<&MeshMaterial3d<CloudMaterial>, With<LegacyProxy>>,
+    mut materials: ResMut<Assets<CloudMaterial>>,
+) {
+    if *mode != CloudMode::Legacy { return; }
+    let (Ok((light, transform)), Ok(handle)) = (sun.single(), proxy.single()) else {
+        return;
+    };
+    let direction = transform.back().as_vec3().extend(0.0);
+    let illuminance = (light.color.to_linear().to_vec3() * light.illuminance).extend(0.0);
+    if materials.get(&handle.0).is_some_and(|m| m.sun_direction == direction && m.solar_illuminance == illuminance) {
+        return;
+    }
+    if let Some(material) = materials.get_mut(&handle.0) {
+        material.sun_direction = direction;
+        material.solar_illuminance = illuminance;
+    }
 }
 
 impl Material for CloudMaterial {
@@ -159,8 +208,28 @@ fn spawn(
                 radii: Vec4::new(radius, radius + BASE, radius + TOP, 0.0),
                 billows: images.add(fields::billows()),
                 weather,
+                sun_direction: Vec3::Y.extend(0.0),
+                solar_illuminance: Vec4::ZERO,
             })),
             NotShadowCaster,
         ));
     });
+}
+
+#[cfg(test)]
+mod mode_tests {
+    use super::*;
+
+    #[test]
+    fn mode_cycle_and_labels_are_unambiguous() {
+        let modes = [CloudMode::Volumetric, CloudMode::Colibri, CloudMode::Legacy, CloudMode::Clear];
+        let labels = ["VOLUMETRIC / ray march", "COLIBRI / points (auto fallback)", "LEGACY / proxy shell", "OFF"];
+        let mut mode = CloudMode::default();
+        for (expected, label) in modes.into_iter().zip(labels) {
+            assert!(mode == expected);
+            assert_eq!(mode.label(), label);
+            mode = mode.next();
+        }
+        assert!(mode == CloudMode::Volumetric);
+    }
 }
