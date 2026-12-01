@@ -193,6 +193,7 @@ fn deform_wind(rest:vec3<f32>,point_word:u32,job:Job)->vec3<f32>{
 var<workgroup> chosen:Block;
 var<workgroup> local_block:Block;
 var<workgroup> active_block:u32;
+var<workgroup> camera_density:u32;
 var<workgroup> depth_winner:atomic<u32>;
 // Each workgroup covers a dense block of up to 512 samples. A compact
 // segment table maps sample IDs to neighboring surface recipes.
@@ -267,7 +268,7 @@ fn detailed_rgb(d:u32,b:vec2<f32>)->vec3<f32>{
  return pow(clamp(color.rgb*bitcast<f32>(recipe_word(d+20u)),vec3<f32>(0.0),vec3<f32>(1.0)),vec3<f32>(1.0/2.2));
 }
 struct LocalSample{pos:vec3<f32>,word:u32,rgb:vec3<f32>,valid:bool,descriptor:u32,bary:vec2<f32>}
-fn local_sample(b:Block,j:u32,check_mask:bool)->LocalSample{
+fn local_sample(b:Block,j:u32,check_mask:bool,layer:u32)->LocalSample{
  if p.lighting.w>0.5{
   // The common one-segment case needs no search. Binary search bounds
   // lookup to nine iterations even for a block of tiny sampling domains.
@@ -281,7 +282,9 @@ fn local_sample(b:Block,j:u32,check_mask:bool)->LocalSample{
   }
   let seg=recipe_segments[lo];
   var first=0u;if lo>0u{first=recipe_segments[lo-1u].z;}
-  let id=seg.y+j-first;
+  // Preserve all original samples in layer zero. Higher layers use disjoint
+  // sequence windows for the normal 60M-point model configuration.
+  let id=seg.y+j-first+layer*0x10123457u;
   let d=seg.x;
   let a=bitcast<vec3<f32>>(vec3<u32>(header_word(d,lo,0u),header_word(d,lo,1u),header_word(d,lo,2u)));
   let e1=bitcast<vec3<f32>>(vec3<u32>(header_word(d,lo,3u),header_word(d,lo,4u),header_word(d,lo,5u)));
@@ -345,7 +348,7 @@ fn shadow_paint(@builtin(workgroup_id) g:vec3<u32>,@builtin(local_invocation_ind
  let n=local_block.count&0x7fffffffu;
  let early_z=p.viewport.w>0.5&&p.lighting.w>2.5;
  for(var j=lane;j<n;j+=128u){
-  let sample_point=local_sample(local_block,j,!early_z);if !sample_point.valid{continue;}let pt=sample_point.word;
+  let sample_point=local_sample(local_block,j,!early_z,0u);if !sample_point.valid{continue;}let pt=sample_point.word;
   let rest=world_point(sample_point.pos,job);
   let s=sun_projection(deform_wind(rest,pt,job),job.band);
   if any(s.xy<vec2<f32>(0.0))||any(s.xy>=vec2<f32>(1.0))||s.z<=0.0{continue;}
@@ -360,6 +363,28 @@ fn shadow_paint(@builtin(workgroup_id) g:vec3<u32>,@builtin(local_invocation_ind
   }
   atomicMin(&sun_depth[at],key);
  }
+}
+// Expand only nearby procedural blocks, and only when their projected
+// footprint suggests insufficient samples. Never change the sample radius.
+fn near_density(b:Block,job:Job)->u32{
+ let cap=max(1u,u32(p.atmosphere.y)>>2u);
+ if cap<=1u||p.lighting.w<3.5||job.band!=0u||job.stride!=1u||b.count==0u{return 1u;}
+ let distance=length(clamp(vec3<f32>(0.0),b.lo,b.hi));
+ if distance>=3.0{return 1u;}
+ let limit=min(cap,u32(ceil(1.0+f32(cap-1u)*clamp((3.0-distance)/2.0,0.0,1.0))));
+ var lo=vec2<f32>(1e30);var hi=vec2<f32>(-1e30);
+ for(var k=0u;k<8u;k++){
+  let q=vec3<f32>(select(b.lo.x,b.hi.x,(k&1u)!=0u),select(b.lo.y,b.hi.y,(k&2u)!=0u),select(b.lo.z,b.hi.z,(k&4u)!=0u));
+  let z=dot(q,p.forward.xyz);
+  // A near-plane crossing can cover a large part of the screen.
+  if z<=p.eye_near.w{return limit;}
+  let xy=projected_pixel(q,z);
+  lo=min(lo,xy);hi=max(hi,xy);
+ }
+ let upper=vec2<f32>(padded());
+ let extent=max(vec2<f32>(0.0),clamp(hi,vec2<f32>(0.0),upper)-clamp(lo,vec2<f32>(0.0),upper));
+ let wanted=2.0*extent.x*extent.y/f32(b.count);
+ return u32(clamp(ceil(wanted),1.0,f32(limit)));
 }
 fn paint(g:vec3<u32>,lane:u32,color_pass:bool,band:u32){
  let job=jobs[p.flags.x+g.y];
@@ -384,8 +409,12 @@ fn paint(g:vec3<u32>,lane:u32,color_pass:bool,band:u32){
    if !color_pass{atomicAdd(&pixels[count()*2u+2u],1u);atomicAdd(&pixels[count()*2u+3u],(b.count+job.stride-1u)/job.stride);}
    active_block=0u;
   }
-  if active_block!=0u&&!color_pass{
-   atomicAdd(&pixels[count()*2u],1u);atomicAdd(&pixels[count()*2u+1u],(b.count+job.stride-1u)/job.stride);
+  camera_density=1u;
+  if active_block!=0u{
+   camera_density=near_density(swept,job);
+   if !color_pass{
+    atomicAdd(&pixels[count()*2u],1u);atomicAdd(&pixels[count()*2u+1u],(b.count+job.stride-1u)/job.stride*camera_density);
+   }
   }
  }
  workgroupBarrier();
@@ -393,8 +422,10 @@ fn paint(g:vec3<u32>,lane:u32,color_pass:bool,band:u32){
  if p.lighting.w>0.5{load_recipe_segments(local_block,lane);workgroupBarrier();}
  let early_z=p.viewport.w>0.5&&p.lighting.w>2.5&&!color_pass&&job.band==3u;
  var won=false;
- for(var j=lane*job.stride;j<chosen.count;j+=128u*job.stride){
-  let sample_point=local_sample(local_block,j,!color_pass&&!early_z);if !sample_point.valid{continue;}let pt=sample_point.word;
+ for(var i=lane*job.stride;i<chosen.count*camera_density;i+=128u*job.stride){
+  var j=i;var layer=0u;
+  if i>=chosen.count{j=i%chosen.count;layer=i/chosen.count;}
+  let sample_point=local_sample(local_block,j,!color_pass&&!early_z,layer);if !sample_point.valid{continue;}let pt=sample_point.word;
   let local_pos=sample_point.pos;
   let rest=world_point(local_pos,job);
   let relative=deform_wind(rest,pt,job);
