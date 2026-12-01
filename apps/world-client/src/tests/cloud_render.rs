@@ -125,7 +125,7 @@ fn cloud_altitude_sweep() {
             render_frame(&mut app);
         }
         assert_cloud_pipelines(&app, true);
-        for mode in ["volumetric", "colibri", "legacy", "clear"] {
+        for mode in ["volumetric", "legacy", "clear"] {
             let mut times = std::collections::BTreeMap::new();
             for _ in 0..10 {
                 render_frame(&mut app);
@@ -175,10 +175,6 @@ fn cloud_altitude_sweep() {
                 mode == "volumetric",
                 "{name} {mode}: expected GPU timestamp availability to match the renderer"
             );
-            if mode == "colibri" {
-                assert!(times.contains_key("render/colibri_cloud_prepare/elapsed_gpu"), "point prepare did not execute");
-                assert!(times.contains_key("render/colibri_cloud_resolve/elapsed_gpu"), "point resolve did not execute");
-            }
             for (path, mut samples) in times {
                 samples.sort_by(f64::total_cmp);
                 println!("{name} {mode} {path} {:.3} ms", samples[samples.len() / 2]);

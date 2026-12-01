@@ -1,6 +1,6 @@
 import bevy_pbr::render::forward_io::{Vertex, decompress_vertex};
 import bevy_pbr::render::mesh_functions::get_world_from_local;
-import bevy_pbr::render::mesh_view_bindings::{globals, view};
+import bevy_pbr::render::mesh_view_bindings::{globals, lights, view};
 import bevy_pbr::render::view_transformations::{frag_coord_to_ndc, position_world_to_clip};
 @if(ATMOSPHERE)
 import bevy_pbr::render::mesh_view_bindings::atmosphere;
@@ -12,8 +12,6 @@ import bevy_pbr::render::pbr_lighting::sample_transmittance_lut;
 @group(constants::MATERIAL_BIND_GROUP) @binding(2) var billow_sampler: sampler;
 @group(constants::MATERIAL_BIND_GROUP) @binding(3) var weather_map: texture_cube<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(4) var weather_sampler: sampler;
-@group(constants::MATERIAL_BIND_GROUP) @binding(5) var<uniform> primary_sun: vec4<f32>;
-@group(constants::MATERIAL_BIND_GROUP) @binding(6) var<uniform> solar_illuminance: vec4<f32>;
 
 const WEATHER_TEXEL: f32 = 17000.0;
 const LOWER_DEPTH: f32 = 3200.0;
@@ -98,13 +96,12 @@ fn upper_cloud(p: vec3<f32>, elevation: f32, cover: f32, footprint: f32) -> f32 
 // The stable product also retains the near intersection at cloud altitude.
 fn sphere_span(eye: vec3<f32>, ray: vec3<f32>, radius: f32) -> vec2<f32> {
     let b = dot(eye, ray);
-    let impact = length(cross(eye, ray));
-    if impact >= radius {
+    let perpendicular = eye - b * ray;
+    let discriminant = radius * radius - dot(perpendicular, perpendicular);
+    if discriminant <= 0.0 {
         return vec2<f32>(0.0);
     }
-    let root = sqrt((radius - impact) * (radius + impact));
-    let q = -b - select(-root, root, b >= 0.0);
-    if abs(q) < 0.001 { return vec2<f32>(0.0); }
+    let q = -b - select(-1.0, 1.0, b >= 0.0) * sqrt(discriminant);
     let eye_radius = length(eye);
     let other = (eye_radius - radius) * (eye_radius + radius) / q;
     return vec2<f32>(min(q, other), max(q, other));
@@ -322,8 +319,13 @@ fn fragment(input: CloudVertex) -> CloudFragment {
         limit,
     );
 
-    let sun = normalize(primary_sun.xyz);
-    let sunlight = 0.108 * solar_illuminance.rgb * view.exposure;
+    var sun = normalize(eye);
+    var sunlight = vec3<f32>(0.0);
+    if lights.n_directional_lights > 0u {
+        let light = lights.directional_lights[0];
+        sun = light.direction_to_light;
+        sunlight = 0.108 * light.color.rgb * view.exposure;
+    }
     let phase = 0.91 + 0.57 * pow(saturate(dot(direction, sun)), 6.0);
     let ray = CloudRay(
         eye, direction, cone, length(eye), sun, sunlight, phase,

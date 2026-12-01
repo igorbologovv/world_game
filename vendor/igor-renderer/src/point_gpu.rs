@@ -110,7 +110,7 @@ fn pixel_bytes(w:u32,h:u32,r:u32)->u64{
  w*h*8+16+4*(w.div_ceil(4)*h.div_ceil(4)+w.div_ceil(16)*h.div_ceil(16))
 }
 struct ShadowCache{eye:DVec3,rotation:DQuat,centers:[Vec3;2],sun:Vec3,scene:u64,time:f32,age:u32}
-struct Targets{width:u32,height:u32,radius:u32,job_capacity:u64,uniform_capacity:u64,mark_capacity:u64,pixels:wgpu::Buffer,jobs:wgpu::Buffer,uniform:wgpu::Buffer,binds:Vec<wgpu::BindGroup>,fused_keys:Option<wgpu::Buffer>,fused_binds:Vec<wgpu::BindGroup>,present:wgpu::BindGroup,image:wgpu::TextureView,depth:wgpu::TextureView}
+struct Targets{width:u32,height:u32,radius:u32,job_capacity:u64,uniform_capacity:u64,mark_capacity:u64,pixels:wgpu::Buffer,jobs:wgpu::Buffer,uniform:wgpu::Buffer,binds:Vec<wgpu::BindGroup>,fused_keys:Option<wgpu::Buffer>,fused_binds:Vec<wgpu::BindGroup>,present:wgpu::BindGroup}
 /// CPU-side submission counters; GPU culling can reject more blocks.
 #[derive(Clone,Copy,Debug,Default)]
 pub struct PointWork {
@@ -357,27 +357,19 @@ impl PointRenderer{
   let r=self.radius;
   if self.targets.as_ref().is_some_and(|t|t.width==w&&t.height==h&&t.radius==r&&t.job_capacity>=jobs&&t.uniform_capacity>=uniforms&&t.mark_capacity>=mark_bytes){return Ok(());}
   let min_job=if self.packed_jobs{size_of::<bit_packed::PackedJob>()}else{size_of::<Job>()};
-  let previous=self.targets.as_ref();
-  let same_view=previous.filter(|t|t.width==w&&t.height==h&&t.radius==r);
-  // Keep the high-water capacities on day/night transitions.
-  let jb=jobs.max(min_job as u64).max(previous.map_or(0,|t|t.job_capacity)).next_power_of_two();
-  let ub=uniforms.max(self.stride).max(previous.map_or(0,|t|t.uniform_capacity)).next_power_of_two();
-  let marks=mark_bytes.max(same_view.map_or(0,|t|t.mark_capacity));
-  let mark_capacity=if marks==0{0}else{marks.next_power_of_two()};
+  let jb=jobs.max(min_job as u64).next_power_of_two();let ub=uniforms.max(self.stride).next_power_of_two();
+  let mark_capacity=if mark_bytes==0{0}else{mark_bytes.next_power_of_two()};
   let centers=u64::from(w+2*r)*u64::from(h+2*r);
   let normal_bytes=if self.stable_normals{centers*4}else{0};
   let pb=pixel_bytes(w,h,r)+normal_bytes+mark_capacity;
   let fused_bytes=if self.fused{centers*if self.stable_normals{16}else{8}}else{0};
   if pb.max(jb).max(fused_bytes)>d.limits().max_storage_buffer_binding_size as u64||ub>d.limits().max_buffer_size||self.static_bytes+jb+ub+pb+fused_bytes+u64::from(w)*u64::from(h)*8>self.budget{return Err("point frame buffers exceed device or GPU budget".into());}
-  let jobs=previous.filter(|t|t.job_capacity>=jb).map_or_else(||buf(d,"Igor frame point jobs",jb,wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_DST),|t|t.jobs.clone());
-  let uniform=previous.filter(|t|t.uniform_capacity>=ub).map_or_else(||buf(d,"Igor point parameters",ub,wgpu::BufferUsages::UNIFORM|wgpu::BufferUsages::COPY_DST),|t|t.uniform.clone());
-  let pixels=same_view.filter(|t|t.mark_capacity>=mark_capacity).map_or_else(||buf(d,"Igor point depth owner Hi-Z",pb,wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_DST),|t|t.pixels.clone());
-  let fused_keys=if self.fused{Some(same_view.and_then(|t|t.fused_keys.clone()).unwrap_or_else(||buf(d,"Igor packed 64-bit winners",fused_bytes,wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_DST)))}else{None};
-  let image=same_view.map_or_else(||tex(d,w,h,wgpu::TextureFormat::Rgba8Unorm),|t|t.image.clone());
-  let depth=same_view.map_or_else(||tex(d,w,h,wgpu::TextureFormat::R32Float),|t|t.depth.clone());
-  if env("IGOR_SHADOW_STATS",0u32)!=0{
-   eprintln!("Igor buffer growth: jobs={} -> {} uniforms={} -> {} marks={} -> {} screen_reused={}",previous.map_or(0,|t|t.job_capacity),jb,previous.map_or(0,|t|t.uniform_capacity),ub,same_view.map_or(0,|t|t.mark_capacity),mark_capacity,same_view.is_some());
-  }
+  let jobs=buf(d,"Igor frame point jobs",jb,wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_DST);
+  let uniform=buf(d,"Igor point parameters",ub,wgpu::BufferUsages::UNIFORM|wgpu::BufferUsages::COPY_DST);
+  let pixels=buf(d,"Igor point depth owner Hi-Z",pb,wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_DST);
+  let fused_keys=self.fused.then(||buf(d,"Igor packed 64-bit winners",fused_bytes,wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_DST));
+  let image=tex(d,w,h,wgpu::TextureFormat::Rgba8Unorm);
+  let depth=tex(d,w,h,wgpu::TextureFormat::R32Float);
   let uniform_binding=||wgpu::BindingResource::Buffer(wgpu::BufferBinding{buffer:&uniform,offset:0,size:wgpu::BufferSize::new(size_of::<Params>() as u64)});
   let make_binds=|light_or_keys:&wgpu::Buffer|self.pages.iter().map(|page|d.create_bind_group(&wgpu::BindGroupDescriptor{label:None,layout:&self.layout,entries:&[
    wgpu::BindGroupEntry{binding:0,resource:uniform_binding()},
@@ -401,7 +393,7 @@ impl PointRenderer{
    wgpu::BindGroupEntry{binding:1,resource:wgpu::BindingResource::TextureView(&depth)},
    wgpu::BindGroupEntry{binding:2,resource:uniform_binding()},
   ]});
-  self.targets=Some(Targets{width:w,height:h,radius:r,job_capacity:jb,uniform_capacity:ub,mark_capacity,pixels,jobs,uniform,binds,fused_keys,fused_binds,present,image,depth});
+  self.targets=Some(Targets{width:w,height:h,radius:r,job_capacity:jb,uniform_capacity:ub,mark_capacity,pixels,jobs,uniform,binds,fused_keys,fused_binds,present});
   Ok(())
  }
  fn pipeline(&mut self,d:&wgpu::Device,key:PipelineKey){
@@ -451,42 +443,6 @@ impl PointRenderer{
   let shadow_center=cam.forward*24.0;
   let chunk_shadow_center=eye_in_chunk+shadow_center;
   let centers=spans.map(|span|{let texel=span/SHADOW_RES as f32;shadow_center+sun_r*((chunk_shadow_center.dot(sun_r)/texel).round()*texel-chunk_shadow_center.dot(sun_r))+sun_u*((chunk_shadow_center.dot(sun_u)/texel).round()*texel-chunk_shadow_center.dot(sun_u))});
-  // Shadow-only quality adapts to grazing sun, not camera visibility.
-  let adaptive_shadows=env("IGOR_SHADOW_ADAPTIVE",1u32)!=0;
-  let low_sun=if adaptive_shadows{1.0-((sun.y-0.03)/0.22).clamp(0.0,1.0)}else{0.0};
-  let shadow_strength=if shadow_on{
-   if adaptive_shadows{let x=((sun.y-0.03)/0.07).clamp(0.0,1.0);x*x*(3.0-2.0*x)}else{1.0}
-  }else{0.0};
-  // A short temporal reuse window, invalidated on stream or reference-frame
-  // changes. Rebase cached light-space origins into the current eye frame.
-  let cache_frames=env("IGOR_FOREST_SHADOW_CACHE",if low_sun>0.0{2u32}else{0u32}).min(3);
-  let mut scene_hash=std::collections::hash_map::DefaultHasher::new();
-  if cache_frames>0{
-   use std::hash::Hasher;
-   for region in regions{
-    scene_hash.write_usize(region.region as *const Region as usize);
-    scene_hash.write_usize(region.region.placed.len());
-    for x in region.anchor.iter().chain(region.rotation.iter()){scene_hash.write_u64(x.to_bits());}
-   }
-  }
-  let scene=std::hash::Hasher::finish(&scene_hash);
-  let mut reused=false;
-  let mut map_centers=centers;
-  let mut map_sun=sun;
-  if cache_frames>0&&shadow_on{
-   if let Some(old)=self.shadow_cache.as_mut(){
-    let delta=(ref_from_world*(old.eye-eye)).as_vec3();
-    let rebased=old.centers.map(|c|c+delta);
-    if old.scene==scene&&old.rotation==ref_from_world&&old.age<cache_frames
-     &&time>=old.time&&time-old.time<=0.10&&old.sun.dot(sun)>0.999999
-     &&delta.length_squared()<=0.25
-     &&(0..2).all(|k|rebased[k].distance_squared(centers[k])<=0.25){
-      map_centers=rebased;map_sun=old.sun;old.age+=1;reused=true;
-    }
-   }
-  }
-  // Cache hits need neither new shadow-only candidates nor shadow jobs.
-  let build_shadows=shadow_on&&!reused;
   let cull_start=std::time::Instant::now();
   let frustum_planes=|pad:f32|{
    let sx=w as f32*0.5+pad;
@@ -519,7 +475,7 @@ impl PointRenderer{
    let region_extent=(source.region.bounds.hi-source.region.bounds.lo)*0.5;
    let region_extent=(rot*Vec3::X).abs()*region_extent.x+(rot*Vec3::Y).abs()*region_extent.y+(rot*Vec3::Z).abs()*region_extent.z+Vec3::splat(wind_margin+0.002);
    let region_visible=region_center.dot(cam.forward)+region_extent.dot(cam.forward.abs())>near_plane&&planes.iter().all(|p|region_center.dot(*p)+region_extent.dot(p.abs())>=0.0);
-   let region_shadow=build_shadows&&(0..2).any(|k|{let delta=region_center-centers[k];delta.dot(sun_r).abs()<=spans[k]*0.5+region_extent.dot(sun_r.abs())&&delta.dot(sun_u).abs()<=spans[k]*0.5+region_extent.dot(sun_u.abs())});
+   let region_shadow=shadow_on&&(0..2).any(|k|{let delta=region_center-centers[k];delta.dot(sun_r).abs()<=spans[k]*0.5+region_extent.dot(sun_r.abs())&&delta.dot(sun_u).abs()<=spans[k]*0.5+region_extent.dot(sun_u.abs())});
    if !region_visible&&!region_shadow{continue;}
    for tree in &source.region.placed[start..end]{
     let model=source.region.models[tree.model];
@@ -534,7 +490,7 @@ impl PointRenderer{
     let near=(center.dot(cam.forward)-extent.dot(cam.forward.abs())).max(near_plane);
     if Vec3::ZERO.clamp(lo-Vec3::splat(wind_margin),hi+Vec3::splat(wind_margin)).length_squared()>cam.forest_band[1]*cam.forest_band[1]{continue;}
     let visible=center.dot(cam.forward)+expanded.dot(cam.forward.abs())>near_plane&&planes.iter().all(|p|center.dot(*p)+expanded.dot(p.abs())>=0.0);
-    let shadow_candidate=build_shadows&&(0..2).any(|k|{let delta=center-centers[k];delta.dot(sun_r).abs()<=spans[k]*0.5+expanded.dot(sun_r.abs())&&delta.dot(sun_u).abs()<=spans[k]*0.5+expanded.dot(sun_u.abs())});
+    let shadow_candidate=shadow_on&&(0..2).any(|k|{let delta=center-centers[k];delta.dot(sun_r).abs()<=spans[k]*0.5+expanded.dot(sun_r.abs())&&delta.dot(sun_u).abs()<=spans[k]*0.5+expanded.dot(sun_u.abs())});
     if !visible&&!shadow_candidate{continue;}
     let phase_pos=world_anchor+world_rot*DVec3::from(((tree.bounds.lo+tree.bounds.hi)*0.5).to_array().map(f64::from));
     let along=(phase_pos.dot(DVec3::new(0.73,0.17,0.66))*0.075).rem_euclid(std::f64::consts::TAU) as f32;
@@ -687,16 +643,13 @@ impl PointRenderer{
     }
     }
    }
-   if build_shadows{
+   if shadow_on{
     let center=(t.lo+t.hi)*0.5;let extent=(t.hi-t.lo)*0.5+Vec3::splat(0.001+wind_margin);
     for k in 0..2{
      let delta=center-centers[k];
      if delta.dot(sun_r).abs()>spans[k]*0.5+extent.dot(sun_r.abs())||delta.dot(sun_u).abs()>spans[k]*0.5+extent.dot(sun_u.abs()){continue;}
      let texel=spans[k]/SHADOW_RES as f32;
-     let distance=Vec3::ZERO.clamp(t.lo,t.hi).length();
-     let far_weight=((distance-24.0)/120.0).clamp(0.0,1.0);
-     let extra=low_sun*(if k==0{1.0+far_weight}else{2.0+far_weight});
-     let level=(((texel*shadow_step/(m.spacing*t.scale).max(0.000001)).log2()+extra).floor().max(0.0) as usize).min(m.levels.len()-1);
+     let level=((texel*shadow_step/(m.spacing*t.scale).max(0.000001)).log2().floor().max(0.0) as usize).min(m.levels.len()-1);
      work.shadow_samples+=m.counts[level] as u64;
      let edge=spans[k]*0.5+texel;
      let indexed=shadow_index&&m.levels[level].iter().any(|&p|pages[p].index.is_some());
@@ -782,6 +735,34 @@ impl PointRenderer{
   self.ensure_targets(d,w,h,job_bytes.len() as u64,self.stride*(n+1) as u64,mark_bytes)?;
   self.pipeline(d,key);
   let target=self.targets.as_ref().unwrap();
+  // A short temporal reuse window, invalidated on stream or reference-frame
+  // changes. Rebase cached light-space origins into the current eye frame.
+  let cache_frames=env("IGOR_FOREST_SHADOW_CACHE",0u32).min(3);
+  let mut scene_hash=std::collections::hash_map::DefaultHasher::new();
+  if cache_frames>0{
+   use std::hash::Hasher;
+   for region in regions{
+    scene_hash.write_usize(region.region as *const Region as usize);
+    scene_hash.write_usize(region.region.placed.len());
+    for x in region.anchor.iter().chain(region.rotation.iter()){scene_hash.write_u64(x.to_bits());}
+   }
+  }
+  let scene=std::hash::Hasher::finish(&scene_hash);
+  let mut reused=false;
+  let mut map_centers=centers;
+  let mut map_sun=sun;
+  if cache_frames>0&&shadow_on&&work.shadow_kept>0{
+   if let Some(old)=self.shadow_cache.as_mut(){
+    let delta=(ref_from_world*(old.eye-eye)).as_vec3();
+    let rebased=old.centers.map(|c|c+delta);
+    if old.scene==scene&&old.rotation==ref_from_world&&old.age<cache_frames
+     &&time>=old.time&&time-old.time<=0.10&&old.sun.dot(sun)>0.999999
+     &&delta.length_squared()<=0.25
+     &&(0..2).all(|k|rebased[k].distance_squared(centers[k])<=0.25){
+      map_centers=rebased;map_sun=old.sun;old.age+=1;reused=true;
+    }
+   }
+  }
   if !reused{
    self.shadow_cache=if cache_frames>0&&shadow_on&&work.shadow_kept>0{
     Some(ShadowCache{eye,rotation:ref_from_world,centers,sun,scene,time,age:0})
@@ -793,7 +774,7 @@ impl PointRenderer{
    screen:[w as f32,h as f32,focal,env("IGOR_SMOOTH_STRENGTH",0.85f32).clamp(0.0,1.0)],
    flags:[0,0,self.radius,env("IGOR_SHELL_REACH",0u32).min(16)],
    wind:[wind_dir.x,wind_dir.z,if native_view(){ref_anchor.length() as f32}else{0.0},env("IGOR_FOG_DENSITY",0.0018f32).clamp(0.0,0.03)],
-   sun:map_sun.extend(shadow_strength).to_array(),shadow0:map_centers[0].extend(spans[0]).to_array(),shadow1:map_centers[1].extend(spans[1]).to_array(),
+   sun:map_sun.extend(shadow_on as u32 as f32).to_array(),shadow0:map_centers[0].extend(spans[0]).to_array(),shadow1:map_centers[1].extend(spans[1]).to_array(),
    lighting:[lighting as u32 as f32,ao as u32 as f32,mark_owner as u32 as f32,if self.procedural{4.0}else{0.0}],
    atmosphere:[cam.exposure_scale,(u32::from(hierarchy)| (u32::from(shared)<<1) | (near_density<<2) | (far_smooth<<6) | (small_headers<<7) | (live_z<<8) | (shadow_basis<<9) | (u32::from(self.stable_normals)<<10)) as f32,pixel_offset[0],pixel_offset[1]],
    viewport:[view.viewport_origin[0] as f32,view.viewport_origin[1] as f32,env("IGOR_FOREST_HIZ_REFINE",1u32).min(1) as f32,env("IGOR_FOREST_EARLY_Z",1u32).min(1) as f32],
@@ -837,7 +818,7 @@ impl PointRenderer{
    let normal_bytes=if self.stable_normals{u64::from(w+2*self.radius)*u64::from(h+2*self.radius)*4}else{0};
    encoder.clear_buffer(&target.pixels,pixel_bytes(w,h,self.radius)+normal_bytes,Some(mark_bytes));
   }
-  if build_shadows{
+  if shadow_on&&!reused{
    stage(encoder,"igor_shadow_clear",&[(10,0,0,SHADOW_RES.div_ceil(8),SHADOW_RES.div_ceil(8))]);
    let commands:Vec<_>=shadow_batches.iter().enumerate().map(|(i,b)|(11,b.page,batches.len()+i+1,b.width,b.len)).collect();
    stage(encoder,"igor_shadows",&commands);
@@ -869,11 +850,8 @@ impl PointRenderer{
   stage(encoder,"igor_resolve",&[(resolve,0,0,w.div_ceil(8),h.div_ceil(8))]);
   drop(stage);
   work.dispatches=dispatches;
-  if env("IGOR_SHADOW_STATS",0u32)!=0{
-   eprintln!("Igor shadow stats: sun_y={:.4} strength={:.3} low_sun={:.3} reused={} samples={} blocks={} batches={} plan_ms={:.3} cull_ms={:.3} index_ms={:.3} merge_ms={:.3}",sun.y,shadow_strength,low_sun,reused,work.shadow_samples,work.shadow_kept,shadow_batches.len(),work.plan_ms,work.cull_ms,work.index_ms,work.merge_ms);
-  }
   self.work=work;
-  if shadow_on && (reused||work.shadow_kept>0) {
+  if shadow_on && work.shadow_kept>0 {
    let view_from_eye=Mat4::from_cols(cam.right.extend(0.0),cam.up.extend(0.0),(-cam.forward).extend(0.0),Vec4::W).transpose();
    self.receiver.set_frame((clip*view_from_eye).inverse(),p.sun,p.shadow0,p.shadow1,[w as f32,h as f32]);
   }

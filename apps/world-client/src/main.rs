@@ -9,10 +9,10 @@ use world_core::{
     runtime::{WorldAssets, WorldSpacePlugin},
     planet::{saved_spawn_path, ExplorerSpawn, RegionId},
 };
-use world_diagnostics::{FrameStatsDetail, FrameStatsPlugin, FrameStatsUpdate};
+use world_diagnostics::FrameStatsPlugin;
 use world_player::PlayerPlugin;
 use world_regions::{Region, PALM_COAST_REGION, STARTER_REGION};
-use world_terrain::{CloudMode, TerrainPlugin};
+use world_terrain::TerrainPlugin;
 use world_vegetation::{ForestClearing, ProceduralForestPlugin};
 use world_water::WaterPlugin;
 
@@ -147,14 +147,6 @@ fn install_world(app: &mut App, assets: WorldAssets, region: Region) {
         ProceduralForestPlugin,
         FrameStatsPlugin,
     ));
-    app.add_systems(PostUpdate, sync_cloud_readout.before(FrameStatsUpdate));
-}
-
-fn sync_cloud_readout(mode: Res<CloudMode>, mut detail: ResMut<FrameStatsDetail>) {
-    if mode.is_changed() || detail.0.is_empty() {
-        let label = format!("Clouds: {} [F6]", mode.label());
-        if detail.0 != label { detail.0 = label; }
-    }
 }
 
 #[cfg(test)]

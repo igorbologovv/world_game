@@ -589,14 +589,14 @@ fn shadow_filtered(s:vec3<f32>,cascade:u32,ndotl:f32)->f32{
  return sum/9.0;
 }
 fn shadow_visibility(world:vec3<f32>,ndotl:f32)->f32{
- if p.sun.w<=0.0{return 1.0;}
+ if p.sun.w<0.5{return 1.0;}
  let a=sun_projection(world,0u);let wa=shadow_edge(a);
- if wa>=0.999{return mix(1.0,shadow_filtered(a,0u,ndotl),p.sun.w);}
+ if wa>=0.999{return shadow_filtered(a,0u,ndotl);}
  let b=sun_projection(world,1u);let wb=shadow_edge(b);
  var light=1.0;
  if wb>0.0{light=mix(1.0,shadow_filtered(b,1u,ndotl),wb);}
  if wa>0.0{light=mix(light,shadow_filtered(a,0u,ndotl),wa);}
- return mix(1.0,light,p.sun.w);
+ return light;
 }
 fn volume_visibility(world:vec3<f32>)->f32{
  let a=sun_projection(world,0u);let b=sun_projection(world,1u);

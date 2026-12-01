@@ -14,20 +14,11 @@ pub struct FrameStatsPlugin;
 #[derive(Component)]
 struct FrameStatsText;
 
-/// Optional short contextual label shown beside the frame diagnostics.
-#[derive(Resource, Default)]
-pub struct FrameStatsDetail(pub String);
-
-/// Schedule set for refreshing the frame readout after contextual labels are updated.
-#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct FrameStatsUpdate;
-
 impl Plugin for FrameStatsPlugin {
     fn build(&self, app: &mut App) {
         app.add_plugins(FrameTimeDiagnosticsPlugin::default())
-            .init_resource::<FrameStatsDetail>()
             .add_systems(Startup, spawn_stats)
-            .add_systems(PostUpdate, update_stats.in_set(FrameStatsUpdate));
+            .add_systems(Update, update_stats);
     }
 }
 
@@ -53,11 +44,10 @@ fn update_stats(
     time: Res<Time>,
     mut elapsed: Local<f32>,
     store: Res<DiagnosticsStore>,
-    detail: Res<FrameStatsDetail>,
     mut readout: Query<&mut Text, With<FrameStatsText>>,
 ) {
     *elapsed += time.delta_secs();
-    if *elapsed < 0.5 && !detail.is_changed() {
+    if *elapsed < 0.5 {
         return;
     }
     *elapsed = 0.0;
@@ -70,12 +60,7 @@ fn update_stats(
         .and_then(|metric| metric.smoothed())
         .unwrap_or(0.0);
     if let Ok(mut text) = readout.single_mut() {
-        let mut value = format!("FPS: {:.0}   Frame: {:.1} ms", fps, ms);
-        if !detail.0.is_empty() {
-            value.push_str("   |   ");
-            value.push_str(&detail.0);
-        }
-        if text.0 != value { text.0 = value; }
+        text.0 = format!("FPS: {:.0}   Frame: {:.1} ms", fps, ms);
     }
 }
 
@@ -104,18 +89,5 @@ mod tests {
             .single(world)
             .unwrap();
         assert_eq!(text.0, "FPS: 10   Frame: 100.0 ms");
-    }
-
-    #[test]
-    fn context_change_updates_without_waiting_for_fps_interval() {
-        let mut app = App::new();
-        app.add_plugins((MinimalPlugins, DiagnosticsPlugin, FrameStatsPlugin))
-            .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(16)));
-        app.update();
-        app.world_mut().resource_mut::<FrameStatsDetail>().0 = "Clouds: OFF [F6]".into();
-        app.update();
-        let world = app.world_mut();
-        let text = world.query_filtered::<&Text, With<FrameStatsText>>().single(world).unwrap();
-        assert!(text.0.ends_with("Clouds: OFF [F6]"));
     }
 }

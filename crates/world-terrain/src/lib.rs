@@ -8,8 +8,6 @@ mod surface_water;
 mod terrain_surface;
 mod point_surface;
 
-pub use clouds::CloudMode;
-
 use bevy::{
     image::{
         ImageAddressMode, ImageFilterMode, ImageLoaderSettings, ImageSampler,
