@@ -510,7 +510,7 @@ fn level_weight(level: u32, distance: f32, altitude: f32) -> f32 {
     let b = smoothstep(14000.0, 24000.0, distance);
     let c = smoothstep(56000.0, 96000.0, distance);
     // At ground level the outer local clipmap covers the geometric horizon.
-    // The global coarse layer is needed once we fly to higher altitudes.
+    // The orbital coarse layer is needed once we fly to higher altitudes.
     let d = smoothstep(224000.0, 360000.0, distance) * smoothstep(1500.0, 2500.0, altitude);
     switch level {
         case 0u: { return 1.0 - a; }
@@ -527,17 +527,17 @@ fn prepare_points(@builtin(global_invocation_id) id: vec3<u32>) {
     let level = id.y / 2u;
     let ice = (id.y & 1u) != 0u;
     let grid = level_grid(level);
-    let global = level == 4u;
-    let cells = select(LOCAL_CELLS, GLOBAL_CELLS, global);
-    let width = select(WINDOW, 64u, global);
+    let orbital = level == 4u;
+    let cells = select(LOCAL_CELLS, GLOBAL_CELLS, orbital);
+    let width = select(WINDOW, 64u, orbital);
     if id.x >= 6u * cells { return; }
     let altitude = max(cloud.eye.w - cloud.radii.x, 0.0);
-    if global && altitude <= 1500.0 { return; }
+    if orbital && altitude <= 1500.0 { return; }
     let face = id.x / cells;
     let i = id.x % cells;
     let local_eye = normalize(rotate_wind(cloud.eye.xyz, ice, true));
-    var xy = vec2<i32>(i % width, i / width);
-    if !global {
+    var xy = vec2<i32>(i32(i % width), i32(i / width));
+    if !orbital {
         let q = face_uv(face, local_eye);
         if q.z <= 0.0 { return; }
         let margin = f32(WINDOW) / f32(grid) + 0.02;

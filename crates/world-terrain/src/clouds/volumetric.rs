@@ -252,7 +252,7 @@ impl History {
             ),
             layers: Vec4::new(BASE, LOWER_TOP, UPPER_BASE, TOP) + Vec4::splat(RADIUS as f32),
             viewport: self.viewport,
-            frame: UVec4::new(frame, u32::from(previous.is_some()), self.point_cache_epoch, 0),
+            frame: UVec4::new(frame, u32::from(previous.is_some()), self.point_cache_epoch, u32::from(point_debug_enabled())),
         });
         self.uniform.write_buffer(device, queue);
         self.previous = Some(Pose {
@@ -475,6 +475,7 @@ fn render_clouds(
         &Msaa,
     )>,
     mut history: Local<Option<History>>,
+    mut point_status: Local<Option<String>>,
     mut ctx: RenderContext,
     gpu: Res<RenderDevice>,
     queue: Res<RenderQueue>,
@@ -486,8 +487,8 @@ fn render_clouds(
     let entity = view.entity();
     let (camera, view, target, depths, atmosphere, msaa) = view.into_inner();
     let variant = usize::from(msaa.samples() > 1);
-    let (Some(march), Some(resolve), Some(upscale), Some(shape), Some(weather)) = (
-        cache.get_render_pipeline(pipelines.march_ids[variant]),
+    let march = cache.get_render_pipeline(pipelines.march_ids[variant]);
+    let (Some(resolve), Some(upscale), Some(shape), Some(weather)) = (
         cache.get_render_pipeline(pipelines.temporal_id),
         cache.get_render_pipeline(pipelines.upscale_ids[variant]),
         images.get(&camera.shape),
@@ -495,6 +496,7 @@ fn render_clouds(
     ) else {
         return;
     };
+    if !camera.points && march.is_none() { return; }
     let viewport = view.viewport;
     if viewport.z == 0 || viewport.w == 0 {
         return;
@@ -556,10 +558,20 @@ fn render_clouds(
     );
 
     if camera.points {
-        let (Some(prepare), Some(point_resolve)) = (
-            cache.get_compute_pipeline(pipelines.point_prepare[variant]),
-            cache.get_render_pipeline(pipelines.point_resolve[variant]),
-        ) else { history.previous = None; return; };
+        let prepare = cache.get_compute_pipeline(pipelines.point_prepare[variant]);
+        let point_resolve = cache.get_render_pipeline(pipelines.point_resolve[variant]);
+        if prepare.is_none() || point_resolve.is_none() {
+            let status = format!("prepare={:?}; resolve={:?}",
+                cache.get_compute_pipeline_state(pipelines.point_prepare[variant]),
+                cache.get_render_pipeline_state(pipelines.point_resolve[variant]));
+            if point_status.as_ref() != Some(&status) {
+                warn!("Colibri clouds GPU pipeline unavailable: {status}");
+                *point_status = Some(status);
+            }
+            history.previous = None;
+            return;
+        }
+        let (Some(prepare), Some(point_resolve)) = (prepare, point_resolve) else { return; };
         if history.point_buffers.is_none() {
             history.point_buffers = PointBuffers::new(&gpu, viewport);
         }
@@ -567,6 +579,10 @@ fn render_clouds(
             history.previous = None;
             return;
         };
+        if point_status.as_deref() != Some("ready") {
+            info!("Colibri clouds GPU pipeline ready: prepare + resolve, viewport {}x{}", viewport.z, viewport.w);
+            *point_status = Some("ready".to_owned());
+        }
         let cache_write = history.write;
         let write = make_group(&pipelines.point_write, &BindGroupEntries::sequential((
             buffers.points.as_entire_buffer_binding(), buffers.tiles.as_entire_buffer_binding(),
@@ -616,7 +632,7 @@ fn render_clouds(
     draw(
         &mut ctx,
         "cloud_ray_march",
-        march,
+        march.expect("reference pipeline checked above"),
         &common,
         &density,
         &[
@@ -650,6 +666,11 @@ fn render_clouds(
 // Keep a bounded, GPU-resident allocation across frames. Point records
 // occupy 48 bytes; tile slots use u32 indices. Only the tile counters/list
 // are cleared; point records are overwritten before publishing their indices.
+fn point_debug_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("COLIBRI_CLOUDS_DEBUG").as_deref() == Ok("1"))
+}
+
 const POINT_LIMIT: u64 = 262_144;
 const TILE_EDGE: u32 = 8;
 const TILE_CAPACITY: u64 = 512;

@@ -17,3 +17,7 @@ The planet radius is 3,389,500 m, not the legacy 100 km. A 64-cell cubemap made 
 ## Renderer HUD and legacy lighting
 
 The main FPS line now displays the selected mode immediately, including at startup. Colibri's label explicitly says auto fallback; it reports the selected CPU mode, not the GPU overflow result. F6 still cycles Volumetric → Colibri → Legacy → Off. F2 freezes the celestial clock for matched screenshots; F3 changes its speed. The original visually rich reference is Volumetric, not Legacy, which is an older proxy-sphere marcher. Legacy now binds the actual PrimarySun direction and illuminance rather than directional_lights[0], and uses a factored sphere intersection for planet-scale precision. Visual parity and GPU behavior are not verified locally.
+
+## V1.2 shader diagnostics
+
+Explicit integer conversions in the clipmap constructor; the depth-bin edge function uses the original WGSL expression rather than dynamic indexing of a constant array. Colibri no longer waits for compilation of the reference pipeline. The selected Colibri path logs pipeline state changes and a ready message once both shaders and buffers are available. If rendering is still empty, start with COLIBRI_CLOUDS_DEBUG=1 in addition to the usual flags: purple sky means no points in those tiles, green means populated tiles, red means a global overflow. These colors are diagnostics, not the intended cloud appearance. Inspect shader/pipeline errors and GPU pass logs first. No local GPU validation.

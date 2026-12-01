@@ -456,8 +456,7 @@ const BINS: u32 = 12u;
 fn bin_for(t: f32) -> u32 {
     return min(u32(log(1.0 + max(t, 0.0) / 120.0) / log(2.7)), BINS - 1u);
 }
-const BIN_EDGES: array<f32, 13> = array<f32, 13>(0.0000, 204.0000, 754.8000, 2241.9600, 6257.2920, 17098.6884, 46370.4587, 125404.2384, 338795.4438, 914951.6982, 2470573.5851, 6670752.6799, 18011236.2356);
-fn bin_edge(i: u32) -> f32 { return BIN_EDGES[i]; }
+fn bin_edge(i: u32) -> f32 { return 120.0 * (pow(2.7, f32(i)) - 1.0); }
 
 // Antiderivative of (k - x*x)^2. x is the metric distance from
 // the closest point on the ray, so clipping is exact even inside a cloud.
@@ -475,6 +474,19 @@ fn resolve_points(input: FullscreenVertexOutput) -> Fragment {
     var limit = depth / max(-view.z, 1e-5);
     if ground.x > 0.0 { limit = min(limit, ground.x); }
     let clear = Fragment(vec4<f32>(0.0), vec2<f32>(0.0, depth));
+    // Optional diagnostic: show tile occupancy independently of density,
+    // shell clipping, and compositing. Green = populated, red = overflow,
+    // purple = empty. Only sky pixels are painted.
+    if cloud.frame.w != 0u && depth >= 1e8 {
+        let diag_tile = min(vec2<u32>(input.position.xy) / TILE_EDGE, tile_size() - 1u);
+        let diag_count = tiles[tile_base(diag_tile)];
+        var tint = vec3<f32>(0.6, 0.0, 0.6);
+        if diag_count > 0u {
+            tint = vec3<f32>(0.0, 0.18 + 0.82 * min(f32(diag_count) / 64.0, 1.0), 0.1);
+        }
+        if tiles[1] != 0u { tint = vec3<f32>(1.0, 0.05, 0.02); }
+        return Fragment(vec4<f32>(tint, 1.0), vec2<f32>(10000.0, depth));
+    }
     let gap = max(cloud.layers.x - cloud.eye.w, cloud.eye.w - cloud.layers.w);
     if limit <= max(gap, 0.0) { return clear; }
     let outer = sphere_span(line, cloud.layers.w);
