@@ -100,6 +100,10 @@ struct Params {
     shelf_east: [f32; 4],
     shelf_north: [f32; 4],
     waves: [Wave; 8],
+    physics_origin: [f32; 4],
+    physics_east: [f32; 4],
+    physics_north: [f32; 4],
+    physics_up: [f32; 4],
 }
 
 fn direction_and_w(v: [f32; 3], w: f32) -> [f32; 4] {
@@ -107,7 +111,7 @@ fn direction_and_w(v: [f32; 3], w: f32) -> [f32; 4] {
 }
 
 impl Params {
-    fn new(view: OceanView, angular_count: u32, water_mode: u32) -> Self {
+    fn new(view: &OceanView, angular_count: u32, water_mode: u32) -> Self {
         let eye = DVec3::from_array(view.eye);
         let wind = DVec3::from_array(view.wind).normalize_or_zero();
         let side = DVec3::from_array(view.wave_up)
@@ -170,6 +174,10 @@ impl Params {
             shelf_east,
             shelf_north,
             waves,
+            physics_origin: [0.0; 4],
+            physics_east: [0.0; 4],
+            physics_north: [0.0; 4],
+            physics_up: [0.0; 4],
         }
     }
 }
@@ -273,11 +281,80 @@ fn storage(read_only: bool) -> wgpu::BindingType {
     }
 }
 
+
+const SURF_COUNT: u32 = 4096;
+// 32 x 32 x 12 one-meter buckets, 16 particle indices per bucket.
+const SURF_GRID_WORDS: u64 = 32 * 32 * 12 * 17;
+const SURF_RECORD_BYTES: u64 = 32;
+
+struct SurfSimulation {
+    particles: wgpu::Buffer,
+    buckets: wgpu::Buffer,
+    full_size: bool,
+    anchor: Option<DVec3>,
+    last_time: Option<f64>,
+    parity: u32,
+    tick: u32,
+}
+
+impl SurfSimulation {
+    fn new(device: &wgpu::Device, full_size: bool) -> Self {
+        let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
+        Self {
+            particles: buffer(device, "Igor surf particle ping pong",
+                if full_size { u64::from(SURF_COUNT) * 2 * SURF_RECORD_BYTES } else { SURF_RECORD_BYTES }, usage),
+            buckets: buffer(device, "Igor surf neighbor buckets",
+                if full_size { SURF_GRID_WORDS * 4 } else { 4 }, usage),
+            full_size,
+            anchor: None,
+            last_time: None,
+            parity: 0,
+            tick: 0,
+        }
+    }
+
+    fn prepare(&mut self, view: &OceanView, params: &mut Params, encoder: &mut wgpu::CommandEncoder) -> bool {
+        let eye = DVec3::from_array(view.eye);
+        let height = eye.length() - view.radius;
+        if !self.full_size || view.shelf.is_none() || height.abs() > 25.0 || view.storm < 0.18 {
+            self.anchor = None;
+            self.last_time = None;
+            return false;
+        }
+        let center = eye.normalize() * view.radius;
+        let reset = self.anchor.is_none_or(|old| old.distance_squared(center) > 64.0)
+            || self.last_time.is_none_or(|old| view.time < old || view.time - old > 0.25);
+        if reset {
+            self.anchor = Some(center);
+            self.parity = 0;
+            self.tick = 0;
+            encoder.clear_buffer(&self.particles, 0, None);
+        }
+        let anchor = self.anchor.expect("active surf domain has an anchor");
+        let up = anchor.normalize();
+        let east = up.any_orthonormal_vector();
+        let north = up.cross(east);
+        let dt = self.last_time.map_or(1.0 / 60.0, |old| (view.time - old).clamp(0.0, 1.0 / 30.0)) as f32;
+        self.last_time = Some(view.time);
+        params.physics_origin = direction_and_w((anchor - eye).as_vec3().to_array(), 1.0);
+        params.physics_east = direction_and_w(east.as_vec3().to_array(), dt);
+        params.physics_north = direction_and_w(north.as_vec3().to_array(), self.parity as f32);
+        params.physics_up = direction_and_w(up.as_vec3().to_array(), (self.tick % 65536) as f32);
+        self.parity ^= 1;
+        self.tick = self.tick.wrapping_add(1);
+        encoder.clear_buffer(&self.buckets, 0, None);
+        true
+    }
+}
+
 struct Compute {
     layout: wgpu::BindGroupLayout,
     samples: wgpu::ComputePipeline,
     spray: wgpu::ComputePipeline,
     breaker: wgpu::ComputePipeline,
+    surf_bin: wgpu::ComputePipeline,
+    surf_step: wgpu::ComputePipeline,
+    surf_project: wgpu::ComputePipeline,
     surface: wgpu::ComputePipeline,
 }
 
@@ -302,6 +379,7 @@ pub struct OceanRenderer {
     draw_shader: wgpu::ShaderModule,
     draws: HashMap<PipelineKey, wgpu::RenderPipeline>,
     targets: Option<Targets>,
+    surf: Option<SurfSimulation>,
 }
 
 impl OceanRenderer {
@@ -340,6 +418,7 @@ impl OceanRenderer {
             }),
             draws: HashMap::new(),
             targets: None,
+            surf: None,
         }
     }
 
@@ -380,6 +459,8 @@ impl OceanRenderer {
                 bind(7, compute, storage(false)),
                 bind(8, compute, storage(false)),
                 bind(9, compute, storage(false)),
+                bind(10, compute, storage(false)),
+                bind(11, compute, storage(false)),
             ],
         });
         let shader = if multisampled {
@@ -411,12 +492,18 @@ impl OceanRenderer {
         let samples = make("generate_surface_points");
         let spray = make("generate_surf_spray");
         let breaker = make("generate_breaker_lip");
+        let surf_bin = make("bin_surf_particles");
+        let surf_step = make("step_surf_particles");
+        let surf_project = make("project_surf_particles");
         let surface = make("generate_ocean");
         Compute {
             layout,
             samples,
             spray,
             breaker,
+            surf_bin,
+            surf_step,
+            surf_project,
             surface,
         }
     }
@@ -502,8 +589,9 @@ impl OceanRenderer {
         let size = view.size;
         let coverage_v1 = std::env::var("IGOR_WATER_V1").as_deref() != Ok("0");
         let breaker_v2 = coverage_v1 && std::env::var("IGOR_WATER_V2").as_deref() == Ok("1");
-        let water_mode = if breaker_v2 { 2 } else if coverage_v1 { 1 } else { 0 };
-        let planes = if breaker_v2 { 3 } else { 2 };
+        let physics_v3 = coverage_v1 && std::env::var("IGOR_WATER_PHYSICS").as_deref() == Ok("1");
+        let water_mode = if physics_v3 { 3 } else if breaker_v2 { 2 } else if coverage_v1 { 1 } else { 0 };
+        let planes = if breaker_v2 || physics_v3 { 3 } else { 2 };
         let limits = device.limits();
         if u64::from(size[0]) * u64::from(size[1]) * 4 * planes
             > u64::from(limits.max_storage_buffer_binding_size)
@@ -517,6 +605,10 @@ impl OceanRenderer {
         {
             self.targets = Some(self.targets(device, size, planes));
         }
+        if self.surf.as_ref().is_none_or(|state| state.full_size != physics_v3) {
+            self.surf = Some(SurfSimulation::new(device, physics_v3));
+        }
+        let surf = self.surf.as_mut().unwrap();
         let target = self.targets.as_ref().unwrap();
         let focal = 0.5 * (size[1] as f32 * view.projection[1].abs())
             .max(size[0] as f32 * view.projection[0].abs());
@@ -527,7 +619,12 @@ impl OceanRenderer {
         let radial = radial.div_ceil(TILE) * TILE;
         // Keep the original algorithm selectable without a separate build.
         // V1 uses the existing spray plane for validated subpixel coverage.
-        queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&Params::new(view, angular, water_mode)));
+        // The simulation uses a stable local tangent frame, independent of
+        // camera orientation and of the graphics sampling density.
+        // OceanView is consumed by Params::new, so update with its values first.
+        let mut params = Params::new(&view, angular, water_mode);
+        let simulate = surf.prepare(&view, &mut params, encoder);
+        queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
         let compute = self
             .compute
             .entry(key.samples > 1)
@@ -576,6 +673,14 @@ impl OceanRenderer {
                     binding: 9,
                     resource: target.samples.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 10,
+                    resource: surf.particles.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 11,
+                    resource: surf.buckets.as_entire_binding(),
+                },
             ],
         });
         encoder.clear_buffer(&target.indirect, 0, Some(4));
@@ -589,7 +694,14 @@ impl OceanRenderer {
             pass.set_pipeline(&compute.samples);
             // Density follows screen resolution, without storing a mesh or a point cloud.
             pass.dispatch_workgroups(angular.div_ceil(64), radial, 1);
-            if breaker_v2 {
+            if simulate {
+                pass.set_pipeline(&compute.surf_bin);
+                pass.dispatch_workgroups(SURF_COUNT.div_ceil(64), 1, 1);
+                pass.set_pipeline(&compute.surf_step);
+                pass.dispatch_workgroups(SURF_COUNT.div_ceil(64), 1, 1);
+                pass.set_pipeline(&compute.surf_project);
+                pass.dispatch_workgroups(SURF_COUNT, 1, 1);
+            } else if breaker_v2 && !physics_v3 {
                 pass.set_pipeline(&compute.breaker);
                 pass.dispatch_workgroups(1024, 8, 1);
             } else if !coverage_v1 {

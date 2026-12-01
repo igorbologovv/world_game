@@ -18,6 +18,10 @@ struct Params {
     shelf_east: vec4<f32>,
     shelf_north: vec4<f32>,
     waves: array<Wave, 8>,
+    physics_origin: vec4<f32>,
+    physics_east: vec4<f32>,
+    physics_north: vec4<f32>,
+    physics_up: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var atlas: texture_2d<f32>;
@@ -29,6 +33,14 @@ struct Params {
 @group(0) @binding(7) var<storage, read_write> visible_tiles: array<u32>;
 @group(0) @binding(8) var<storage, read_write> indirect: array<atomic<u32>>;
 @group(0) @binding(9) var<storage, read_write> surface_samples: array<atomic<u32>>;
+
+// position.w = remaining lifetime; velocity.w = entrained air/foam.
+struct SurfParticle {
+    position: vec4<f32>,
+    velocity: vec4<f32>,
+}
+@group(0) @binding(10) var<storage, read_write> surf_particles: array<SurfParticle>;
+@group(0) @binding(11) var<storage, read_write> surf_buckets: array<atomic<u32>>;
 
 const TAU: f32 = 6.28318530718;
 const WAVE_BOUND: f32 = 12.0;
@@ -370,7 +382,8 @@ fn optical_surface(base: vec3<f32>, up: vec3<f32>, bed: Bed, surface_height: f32
         let breakup = mix(0.38, 1.0, lace);
         foam = max(foam * breakup, offshore * lace * (1.0 - smoothstep(0.8, 2.5, footprint)));
     }
-    if p.sun.w > 1.5 { foam *= 0.65; }
+    if p.sun.w > 2.5 { foam *= 0.48; }
+    else if p.sun.w > 1.5 { foam *= 0.65; }
     return WaveOptics(corrected, foam);
 }
 
@@ -895,6 +908,236 @@ fn breaker_normal(pixel: vec2<i32>, at: vec3<f32>, fallback: vec3<f32>) -> vec3<
     let max_delta = max(0.12, length(at) * pixel_angle() * 5.0);
     if max(length(a), length(b)) > max_delta { return fallback; }
     return unit(cross(a,b), fallback);
+}
+
+
+const SURF_COUNT: u32 = 4096u;
+const SURF_BUCKET_CAP: u32 = 16u;
+const SURF_MIN: vec3<f32> = vec3<f32>(-16.0, -16.0, -4.0);
+const SURF_DIM: vec3<i32> = vec3<i32>(32, 32, 12);
+const SURF_EMPTY: SurfParticle = SurfParticle(vec4<f32>(0.0), vec4<f32>(0.0));
+
+fn surf_vector(v: vec3<f32>) -> vec3<f32> {
+    return p.physics_east.xyz * v.x + p.physics_north.xyz * v.y + p.physics_up.xyz * v.z;
+}
+fn surf_local(v: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(dot(v, p.physics_east.xyz), dot(v, p.physics_north.xyz), dot(v, p.physics_up.xyz));
+}
+fn surf_world(v: vec3<f32>) -> vec3<f32> {
+    return p.physics_origin.xyz + surf_vector(v);
+}
+fn surf_cell(v: vec3<f32>) -> vec3<i32> {
+    return vec3<i32>(floor(v - SURF_MIN));
+}
+fn surf_inside(c: vec3<i32>) -> bool {
+    return all(c >= vec3<i32>(0)) && all(c < SURF_DIM);
+}
+fn surf_bucket(c: vec3<i32>) -> u32 {
+    return u32(c.x + 32 * (c.y + 32 * c.z)) * (SURF_BUCKET_CAP + 1u);
+}
+fn surf_source() -> u32 { return u32(p.physics_north.w) * SURF_COUNT; }
+fn surf_destination() -> u32 { return (1u - u32(p.physics_north.w)) * SURF_COUNT; }
+
+@compute @workgroup_size(64)
+fn bin_surf_particles(@builtin(global_invocation_id) id: vec3<u32>) {
+    if id.x >= SURF_COUNT { return; }
+    let item = surf_particles[surf_source() + id.x];
+    if item.position.w <= 0.0 { return; }
+    let cell = surf_cell(item.position.xyz);
+    if !surf_inside(cell) { return; }
+    let bucket = surf_bucket(cell);
+    let slot = atomicAdd(&surf_buckets[bucket], 1u);
+    if slot < SURF_BUCKET_CAP {
+        atomicStore(&surf_buckets[bucket + 1u + slot], id.x);
+    }
+}
+
+// Read the same wave field used by the base ocean. Local particle positions
+// are in meters in a fixed tangent frame, not in camera-relative coordinates.
+struct SurfSurface {
+    height: f32,
+    velocity: vec3<f32>,
+    bed: Bed,
+}
+fn surf_surface(pos: vec3<f32>) -> SurfSurface {
+    let relative = surf_world(vec3<f32>(pos.xy, 0.0));
+    let spatial = mean_position(relative);
+    let up = radial(spatial);
+    let bed = seabed(spatial, up);
+    let material = inverse_material_position(spatial, up, bed);
+    let now = wave_displacement(material, up, bed);
+    let prior = wave_displacement_at(material, up, bed, 0.05);
+    let motion = surf_local((now.horizontal - prior.horizontal + up * (now.height - prior.height)) / 0.05);
+    let top = spatial + up * now.height;
+    return SurfSurface(surf_local(top - p.physics_origin.xyz).z, motion, bed);
+}
+
+fn spawn_surf(i: u32, dt: f32) -> SurfParticle {
+    // One potential emission site per 0.5 x 0.5 m surface cell.
+    // These are reusable slots, not the fine graphics points.
+    let cell = vec2<u32>(i % 64u, i / 64u);
+    let seed = i * 0x9e3779b9u + u32(p.physics_up.w) * 0x85ebca6bu;
+    if hash01(seed) > min(dt * 8.0, 1.0) { return SURF_EMPTY; }
+    let jitter = vec2<f32>(hash01(seed ^ 17u), hash01(seed ^ 31u)) - 0.5;
+    let pos = vec3<f32>((vec2<f32>(cell) + 0.5 + jitter * 0.7) * 0.5 - 16.0, 0.0);
+    let relative = surf_world(pos);
+    let spatial = mean_position(relative);
+    let up = radial(spatial);
+    let bed = seabed(spatial, up);
+    if bed.ocean < 0.025 || bed.height < -6.0 || bed.height > 0.1 { return SURF_EMPTY; }
+    let material = inverse_material_position(spatial, up, bed);
+    let height = wave_displacement(material, up, bed).height;
+    let depth = max(-bed.height, 0.35);
+    let direction = unit(p.wind.xyz - up * dot(p.wind.xyz, up), p.physics_east.xyz);
+    let deriv = crest_derivatives(material, direction, bed);
+    let strength = smoothstep(0.15, 0.55, height / depth)
+        * smoothstep(0.18, 0.70, height)
+        * (1.0 - smoothstep(3.0, 6.0, depth));
+    // Narrow band at the actual crest/front, not arbitrary airborne droplets.
+    if strength < 0.15 || deriv.y >= -0.003 || abs(deriv.x) > 0.22 { return SURF_EMPTY; }
+    let surface = surf_surface(pos);
+    let travel = surf_local(direction);
+    let launch = surface.velocity + travel * mix(0.8, 3.2, strength)
+        + vec3<f32>(0.0, 0.0, mix(0.6, 1.5, strength));
+    return SurfParticle(vec4<f32>(pos.xy, surface.height + 0.05, 2.8 + hash01(seed ^ 73u) * 1.6),
+        vec4<f32>(launch, 0.08));
+}
+
+@compute @workgroup_size(64)
+fn step_surf_particles(@builtin(global_invocation_id) id: vec3<u32>) {
+    if id.x >= SURF_COUNT { return; }
+    let src = surf_source();
+    let dst = surf_destination();
+    let old = surf_particles[src + id.x];
+    let dt = p.physics_east.w;
+    if old.position.w <= 0.0 {
+        surf_particles[dst + id.x] = spawn_surf(id.x, dt);
+        return;
+    }
+    if dt <= 0.0 {
+        surf_particles[dst + id.x] = old;
+        return;
+    }
+    var pos = old.position.xyz;
+    var vel = old.velocity.xyz;
+    var foam = old.velocity.w;
+    var life = old.position.w - dt;
+    var acceleration = vec3<f32>(0.0, 0.0, -9.81);
+    let cell = surf_cell(pos);
+    if !surf_inside(cell) {
+        surf_particles[dst + id.x] = SURF_EMPTY;
+        return;
+    }
+    // Bounded approximate pressure and viscosity. This is a soft-particle
+    // model, not an incompressibility constraint or a full SPH/PBF solver.
+    for (var z = -1; z <= 1; z++) {
+        for (var y = -1; y <= 1; y++) {
+            for (var x = -1; x <= 1; x++) {
+                let c = cell + vec3<i32>(x,y,z);
+                if !surf_inside(c) { continue; }
+                let bucket = surf_bucket(c);
+                let count = min(atomicLoad(&surf_buckets[bucket]), SURF_BUCKET_CAP);
+                for (var j = 0u; j < count; j++) {
+                    let neighbor = atomicLoad(&surf_buckets[bucket + 1u + j]);
+                    if neighbor == id.x { continue; }
+                    let other = surf_particles[src + neighbor];
+                    let delta = pos - other.position.xyz;
+                    let dist = length(delta);
+                    if dist > 0.001 && dist < 0.75 {
+                        let weight = 1.0 - dist / 0.75;
+                        acceleration += delta / dist * (55.0 * weight * weight)
+                            + (other.velocity.xyz - vel) * (2.0 * weight);
+                    }
+                }
+            }
+        }
+    }
+    let surface = surf_surface(pos);
+    // Foam that has landed is carried by the local orbital flow and decays.
+    if foam >= 0.75 && pos.z <= surface.height + 0.12 {
+        vel = mix(vel, surface.velocity, clamp(dt * 5.0, 0.0, 1.0));
+        vel.z = 0.0;
+        pos += vel * dt;
+        let next_surface = surf_surface(pos);
+        pos.z = next_surface.height + 0.025;
+        if next_surface.bed.ocean < 0.025 || pos.z < next_surface.bed.height { life = 0.0; }
+        foam = max(0.76, foam - dt * 0.12);
+    } else {
+        acceleration *= min(1.0, 80.0 / max(length(acceleration), 0.001));
+        vel = (vel + acceleration * dt) * (1.0 - dt * 0.20);
+        vel *= min(1.0, 12.0 / max(length(vel), 0.001));
+        pos += vel * dt;
+        let next_surface = surf_surface(pos);
+        if next_surface.bed.ocean < 0.025 { life = 0.0; }
+        let relative = surf_world(pos);
+        let clearance = elevation(relative) - next_surface.bed.height;
+        if clearance < 0.07 {
+            pos.z += 0.07 - clearance;
+            vel.z = max(0.0, -vel.z * 0.12);
+            vel.x *= 0.55;
+            vel.y *= 0.55;
+            foam = 1.0;
+        }
+        // Reentry creates persistent foam instead of deleting the crest tip.
+        if pos.z <= next_surface.height + 0.02 && vel.z <= next_surface.velocity.z {
+            pos.z = next_surface.height + 0.025;
+            vel = next_surface.velocity;
+            vel.z = 0.0;
+            foam = 1.0;
+        } else {
+            foam = min(0.70, foam + dt * 0.24);
+        }
+    }
+    if !surf_inside(surf_cell(pos)) || life <= 0.0 {
+        surf_particles[dst + id.x] = SURF_EMPTY;
+    } else {
+        surf_particles[dst + id.x] = SurfParticle(vec4<f32>(pos, life), vec4<f32>(vel, foam));
+    }
+}
+
+// A physical particle is a coarse volume primitive; each screen sample
+// evaluates an analytic ellipsoid intersection. No mesh or billboard.
+@compute @workgroup_size(64)
+fn project_surf_particles(
+    @builtin(workgroup_id) group: vec3<u32>,
+    @builtin(local_invocation_index) lane: u32,
+) {
+    if group.x >= SURF_COUNT { return; }
+    let item = surf_particles[surf_destination() + group.x];
+    if item.position.w <= 0.0 { return; }
+    let at = surf_world(item.position.xyz);
+    let z = dot(at, p.forward.xyz);
+    let landed = item.velocity.w >= 0.75;
+    let radius = select(0.34, 0.42, landed);
+    let vertical = select(radius, 0.085, landed);
+    if z <= p.forward.w + 0.02 || sphere_outside_view(at, radius) { return; }
+    let projected = project(at, z);
+    let focal = max(abs(p.projection.x) * f32(p.viewport.x), abs(p.projection.y) * f32(p.viewport.y)) * 0.5;
+    // Deliberately bounded screen work per coarse particle. Very close
+    // particles may be clipped by this experimental budget.
+    let reach = i32(clamp(ceil(radius * focal / max(z - radius, 0.05) * 1.25), 1.0, 24.0));
+    let center = vec2<i32>(floor(projected));
+    let lo = max(center - vec2<i32>(reach), vec2<i32>(0));
+    let hi = min(center + vec2<i32>(reach), vec2<i32>(p.viewport.xy) - 1);
+    if any(hi < lo) { return; }
+    let size = vec2<u32>(hi - lo + 1);
+    let scale = vec3<f32>(radius, radius, vertical);
+    let origin = surf_local(at) / scale;
+    let foam = u32(round(clamp(item.velocity.w * smoothstep(0.0, 0.45, item.position.w), 0.0, 1.0) * 255.0));
+    for (var index = lane; index < size.x * size.y; index += 64u) {
+        let q = lo + vec2<i32>(i32(index % size.x), i32(index / size.x));
+        let ray = camera_ray(vec2<f32>(q) + 0.5);
+        let direction = surf_local(ray) / scale;
+        let a = dot(direction, direction);
+        let b = dot(origin, direction);
+        let discriminant = b*b - a * (dot(origin, origin) - 1.0);
+        if discriminant <= 0.0 { continue; }
+        let depth = (b - sqrt(discriminant)) / a;
+        if depth <= p.forward.w || depth >= scene_z(q + vec2<i32>(p.viewport.zw)) { continue; }
+        let packed = (bitcast<u32>(p.forward.w / depth) & 0xffffff00u) | max(1u, foam);
+        let dst = 2u * p.viewport.x * p.viewport.y + u32(q.x) + u32(q.y) * p.viewport.x;
+        atomicMax(&surface_samples[dst], packed);
+    }
 }
 
 var<workgroup> tile_visible: atomic<u32>;
