@@ -7685,6 +7685,7 @@ name = "world-terrain"
 version = "0.1.0"
 dependencies = [
  "bevy",
+ "igor_renderer",
  "world-core",
 ]
 

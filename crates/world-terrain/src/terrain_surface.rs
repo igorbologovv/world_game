@@ -1,5 +1,6 @@
 //! Indexed heightfield meshes with bounded quadtree refinement on the CPU.
-use std::collections::{HashMap, HashSet};
+use std::{collections::{HashMap, HashSet},sync::Arc};
+use igor_renderer::terrain::{GroundVertex,Patch};
 
 use bevy::{
     asset::RenderAssetUsages,
@@ -125,6 +126,7 @@ struct Chunk {
     // A strong mesh handle must be explicitly released from Assets<Mesh>
     // when a tile is retired; despawning its entity alone is not enough.
     mesh: Handle<Mesh>,
+    points: Option<Arc<[GroundVertex]>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -166,6 +168,7 @@ struct PreparedTile {
     anchor: DVec3,
     bounds: Aabb,
     mesh: Mesh,
+    points: Option<Arc<[GroundVertex]>>,
 }
 
 impl PreparedTile {
@@ -173,11 +176,13 @@ impl PreparedTile {
         let anchor = tile.anchor(heights);
         let mesh = build_mesh(tile, anchor, heights, water_materials);
         let bounds = mesh.get_aabb().expect("terrain chunks contain a full grid");
+        let points=if crate::point_surface::enabled(){point_grid(&mesh,anchor)}else{None};
         Self {
             tile,
             anchor,
             bounds,
             mesh,
+            points,
         }
     }
 }
@@ -211,6 +216,20 @@ impl TerrainSurface {
             construction_revision: 0,
             refresh: Vec::new(),
         }
+    }
+
+    // The identical selection controls both mesh visibility and point submission.
+    // No mesh is drawn under any selected point tile.
+    fn point_tile(tile:Tile,anchor:DVec3,eye:DVec3,range:f64)->bool{
+        tile.level>=14 && eye.distance(anchor)<=range+RADIUS*tile.unit()*1.65*0.5
+    }
+    pub(super) fn point_patches(&self,eye:DVec3,range:f64)->Vec<Patch>{
+        let mut out:Vec<_>=self.leaves.iter().filter_map(|(tile,chunk)|{
+            let vertices=chunk.points.as_ref()?;
+            Self::point_tile(*tile,chunk.anchor,eye,range).then(||(*tile,Patch{anchor:chunk.anchor.to_array(),grid:GRID,vertices:Arc::clone(vertices)}))
+        }).collect();
+        out.sort_unstable_by_key(|(tile,_)|*tile);
+        out.into_iter().map(|(_,patch)|patch).collect()
     }
 
     fn request(&mut self, edit: Edit, heights: &SurfaceHeights) {
@@ -397,6 +416,7 @@ pub(super) fn stream(
                 anchor,
                 bounds,
                 mesh,
+                points,
             } = prepared;
             if matches!(edit, Edit::Refresh(_)) {
                 terrain.retire(tile, &mut commands, &mut meshes);
@@ -413,6 +433,7 @@ pub(super) fn stream(
                         Transform::from_translation(translation),
                         bounds,
                         NotShadowCaster,
+                        if crate::point_surface::enabled() && points.is_some() && TerrainSurface::point_tile(tile,anchor,eye,crate::point_surface::range() as f64) {Visibility::Hidden}else{Visibility::Inherited},
                     ),
                 )
                 .id();
@@ -422,6 +443,7 @@ pub(super) fn stream(
                     entity,
                     anchor,
                     mesh,
+                    points,
                 },
             );
         }
@@ -438,6 +460,13 @@ pub(super) fn stream(
                 terrain.parents.remove(&parent);
             }
             Edit::Refresh(_) => {}
+        }
+    }
+    if crate::point_surface::enabled(){
+        let range=crate::point_surface::range() as f64;
+        for (tile,chunk) in &terrain.leaves{
+            let hide=chunk.points.is_some()&&TerrainSurface::point_tile(*tile,chunk.anchor,eye,range);
+            commands.entity(chunk.entity).insert(if hide{Visibility::Hidden}else{Visibility::Inherited});
         }
     }
     terrain.plan(view, &heights);
@@ -563,6 +592,25 @@ fn build_mesh(tile: Tile, anchor: DVec3, heights: &SurfaceHeights, water_materia
     mesh
 }
 
+// Preserve the original heightfield, normals, texture phase and water field.
+// Do not generate any points from the triangle skirts.
+fn point_grid(mesh:&Mesh,anchor:DVec3)->Option<Arc<[GroundVertex]>>{
+    use bevy::mesh::VertexAttributeValues as V;
+    let V::Float32x3(positions)=mesh.attribute(Mesh::ATTRIBUTE_POSITION)? else{return None;};
+    let V::Float32x3(normals)=mesh.attribute(Mesh::ATTRIBUTE_NORMAL)? else{return None;};
+    let V::Float32x4(locations)=mesh.attribute(Mesh::ATTRIBUTE_COLOR)? else{return None;};
+    let material=match (mesh.attribute(Mesh::ATTRIBUTE_UV_0),mesh.attribute(Mesh::ATTRIBUTE_UV_1)){
+        (Some(V::Float32x2(xy)),Some(V::Float32x2(zw)))=>Some((xy,zw)),_=>None,
+    };
+    let origin=material_origin(anchor);
+    let vertices:Vec<_>=(0..(GRID+1)*(GRID+1)).map(|i|{
+        let p=positions[i];let normal=normals[i];
+        let (local,water)=if let Some((xy,zw))=material{([xy[i][0],xy[i][1],zw[i][0],0.0],zw[i][1])}
+        else{let v=(anchor-origin+Vec3::from_array(p).as_dvec3()).as_vec3();([v.x,v.y,v.z,0.0],0.0)};
+        GroundVertex{position_height:[p[0],p[1],p[2],locations[i][3]],normal_water:[normal[0],normal[1],normal[2],water],local}
+    }).collect();
+    Some(vertices.into())
+}
 fn ground_normal(up: DVec3, height: f64, distance: f64, heights: &SurfaceHeights) -> DVec3 {
     let reference = if up.y.abs() < 0.93 {
         DVec3::Y

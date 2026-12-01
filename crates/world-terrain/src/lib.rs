@@ -6,6 +6,7 @@ mod clouds;
 mod surface_materials;
 mod surface_water;
 mod terrain_surface;
+mod point_surface;
 
 use bevy::{
     image::{
@@ -36,6 +37,7 @@ impl Plugin for TerrainPlugin {
     fn build(&self, app: &mut App) {
         celestial::install(app);
         clouds::install(app);
+        point_surface::install(app);
         app.add_plugins(MaterialPlugin::<TerrainMaterial>::default())
             .insert_resource(ClearColor(Color::BLACK))
             .add_systems(Startup, setup.after(WorldReady))

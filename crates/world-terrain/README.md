@@ -211,3 +211,7 @@ cubemap rotates with the sky, becoming visible after twilight and in space.
 CLOUD_CASE=celestial CLOUD_CAPTURE_DIR=target/celestial-cycle \\
   cargo test --locked -p world-client cloud_altitude_sweep -- --ignored --nocapture
 ```
+
+## Colibri experimental point terrain
+
+`IGOR_TERRAIN_POINTS=1` replaces selected nearby terrain tiles with native one-pixel points (no triangle underlay). Far/coarse tiles keep the existing planet renderer. Missing point coverage, loading gaps and GPU errors remain visible, intentionally. `IGOR_TERRAIN_POINT_RANGE=80` selects nearby tiles, `IGOR_TERRAIN_POINT_STEP=0.65` controls projected sample spacing, `IGOR_TERRAIN_POINT_DEBUG=1` colors points magenta. Existing texture arrays, biome competition, wetness and normal/roughness maps are reused, with approximate Colibri lighting and explicit gradients. Requires fused-forest native int64 atomics. Run with `IGOR_NATIVE_VIEW=0` for the shared host render schedule. Physics and ocean remain unchanged. Other vegetation/clouds are not migrated yet.

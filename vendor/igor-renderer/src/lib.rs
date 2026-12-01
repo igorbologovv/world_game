@@ -10,6 +10,8 @@ mod shadow_receiver;
 mod point_gpu;
 /// Procedural point ocean for caller-owned color and depth attachments.
 pub mod ocean;
+/// Experimental native point terrain.
+pub mod terrain;
 pub use point_gpu::{PointRenderer,PointRegion,PointView,PointWork};
 mod scene_canopy;
 mod shadow;

@@ -5,4 +5,5 @@ edition.workspace = true
 
 [dependencies]
 bevy.workspace = true
+igor_renderer.workspace = true
 world-core = { workspace = true, features = ["runtime"] }
