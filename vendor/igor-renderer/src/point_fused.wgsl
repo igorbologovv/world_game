@@ -88,6 +88,13 @@ fn fused_paint(@builtin(workgroup_id) g:vec3<u32>,@builtin(local_invocation_inde
   let c=vec3<u32>(round(detailed_rgb(s.descriptor,s.bary)*vec3<f32>(31.0,63.0,31.0)));
   let owner_id=(tree<<16u)|c.x|(c.y<<5u)|(c.z<<11u);
   atomicMax(&fused_keys[at],fused_key(depth,owner_id));
+  if stable_normals(){
+   // Separate lexicographic reduction over the same depth and tree ID.
+   // If two samples of the same tree tie at exactly the same depth, the
+   // normal tie is resolved by oct16 rather than by RGB565.
+   let normal_id=(tree<<16u)|recipe_normal(s.descriptor,job);
+   atomicMax(&fused_keys[count()+at],fused_key(depth,normal_id));
+  }
  }
 }
 // This runs after all writers in a completed band, not concurrently with
@@ -99,4 +106,10 @@ fn fused_unpack(@builtin(global_invocation_id) id:vec3<u32>){
  let v=atomicLoad(&fused_keys[at]);
  atomicStore(&pixels[at],~u32(v>>32u));
  atomicStore(&pixels[count()+at],~u32(v));
+ if stable_normals(){
+  let n=atomicLoad(&fused_keys[count()+at]);
+  var code=0u;
+  if v!=u64(0u)&&n!=u64(0u)&&u32(v>>32u)==u32(n>>32u)&&(u32(v)>>16u)==(u32(n)>>16u){code=((~u32(n))&65535u)+1u;}
+  atomicStore(&pixels[normal_base()+at],code);
+ }
 }

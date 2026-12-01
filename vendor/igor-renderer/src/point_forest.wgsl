@@ -42,7 +42,9 @@ fn fine_dims()->vec2<u32>{return (padded()+3u)/4u;}
 fn coarse_dims()->vec2<u32>{return (padded()+15u)/16u;}
 fn fine_base()->u32{return count()*2u+4u;}
 fn coarse_base()->u32{return fine_base()+fine_dims().x*fine_dims().y;}
-fn marks_base()->u32{return coarse_base()+coarse_dims().x*coarse_dims().y;}
+fn stable_normals()->bool{return (u32(p.atmosphere.y)&1024u)!=0u;}
+fn normal_base()->u32{return coarse_base()+coarse_dims().x*coarse_dims().y;}
+fn marks_base()->u32{return normal_base()+select(0u,count(),stable_normals());}
 @compute @workgroup_size(8,8)
 fn hiz_fine(@builtin(global_invocation_id) id:vec3<u32>){
  if any(id.xy>=fine_dims()){return;}
@@ -234,6 +236,26 @@ fn recipe_word(i:u32)->u32{
 fn header_word(d:u32,segment:u32,word:u32)->u32{
  if (shared_recipes()||((u32(p.atmosphere.y)&128u)!=0u&&recipe_segment_count<=4u))&&segment<16u{return recipe_headers[segment*13u+word];}
  return recipe_word(d+word);
+}
+fn oct_sign(v:vec2<f32>)->vec2<f32>{return select(vec2<f32>(-1.0),vec2<f32>(1.0),v>=vec2<f32>(0.0));}
+fn oct_decode(code:u32)->vec3<f32>{
+ let xy=vec2<f32>(f32(code&255u),f32((code>>8u)&255u))*(2.0/255.0)-1.0;
+ var n=vec3<f32>(xy,1.0-abs(xy.x)-abs(xy.y));
+ if n.z<0.0{n=vec3<f32>((1.0-abs(n.yx))*oct_sign(n.xy),n.z);}
+ return normalize(n);
+}
+fn oct_encode(n:vec3<f32>)->u32{
+ let v=n/(abs(n.x)+abs(n.y)+abs(n.z));
+ var xy=v.xy;
+ if v.z<0.0{xy=(1.0-abs(xy.yx))*oct_sign(xy);}
+ let q=vec2<u32>(round(clamp(xy*0.5+0.5,vec2<f32>(0.0),vec2<f32>(1.0))*255.0));
+ return q.x|(q.y<<8u);
+}
+fn recipe_normal(d:u32,job:Job)->u32{
+ let base=palette[arrayLength(&palette)-1u];
+ let word=palette[base+d/32u];
+ let code=(word>>(((d/16u)&1u)*16u))&65535u;
+ return oct_encode(rotate_point(oct_decode(code),job.rotation));
 }
 fn recipe_uv(d:u32,b:vec2<f32>)->vec2<f32>{
  let uv0=bitcast<vec2<f32>>(vec2<u32>(recipe_word(d+14u),recipe_word(d+15u)));
@@ -678,7 +700,18 @@ fn finish_pixel(id:vec2<u32>,center:vec2<i32>,depth_key:u32,base_rgb:vec3<f32>,o
  rgb=far_filter(winner_q,depth,owner_id,rgb);
  let world=point_world(winner_q,depth);
  if p.lighting.x>0.5{
-  rgb=shade_surface(rgb,world,surface_normal(winner_q,depth,owner_id),ambient_visibility(winner_q,depth),false);
+  var n=vec4<f32>(0.0,1.0,0.0,0.0);
+  var have_normal=false;
+  if stable_normals()&&owner_id!=EMPTY{
+   let code=atomicLoad(&pixels[normal_base()+index(vec2<u32>(winner_q))]);
+   if code!=0u{
+    // Keep source orientation: no view-dependent flipping or density-based
+    // normal reconstruction. Leaf wrapping remains in shade_surface.
+    n=vec4<f32>(oct_decode(code-1u),1.0);have_normal=true;
+   }
+  }
+  if !have_normal{n=surface_normal(winner_q,depth,owner_id);}
+  rgb=shade_surface(rgb,world,n,ambient_visibility(winner_q,depth),false);
  }
  textureStore(result,vec2<i32>(id),vec4<f32>(rgb,1.0));
  textureStore(depth_out,vec2<i32>(id),vec4<f32>(min(p.eye_near.w/depth,1.0),0.0,0.0,0.0));

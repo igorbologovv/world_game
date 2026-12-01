@@ -4,6 +4,7 @@ use glam::{Vec3,Vec4,Mat4,Quat,DVec3,DQuat};
 use crate::directional_index::{self,DirectionalIndex,RangeSet,MIN_INDEX_BLOCKS};
 #[path="spatial_lod.rs"] mod spatial_lod;
 #[path="bit_packed.rs"] mod bit_packed;
+#[path="recipe_normals.rs"] mod recipe_normals;
 use bytemuck::{Pod,Zeroable};
 use bevy_tasks::ComputeTaskPool;
 use std::{collections::{BTreeMap,HashMap},mem::size_of};
@@ -132,6 +133,7 @@ pub struct PointRenderer{
  shadow_cache:Option<ShadowCache>,
  fused:bool,
  packed_jobs:bool,
+ stable_normals:bool,
 }
 fn native_view()->bool{std::env::var("IGOR_NATIVE_VIEW").as_deref()==Ok("1")&&env("IGOR_POINT_FOREST",1u32)!=0}
 const COMPOSITE:&str=r#"
@@ -214,6 +216,10 @@ impl PointRenderer{
   let model_bytes=models.point_sources.iter().try_fold(0u64,|total,source|source.bytes().map(|n|total.saturating_add(n)))?;
   if model_bytes.saturating_add(SHADOW_BYTES)>budget{return Err("packed models exceed GPU budget; lower IGOR_DENSE_POINTS or IGOR_LIBRARY_DENSE_POINTS".into());}
   let procedural=models.point_procedural;
+  let normals_requested=env("IGOR_FOREST_STABLE_NORMALS",0u32)!=0;
+  let stable_normals=normals_requested&&procedural&&env("IGOR_FOREST_FUSED",0u32)!=0&&d.features().contains(wgpu::Features::SHADER_INT64|wgpu::Features::SHADER_INT64_ATOMIC_ALL_OPS);
+  if normals_requested&&!stable_normals{eprintln!("Igor stable recipe normals unavailable: fused PROC4 required");}
+  if stable_normals{eprintln!("Igor stable recipe normals active (oct16, independent depth/tree reduction)");}
   let spatial=procedural&&env("IGOR_FOREST_SPATIAL_LOD",0u32)!=0;
   let packed_jobs=procedural&&env("IGOR_FOREST_PACK_JOBS",0u32)!=0;
   let pack_requested=procedural&&env("IGOR_FOREST_PACK_SEGMENTS",0u32)!=0;
@@ -248,7 +254,9 @@ impl PointRenderer{
    let mut bounds=Bounds::empty();
    let mut sectors=BTreeMap::<spatial_lod::Cell,spatial_lod::Sector>::new();
    if procedural{
-    let words=source.recipes();let bytes=words.len() as u64*4;
+    let original=source.recipes();
+    let normal_words=if stable_normals{Some(recipe_normals::append(original)?)}else{None};
+    let words=normal_words.as_deref().unwrap_or(original);let bytes=words.len() as u64*4;
     if words.len()<=256||bytes>binding||static_bytes+bytes>budget{return Err("PROC4 per-model shared descriptors exceed GPU binding or budget".into());}
     palettes.push(upload(d,"Igor PROC4 shared recipes and palette",bytemuck::cast_slice(words)));
     static_bytes+=bytes;
@@ -343,7 +351,7 @@ impl PointRenderer{
   let composite_shader=d.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("Igor point depth composite"),source:wgpu::ShaderSource::Wgsl(COMPOSITE.into())});
   let stride=(size_of::<Params>() as u64).div_ceil(u64::from(limits.min_uniform_buffer_offset_alignment).max(1))*u64::from(limits.min_uniform_buffer_offset_alignment).max(1);
   let radius=env("IGOR_SPLAT_RADIUS",2u32).min(12);
-  Ok(Self{pages,templates,palettes,sun_depth,materials,atlas,atlas_sampler,alpha_masks,procedural,submitted:[0;128],dirs,index_mode,adaptive:false,work:PointWork::default(),receiver:crate::shadow_receiver::Receiver::new(d),shadow_cache:None,fused,packed_jobs,layout,composite_layout,composite_pl,composite_shader,pipelines:HashMap::new(),compute,targets:None,stride,static_bytes,budget,radius})
+  Ok(Self{pages,templates,palettes,sun_depth,materials,atlas,atlas_sampler,alpha_masks,procedural,submitted:[0;128],dirs,index_mode,adaptive:false,work:PointWork::default(),receiver:crate::shadow_receiver::Receiver::new(d),shadow_cache:None,fused,packed_jobs,stable_normals,layout,composite_layout,composite_pl,composite_shader,pipelines:HashMap::new(),compute,targets:None,stride,static_bytes,budget,radius})
  }
  fn ensure_targets(&mut self,d:&wgpu::Device,w:u32,h:u32,jobs:u64,uniforms:u64,mark_bytes:u64)->Result<(),Error>{
   let r=self.radius;
@@ -351,8 +359,10 @@ impl PointRenderer{
   let min_job=if self.packed_jobs{size_of::<bit_packed::PackedJob>()}else{size_of::<Job>()};
   let jb=jobs.max(min_job as u64).next_power_of_two();let ub=uniforms.max(self.stride).next_power_of_two();
   let mark_capacity=if mark_bytes==0{0}else{mark_bytes.next_power_of_two()};
-  let pb=pixel_bytes(w,h,r)+mark_capacity;
-  let fused_bytes=if self.fused{u64::from(w+2*r)*u64::from(h+2*r)*8}else{0};
+  let centers=u64::from(w+2*r)*u64::from(h+2*r);
+  let normal_bytes=if self.stable_normals{centers*4}else{0};
+  let pb=pixel_bytes(w,h,r)+normal_bytes+mark_capacity;
+  let fused_bytes=if self.fused{centers*if self.stable_normals{16}else{8}}else{0};
   if pb.max(jb).max(fused_bytes)>d.limits().max_storage_buffer_binding_size as u64||ub>d.limits().max_buffer_size||self.static_bytes+jb+ub+pb+fused_bytes+u64::from(w)*u64::from(h)*8>self.budget{return Err("point frame buffers exceed device or GPU budget".into());}
   let jobs=buf(d,"Igor frame point jobs",jb,wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_DST);
   let uniform=buf(d,"Igor point parameters",ub,wgpu::BufferUsages::UNIFORM|wgpu::BufferUsages::COPY_DST);
@@ -766,7 +776,7 @@ impl PointRenderer{
    wind:[wind_dir.x,wind_dir.z,if native_view(){ref_anchor.length() as f32}else{0.0},env("IGOR_FOG_DENSITY",0.0018f32).clamp(0.0,0.03)],
    sun:map_sun.extend(shadow_on as u32 as f32).to_array(),shadow0:map_centers[0].extend(spans[0]).to_array(),shadow1:map_centers[1].extend(spans[1]).to_array(),
    lighting:[lighting as u32 as f32,ao as u32 as f32,mark_owner as u32 as f32,if self.procedural{4.0}else{0.0}],
-   atmosphere:[cam.exposure_scale,(u32::from(hierarchy)| (u32::from(shared)<<1) | (near_density<<2) | (far_smooth<<6) | (small_headers<<7) | (live_z<<8) | (shadow_basis<<9)) as f32,pixel_offset[0],pixel_offset[1]],
+   atmosphere:[cam.exposure_scale,(u32::from(hierarchy)| (u32::from(shared)<<1) | (near_density<<2) | (far_smooth<<6) | (small_headers<<7) | (live_z<<8) | (shadow_basis<<9) | (u32::from(self.stable_normals)<<10)) as f32,pixel_offset[0],pixel_offset[1]],
    viewport:[view.viewport_origin[0] as f32,view.viewport_origin[1] as f32,env("IGOR_FOREST_HIZ_REFINE",1u32).min(1) as f32,env("IGOR_FOREST_EARLY_Z",1u32).min(1) as f32],
   };
   if !job_bytes.is_empty(){q.write_buffer(&target.jobs,0,job_bytes);}
@@ -804,7 +814,10 @@ impl PointRenderer{
    });
   };
   if let Some(keys)=&target.fused_keys{encoder.clear_buffer(keys,0,None);}
-  if mark_bytes>0{encoder.clear_buffer(&target.pixels,pixel_bytes(w,h,self.radius),Some(mark_bytes));}
+  if mark_bytes>0{
+   let normal_bytes=if self.stable_normals{u64::from(w+2*self.radius)*u64::from(h+2*self.radius)*4}else{0};
+   encoder.clear_buffer(&target.pixels,pixel_bytes(w,h,self.radius)+normal_bytes,Some(mark_bytes));
+  }
   if shadow_on&&!reused{
    stage(encoder,"igor_shadow_clear",&[(10,0,0,SHADOW_RES.div_ceil(8),SHADOW_RES.div_ceil(8))]);
    let commands:Vec<_>=shadow_batches.iter().enumerate().map(|(i,b)|(11,b.page,batches.len()+i+1,b.width,b.len)).collect();
