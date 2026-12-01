@@ -31,7 +31,7 @@ struct Params {
 @group(0) @binding(9) var<storage, read_write> surface_samples: array<atomic<u32>>;
 
 const TAU: f32 = 6.28318530718;
-const WAVE_BOUND: f32 = 8.0;
+const WAVE_BOUND: f32 = 12.0;
 const GEOMETRY_END: f32 = 2.5;
 
 fn unit(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
@@ -179,51 +179,135 @@ fn group_gradient(phases: vec2<f32>, up: vec3<f32>) -> vec3<f32> {
 fn shallow_scale(depth: f32) -> f32 {
     return 0.24 + 0.76 * smoothstep(0.0, 4.0, depth);
 }
-// Geometry needs height only. Do not compute derivatives for millions of
-// candidates that are discarded by the depth pass.
-fn wave_height(base: vec3<f32>, bed: Bed) -> f32 {
+// Gerstner-type displacement: horizontal convergence sharpens the crest.
+// The same world-space phase drives all samples, regardless of sampling LOD.
+// Stronger convergence and forward crest lean in the shallow surf.
+fn geometry_band(base: vec3<f32>) -> f32 {
+    return 1.0 - smoothstep(1.0, GEOMETRY_END, length(base) * pixel_angle());
+}
+fn coastal_factor(depth: f32) -> f32 {
+    return 1.0 - smoothstep(1.0, 12.0, depth);
+}
+fn orbit_strength(depth: f32) -> f32 {
+    return mix(0.62, 1.05, coastal_factor(depth));
+}
+struct Displacement {
+    height: f32,
+    horizontal: vec3<f32>,
+}
+fn wave_displacement(base: vec3<f32>, up: vec3<f32>, bed: Bed) -> Displacement {
     let depth = max(-bed.height, 0.0);
-    let footprint = length(base) * pixel_angle();
-    let band = 1.0 - smoothstep(1.0, GEOMETRY_END, footprint);
-    var height = 0.0;
+    let coastal = coastal_factor(depth);
+    let skew = 0.10 + 0.12 * coastal;
+    let lean = 0.10 * coastal;
+    let scale = shallow_scale(depth) * geometry_band(base)
+        * group_amplitude(group_phases(base));
+    var h = 0.0;
+    var horizontal = vec3<f32>(0.0);
     for (var i = 0u; i < 6u; i++) {
         let w = p.waves[i];
         let phase = dot(base, w.direction.xyz) * w.direction.w + w.phase.y;
         let c = cos(phase);
-        // Sharper crests and broader troughs without folding the surface.
-        height += w.phase.x * (c + 0.10 * (2.0 * c * c - 1.0));
+        let sn = sin(phase);
+        let travel = w.direction.xyz - up * dot(w.direction.xyz, up);
+        h += w.phase.x * (c + skew * (2.0 * c * c - 1.0) + lean * 2.0 * sn * c);
+        horizontal -= travel * (w.phase.x * sn);
     }
-    return height * shallow_scale(depth) * band * group_amplitude(group_phases(base));
+    return Displacement(h * scale, horizontal * (scale * orbit_strength(depth)));
 }
-// Shade only the winning point, with an individually filtered wave spectrum.
-// Keep far water optically animated even where its geometry becomes subpixel.
-fn optical_gradient(base: vec3<f32>, up: vec3<f32>, bed: Bed) -> vec3<f32> {
+// A single bounded inverse correction for the projected position. This is
+// not ray marching: estimate the material coordinate from the displaced point.
+// Use the exact same horizontal displacement formula as the generation pass.
+fn inverse_material_position(spatial: vec3<f32>, up: vec3<f32>, bed: Bed) -> vec3<f32> {
+    let band = geometry_band(spatial);
+    if band <= 0.0 { return spatial; }
+    let depth = max(-bed.height, 0.0);
+    let scale = shallow_scale(depth) * band * orbit_strength(depth)
+        * group_amplitude(group_phases(spatial));
+    var offset = vec3<f32>(0.0);
+    for (var i = 0u; i < 6u; i++) {
+        let w = p.waves[i];
+        let phase = dot(spatial, w.direction.xyz) * w.direction.w + w.phase.y;
+        let travel = w.direction.xyz - up * dot(w.direction.xyz, up);
+        offset -= travel * (w.phase.x * sin(phase));
+    }
+    return spatial - offset * scale;
+}
+
+struct WaveOptics {
+    gradient: vec3<f32>,
+    foam: f32,
+}
+// Shade only the winning point. Use a local horizontal Jacobian to account
+// for the converging Gerstner orbits in the surface normal. Derivatives of
+// the slowly varying horizontal envelope are omitted for this approximation.
+fn optical_surface(base: vec3<f32>, up: vec3<f32>, bed: Bed, surface_height: f32) -> WaveOptics {
     let depth = max(-bed.height, 0.0);
     let scale = shallow_scale(depth);
     let scale_gradient = -0.76 * bed.slope * smooth_derivative(depth, 0.0, 4.0);
+    let coastal = coastal_factor(depth);
+    let skew = 0.10 + 0.12 * coastal;
+    let lean = 0.10 * coastal;
     let footprint = max(length(base) * pixel_angle(), 0.025);
     let phases = group_phases(base);
     let envelope = group_amplitude(phases);
     let envelope_gradient = group_gradient(phases, up);
+    let orbit = scale * envelope * geometry_band(base) * orbit_strength(depth);
+    let tangent_wind = p.wind.xyz - up * dot(p.wind.xyz, up);
+    let fallback = unit(cross(p.wave_side.xyz, up), vec3<f32>(1.0, 0.0, 0.0));
+    let axis = unit(tangent_wind, fallback);
+    let side = unit(cross(up, axis), p.wave_side.xyz);
+    var jxx = 1.0;
+    var jxy = 0.0;
+    var jyy = 1.0;
     var gradient = vec3<f32>(0.0);
     var carrier_sum = 0.0;
+    var crest_sum = 0.0;
     for (var i = 0u; i < 8u; i++) {
         let w = p.waves[i];
         let k = w.direction.w;
         let band = 1.0 - smoothstep(0.65, 2.0, k * footprint);
-        if band <= 0.0 { continue; }
+        if band <= 0.0 && (i >= 6u || orbit <= 0.0) { continue; }
         let phase = dot(base, w.direction.xyz) * k + w.phase.y;
-        let tangent = (w.direction.xyz - up * dot(w.direction.xyz, up)) * k;
+        let travel = w.direction.xyz - up * dot(w.direction.xyz, up);
         let c = cos(phase);
-        let s = sin(phase);
-        let harmonic = select(0.10, 0.0, i >= 6u);
+        let sn = sin(phase);
+        let h2 = select(skew, 0.0, i >= 6u);
+        let l2 = select(lean, 0.0, i >= 6u);
         let strength = select(1.0, 1.35, i >= 6u);
-        let a = w.phase.x * band * strength;
-        gradient += a * (-s - 4.0 * harmonic * s * c) * tangent;
-        carrier_sum += a * (c + harmonic * (2.0 * c * c - 1.0));
+        let amplitude = w.phase.x * band * strength;
+        let shape = c + h2 * (2.0 * c * c - 1.0) + l2 * 2.0 * sn * c;
+        gradient += amplitude * (-sn - 4.0 * h2 * sn * c
+            + 2.0 * l2 * (c * c - sn * sn)) * k * travel;
+        carrier_sum += amplitude * shape;
+        if i < 6u {
+            let tx = dot(travel, axis);
+            let ty = dot(travel, side);
+            let compression = orbit * w.phase.x * k * c;
+            jxx -= compression * tx * tx;
+            jxy -= compression * tx * ty;
+            jyy -= compression * ty * ty;
+            crest_sum += amplitude * max(c, 0.0);
+        }
     }
-    return gradient * scale * envelope
+    let raw = gradient * scale * envelope
         + carrier_sum * (scale_gradient * envelope + envelope_gradient * scale);
+    let gx = dot(raw, axis);
+    let gy = dot(raw, side);
+    let det = max(jxx * jyy - jxy * jxy, 0.18);
+    let corrected = axis * ((jyy * gx - jxy * gy) / det)
+        + side * ((jxx * gy - jxy * gx) / det);
+    // Thin crest aeration and shore wash, not a persistent fluid simulation.
+    let surf = 1.0 - smoothstep(2.0, 7.0, depth);
+    let breaking = smoothstep(0.35, 0.85, surface_height / max(depth, 0.55));
+    let crest = smoothstep(0.45, 1.45, crest_sum * scale * envelope);
+    let wash = 1.0 - smoothstep(0.025, 0.40, surface_height - bed.height);
+    let shallow = 1.0 - smoothstep(0.05, 0.75, abs(bed.height));
+    let foam = clamp(max(surf * breaking * crest * 0.76,
+        wash * shallow * smoothstep(0.04, 0.30, surface_height) * 0.48)
+        * smoothstep(0.20, 0.85, p.optics.y)
+        * (1.0 - smoothstep(0.8, 2.5, footprint)), 0.0, 1.0);
+    return WaveOptics(corrected, foam);
 }
 
 fn mean_position(at: vec3<f32>) -> vec3<f32> {
@@ -284,9 +368,15 @@ fn generate_surface_points(
     let outward = radial(base);
     let bed = seabed(base, outward);
     if bed.ocean < 0.025 { return; }
-    let displacement = wave_height(base, bed);
-    if displacement <= bed.height + 0.005 { return; }
-    let at = base + outward * displacement;
+    let displacement = wave_displacement(base, outward, bed);
+    let at = base + outward * displacement.height + displacement.horizontal;
+    // In the surf the displaced point may move onto the beach or back into
+    // the sea. Test the actual destination, not the original grid sample.
+    var destination = bed;
+    if bed.height > -12.0 {
+        destination = seabed(at, radial(at));
+    }
+    if destination.ocean < 0.025 || displacement.height <= destination.height + 0.005 { return; }
     let z = dot(at, p.forward.xyz);
     if z <= p.forward.w { return; }
     let projected = project(at, z);
@@ -412,10 +502,18 @@ fn generate_ocean(
         // during generation. Only newly interpolated pixels need validation.
         if missing && d > 0.0 {
             let at = primary * (p.forward.w / d);
-            let base = mean_position(at);
-            let bed = seabed(base, radial(base));
-            let residual = abs(elevation(at) - wave_height(base, bed));
-            let tolerance = max(0.08, length(at) * pixel_angle() * 0.8);
+            let spatial = mean_position(at);
+            let up = radial(spatial);
+            let bed = seabed(spatial, up);
+            let material = inverse_material_position(spatial, up, bed);
+            var source_bed = bed;
+            if bed.height > -12.0 { source_bed = seabed(material, radial(material)); }
+            let displacement = wave_displacement(material, up, source_bed);
+            let residual = abs(elevation(at) - displacement.height);
+            // The one-step inverse is approximate; allow its small horizontal
+            // residual times the maximum plausible local surface slope.
+            let error = length(material + displacement.horizontal - spatial);
+            let tolerance = max(0.08, length(at) * pixel_angle() * 0.8) + min(error * 0.7, 0.45);
             if bed.ocean < 0.025 || p.forward.w / d >= opaque_z
                 || residual > tolerance || elevation(at) <= bed.height + 0.005 { d = 0.0; }
         }
@@ -423,12 +521,14 @@ fn generate_ocean(
         if d > 0.0 {
             let z = p.forward.w / d;
             let at = primary * z;
-            let base = mean_position(at);
-            let up = radial(base);
-            let bed = seabed(base, up);
-            var normal = normalize(up - optical_gradient(base, up, bed));
+            let spatial = mean_position(at);
+            let up = radial(spatial);
+            let bed = seabed(spatial, up);
+            let material = inverse_material_position(spatial, up, bed);
+            let optical = optical_surface(material, up, bed, elevation(at));
+            var normal = normalize(up - optical.gradient);
             if dot(normal, ray) > 0.0 { normal = -normal; }
-            color = shade(pixel, at, ray, up, normal, bed, 0.0, z);
+            color = shade(pixel, at, ray, up, normal, bed, optical.foam, z);
         }
         textureStore(point_depth, pixel, vec4<f32>(d));
         if d > 0.0 {
