@@ -142,7 +142,7 @@ fn sync_point_exposure(
     let Ok(exposure) = cameras.single() else { return; };
     let scale = exposure.exposure() / (bevy::camera::Exposure { ev100: 13.0 }).exposure();
     if materials.get(&terrain.material).is_some_and(|m| m.point_transition.y != scale) {
-        if let Some(material) = materials.get_mut(&terrain.material) { material.point_transition.y = scale; }
+        if let Some(mut material) = materials.get_mut(&terrain.material) { material.point_transition.y = scale; }
     }
 }
 
