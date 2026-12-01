@@ -29,6 +29,9 @@ pub(super) fn install(app: &mut App) {
         .init_resource::<CloudMode>()
         .add_systems(Startup, spawn.after(WorldReady))
         .add_systems(Update, select_renderer);
+    if std::env::var("COLIBRI_CLOUDS").as_deref() == Ok("1") {
+        app.insert_resource(CloudMode::Colibri);
+    }
     volumetric::install(app);
 }
 
@@ -36,6 +39,7 @@ pub(super) fn install(app: &mut App) {
 enum CloudMode {
     #[default]
     Volumetric,
+    Colibri,
     Legacy,
     Clear,
 }
@@ -59,7 +63,8 @@ fn select_renderer(
 ) {
     if keyboard.is_some_and(|keys| keys.just_pressed(KeyCode::F6)) {
         *mode = match *mode {
-            CloudMode::Volumetric => CloudMode::Legacy,
+            CloudMode::Volumetric => CloudMode::Colibri,
+            CloudMode::Colibri => CloudMode::Legacy,
             CloudMode::Legacy => CloudMode::Clear,
             CloudMode::Clear => CloudMode::Volumetric,
         };
@@ -67,6 +72,7 @@ fn select_renderer(
             "Planetary clouds (F6): {}",
             match *mode {
                 CloudMode::Volumetric => "volumetric",
+                CloudMode::Colibri => "colibri points",
                 CloudMode::Legacy => "legacy",
                 CloudMode::Clear => "clear",
             }

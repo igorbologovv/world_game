@@ -55,6 +55,7 @@ fn enable_depth_sampling(mut views: Query<&mut Camera3d, (With<WorldCamera>, Add
 
 #[derive(Component)]
 struct CloudCamera {
+    points: bool,
     eye: DVec3,
     rotation: Quat,
     projection: Mat4,
@@ -79,7 +80,7 @@ fn extract_camera(
     time: Extract<Res<Time>>,
 ) {
     for (entity, cell, transform, exposure, projection) in &*cameras {
-        let active = **mode == CloudMode::Volumetric
+        let active = matches!(**mode, CloudMode::Volumetric | CloudMode::Colibri)
             && visibility.single().is_ok_and(|v| *v != Visibility::Hidden);
         let frame = root
             .as_ref()
@@ -92,6 +93,7 @@ fn extract_camera(
         };
 
         commands.entity(entity).insert(CloudCamera {
+            points: **mode == CloudMode::Colibri,
             eye: frame.grid_position_double(cell, transform),
             rotation: transform.rotation,
             projection: projection.get_clip_from_view(),
@@ -135,6 +137,8 @@ struct History {
     write: usize,
     previous: Option<Pose>,
     uniform: UniformBuffer<CloudUniform>,
+    point_mode: bool,
+    point_buffers: Option<PointBuffers>,
 }
 
 struct Pose {
@@ -179,6 +183,8 @@ impl History {
             write: 0,
             previous: None,
             uniform: UniformBuffer::default(),
+            point_mode: false,
+            point_buffers: None,
         }
     }
 
@@ -189,6 +195,10 @@ impl History {
         device: &RenderDevice,
         queue: &RenderQueue,
     ) {
+        if self.point_mode != camera.points {
+            self.previous = None;
+            self.point_mode = camera.points;
+        }
         let previous = self.previous.as_ref().filter(|last| {
             let dt = camera.elapsed - last.elapsed;
             let height = (camera.eye.length() - RADIUS).max(0.0);
@@ -204,7 +214,7 @@ impl History {
                 && (last.projection.y_axis.y - camera.projection.y_axis.y).abs() < 0.1
         });
         let previous_projection = previous.map_or(Mat4::IDENTITY, |last| {
-            let wind_motion = WIND.as_dvec3() * (camera.elapsed - last.elapsed);
+            let wind_motion = if camera.points { DVec3::ZERO } else { WIND.as_dvec3() * (camera.elapsed - last.elapsed) };
             let delta = (camera.eye - last.eye - wind_motion).as_vec3();
             let rotation = last.rotation.conjugate();
             last.projection * Mat4::from_rotation_translation(rotation, rotation * delta)
@@ -216,7 +226,7 @@ impl History {
             eye: camera.eye.as_vec3().extend(camera.eye.length() as f32),
             sun: camera.sun.extend(0.0),
             sunlight: camera.sunlight.extend(0.0),
-            wind_offset: (WIND.as_dvec3() * camera.elapsed).as_vec3().extend(0.0),
+            wind_offset: (WIND.as_dvec3() * camera.elapsed).as_vec3().extend(camera.elapsed as f32),
             radii: Vec4::new(
                 RADIUS as f32,
                 (RADIUS + WATER_SURFACE_ELEVATION) as f32,
@@ -251,6 +261,10 @@ struct CloudPipelines {
     temporal_id: CachedRenderPipelineId,
     upscale_ids: [CachedRenderPipelineId; 2],
     atmosphere_sampler: Sampler,
+    point_write: BindGroupLayoutDescriptor,
+    point_read: BindGroupLayoutDescriptor,
+    point_prepare: [CachedComputePipelineId; 2],
+    point_resolve: [CachedRenderPipelineId; 2],
 }
 
 fn init_pipelines(
@@ -262,7 +276,7 @@ fn init_pipelines(
 ) {
     let layout =
         |label, entries: &[BindGroupLayoutEntry]| BindGroupLayoutDescriptor::new(label, entries);
-    let stages = ShaderStages::FRAGMENT;
+    let stages = ShaderStages::FRAGMENT | ShaderStages::COMPUTE;
     let common = [
         layout(
             "cloud uniform and depth",
@@ -376,7 +390,47 @@ fn init_pipelines(
             Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING),
         )
     });
+    let point_write = layout(
+        "colibri cloud point buffers (write)",
+        &BindGroupLayoutEntries::sequential(ShaderStages::COMPUTE, (
+            storage_buffer_sized(false, None), storage_buffer_sized(false, None),
+        )),
+    );
+    let point_read = layout(
+        "colibri cloud point buffers (read)",
+        &BindGroupLayoutEntries::sequential(ShaderStages::FRAGMENT, (
+            storage_buffer_read_only_sized(false, None),
+            storage_buffer_read_only_sized(false, None),
+        )),
+    );
+    let point_prepare = [0, 1].map(|msaa| cache.queue_compute_pipeline(ComputePipelineDescriptor {
+        label: Some("colibri_cloud_prepare".into()),
+        layout: vec![common[msaa].clone(), march.clone(), point_write.clone()],
+        shader: assets.load("shaders/colibri_cloud_prepare.wesl"),
+        shader_defs: if msaa == 1 { vec!["CLOUD_MSAA".into()] } else { vec![] },
+        entry_point: Some("prepare_points".into()),
+        ..default()
+    }));
+    let point_resolve = [0, 1].map(|msaa| cache.queue_render_pipeline(RenderPipelineDescriptor {
+        label: Some("colibri_cloud_resolve".into()),
+        layout: vec![common[msaa].clone(), march.clone(), point_read.clone()],
+        vertex: fullscreen.to_vertex_state(),
+        fragment: Some(FragmentState {
+            shader: assets.load("shaders/colibri_cloud_resolve.wesl"),
+            entry_point: Some("resolve_points".into()),
+            constants: vec![],
+            shader_defs: if msaa == 1 { vec!["CLOUD_MSAA".into()] } else { vec![] },
+            targets: [RADIANCE, DISTANCES].into_iter().map(|format| Some(ColorTargetState {
+                format, blend: None, write_mask: ColorWrites::ALL,
+            })).collect(),
+        }),
+        ..default()
+    }));
     commands.insert_resource(CloudPipelines {
+        point_write,
+        point_read,
+        point_prepare,
+        point_resolve,
         common,
         resolve_uniform,
         march,
@@ -483,6 +537,60 @@ fn render_clouds(
         &BindGroupEntries::sequential((&current.radiance, &current.distances)),
     );
 
+    if camera.points {
+        let (Some(prepare), Some(point_resolve)) = (
+            cache.get_compute_pipeline(pipelines.point_prepare[variant]),
+            cache.get_render_pipeline(pipelines.point_resolve[variant]),
+        ) else { history.previous = None; return; };
+        if history.point_buffers.is_none() {
+            history.point_buffers = PointBuffers::new(&gpu, viewport);
+        }
+        let Some(buffers) = history.point_buffers.as_ref() else {
+            history.previous = None;
+            return;
+        };
+        let write = make_group(&pipelines.point_write, &BindGroupEntries::sequential((
+            buffers.points.as_entire_buffer_binding(), buffers.tiles.as_entire_buffer_binding(),
+        )));
+        let read = make_group(&pipelines.point_read, &BindGroupEntries::sequential((
+            buffers.points.as_entire_buffer_binding(), buffers.tiles.as_entire_buffer_binding(),
+        )));
+        ctx.command_encoder().clear_buffer(&buffers.tiles, 0, None);
+        {
+            let diagnostics = ctx.diagnostic_recorder();
+            let mut pass = ctx.command_encoder().begin_compute_pass(&ComputePassDescriptor {
+                label: Some("colibri_cloud_prepare"), ..default()
+            });
+            let diagnostics = diagnostics.as_deref();
+            let span = diagnostics.pass_span(&mut pass, "colibri_cloud_prepare");
+            pass.set_pipeline(prepare);
+            pass.set_bind_group(0, &common, &[]);
+            pass.set_bind_group(1, &density, &[]);
+            pass.set_bind_group(2, &write, &[]);
+            // 6 faces, 64x64 parent cells; near cells subdivide on the GPU.
+            pass.dispatch_workgroups(384, 2, 1);
+            span.end(&mut pass);
+        }
+        {
+            let diagnostics = ctx.diagnostic_recorder();
+            let mut pass = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
+                label: Some("colibri_cloud_resolve"),
+                color_attachments: &[
+                    attachment(&history.raw, true),
+                    attachment(&current.distances, true),
+                ],
+                ..default()
+            });
+            let diagnostics = diagnostics.as_deref();
+            let span = diagnostics.pass_span(&mut pass, "colibri_cloud_resolve");
+            pass.set_pipeline(point_resolve);
+            pass.set_bind_group(0, &common, &[]);
+            pass.set_bind_group(1, &density, &[]);
+            pass.set_bind_group(2, &read, &[]);
+            pass.draw(0..3, 0..1);
+            span.end(&mut pass);
+        }
+    } else {
     draw(
         &mut ctx,
         "cloud_ray_march",
@@ -495,6 +603,7 @@ fn render_clouds(
         ],
         None,
     );
+    }
     draw(
         &mut ctx,
         "cloud_temporal_resolve",
@@ -514,6 +623,42 @@ fn render_clouds(
         Some(viewport),
     );
     history.write = 1 - history.write;
+}
+
+// Keep a bounded, GPU-resident allocation across frames. Point records
+// occupy 48 bytes; tile slots use u32 indices. Only the tile counters/list
+// are cleared; point records are overwritten before publishing their indices.
+const POINT_LIMIT: u64 = 262_144;
+const TILE_EDGE: u32 = 8;
+const TILE_CAPACITY: u64 = 256;
+
+struct PointBuffers {
+    points: Buffer,
+    tiles: Buffer,
+}
+
+impl PointBuffers {
+    fn new(device: &RenderDevice, viewport: UVec4) -> Option<Self> {
+        let tile_x = u64::from(viewport.z.div_ceil(2).div_ceil(TILE_EDGE));
+        let tile_y = u64::from(viewport.w.div_ceil(2).div_ceil(TILE_EDGE));
+        let point_bytes = POINT_LIMIT * 48;
+        let tile_bytes = (2 + tile_x * tile_y * (1 + TILE_CAPACITY)) * 4;
+        let limits = device.limits();
+        let limit = u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
+        if point_bytes > limit || tile_bytes > limit {
+            warn!("Colibri clouds: storage buffer limit exceeded");
+            return None;
+        }
+        let allocate = |label, size| device.create_buffer(&BufferDescriptor {
+            label: Some(label), size,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Some(Self {
+            points: allocate("colibri cloud points", point_bytes),
+            tiles: allocate("colibri cloud tile lists", tile_bytes),
+        })
+    }
 }
 
 fn attachment(view: &TextureView, clear: bool) -> Option<RenderPassColorAttachment<'_>> {
