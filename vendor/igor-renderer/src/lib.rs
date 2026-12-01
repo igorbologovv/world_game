@@ -12,6 +12,8 @@ mod point_gpu;
 pub mod ocean;
 /// Experimental native point terrain.
 pub mod terrain;
+/// GPU-driven terrain projection and visibility with resident heightfield tiles.
+pub mod terrain_gpu;
 pub use point_gpu::{PointRenderer,PointRegion,PointView,PointWork};
 mod scene_canopy;
 mod shadow;

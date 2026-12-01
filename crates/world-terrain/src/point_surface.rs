@@ -7,7 +7,7 @@ use bevy::{
  renderer::{RenderContext,RenderDevice,RenderQueue,ViewQuery},sync_world::RenderEntity,texture::GpuImage,
  view::{ExtractedView,ViewDepthStencilTexture,ViewTarget},Extract,ExtractSchedule,RenderApp},
 };
-use igor_renderer::{PipelineKey,terrain::{Patch,TerrainRenderer,TerrainTextures,TerrainView}};
+use igor_renderer::{PipelineKey,terrain::{Patch,TerrainTextures,TerrainView},terrain_gpu::TerrainRenderer};
 use world_core::{planet::RADIUS,runtime::{GridCell,OpaquePointRendering,ReferenceFrames,WorldCamera}};
 use crate::{TerrainMaterial,terrain_surface::TerrainSurface};
 pub(super) fn enabled()->bool{std::env::var("IGOR_TERRAIN_POINTS").as_deref()==Ok("1")}
@@ -41,7 +41,7 @@ fn extract(mut frame:ResMut<Frame>,
   .map_or(Vec3::new(-0.5,0.8,0.3).normalize(),|(_,t)|t.back().as_vec3());
 }
 #[derive(Default)]
-struct State{renderer:Option<TerrainRenderer>,failed:bool,reported:bool}
+struct State{renderer:Option<TerrainRenderer>,failed:bool,last_report:Option<std::time::Instant>}
 fn draw(view:ViewQuery<(&ExtractedCamera,&ExtractedView,&ViewTarget,&ViewDepthStencilTexture,&Msaa,Option<&TemporalJitter>,Option<&MainPassResolutionOverride>)>,
  frame:Res<Frame>,images:Res<RenderAssets<GpuImage>>,device:Res<RenderDevice>,queue:Res<RenderQueue>,
  mut ctx:RenderContext,mut state:Local<State>){
@@ -78,9 +78,9 @@ fn draw(view:ViewQuery<(&ExtractedCamera,&ExtractedView,&ViewTarget,&ViewDepthSt
  timer.end(encoder);
  let work=match work{Ok(w)=>w,Err(e)=>{warn!("Colibri terrain point frame (no mesh fallback): {e}");state.failed=true;return;}};
  if work.cells==0{return;}
- if !state.reported{
-  info!("Colibri terrain points: {} heightfield regions, {} pixel candidates, {} groups ({} packed); near mesh hidden, NO underlay",work.cells,work.samples,work.tasks,work.packed_tasks);
-  state.reported=true;
+ if state.last_report.is_none() || (std::env::var("IGOR_TERRAIN_GPU_STATS").as_deref()==Ok("1") && state.last_report.is_some_and(|t|t.elapsed().as_secs_f32()>=1.0)){
+  info!("Colibri GPU terrain: {} resident tiles, {} source regions, {} geometry upload bytes, CPU {:.3} ms; NO underlay",work.patches,work.cells,work.upload_bytes,work.cpu_ms);
+  state.last_report=Some(std::time::Instant::now());
  }
  let mut pass=ctx.command_encoder().begin_render_pass(&bevy::render::render_resource::RenderPassDescriptor{
   label:Some("Colibri terrain point materials"),color_attachments:&[Some(color.get_color_attachment())],
