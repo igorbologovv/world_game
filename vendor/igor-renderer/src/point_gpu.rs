@@ -3,6 +3,7 @@ use crate::{Bounds, Camera, Models, Region, PipelineKey, Stats, packed_cache, en
 use glam::{Vec3,Vec4,Mat4,Quat,DVec3,DQuat};
 use crate::directional_index::{self,DirectionalIndex,RangeSet,MIN_INDEX_BLOCKS};
 #[path="spatial_lod.rs"] mod spatial_lod;
+#[path="bit_packed.rs"] mod bit_packed;
 use bytemuck::{Pod,Zeroable};
 use bevy_tasks::ComputeTaskPool;
 use std::{collections::{BTreeMap,HashMap},mem::size_of};
@@ -130,6 +131,7 @@ pub struct PointRenderer{
  receiver:crate::shadow_receiver::Receiver,
  shadow_cache:Option<ShadowCache>,
  fused:bool,
+ packed_jobs:bool,
 }
 fn native_view()->bool{std::env::var("IGOR_NATIVE_VIEW").as_deref()==Ok("1")&&env("IGOR_POINT_FOREST",1u32)!=0}
 const COMPOSITE:&str=r#"
@@ -213,6 +215,11 @@ impl PointRenderer{
   if model_bytes.saturating_add(SHADOW_BYTES)>budget{return Err("packed models exceed GPU budget; lower IGOR_DENSE_POINTS or IGOR_LIBRARY_DENSE_POINTS".into());}
   let procedural=models.point_procedural;
   let spatial=procedural&&env("IGOR_FOREST_SPATIAL_LOD",0u32)!=0;
+  let packed_jobs=procedural&&env("IGOR_FOREST_PACK_JOBS",0u32)!=0;
+  let pack_requested=procedural&&env("IGOR_FOREST_PACK_SEGMENTS",0u32)!=0;
+  let packed_segments=pack_requested&&models.point_sources.iter().all(|s|s.recipes().len()<=bit_packed::DESCRIPTOR_LIMIT);
+  if pack_requested&&!packed_segments{eprintln!("Igor segment packing unavailable: descriptor offset exceeds 22 bits; keeping full segment words");}
+  let mut segment_saved=0u64;
   let binding=u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
   let material_words=if procedural{bytemuck::cast_slice(&models.geometry.materials)}else{&[0u8;64]};
   let masks=if procedural{models.geometry.procedural_alpha_masks(env("IGOR_ALPHA_MASK_RES",512u32))}else{vec![u32::MAX;2]};
@@ -248,6 +255,13 @@ impl PointRenderer{
    }
    let (spacing,counts)=source.upload(|level,pts,blocks,pal|{
     let mut emit=|pts:&[u32],blocks:&[crate::dense_points::Block],runs:&[spatial_lod::Run]|->Result<(),Error>{
+    // Convert only the GPU copy after spatial repartition; existing cache and
+    // exact AABB/point sequence are unchanged.
+    let packed=if packed_segments{Some(bit_packed::pack_segments(pts,blocks)?)}else{None};
+    let (pts,blocks)=if let Some((words,bounds))=&packed{
+     segment_saved+=(pts.len()-words.len()) as u64*4;
+     (words.as_slice(),bounds.as_slice())
+    }else{(pts,blocks)};
     let bytes=pts.len() as u64*4+blocks.len() as u64*32;
     if static_bytes+bytes>budget||pts.len() as u64*4>binding||blocks.len() as u64*32>binding{return Err("point pages exceed device binding or budget".into());}
     if !procedural&&colors.len()==id*256{colors.extend_from_slice(pal);}
@@ -288,6 +302,8 @@ impl PointRenderer{
   }
   eprintln!("Igor forest PROC{}: {} models, {} pages, {:.1} MiB static",if procedural{4}else{0},templates.len(),pages.len(),static_bytes as f64/1048576.0);
   eprintln!("Igor IDX{index_mode}: {:.1} MiB CPU lookup tables",index_bytes as f64/1048576.0);
+  if packed_jobs{eprintln!("Igor packed jobs active: {} -> {} bytes",size_of::<Job>(),size_of::<bit_packed::PackedJob>());}
+  if packed_segments{eprintln!("Igor packed segments active: 12 -> 8 bytes, {:.1} MiB GPU page data saved",segment_saved as f64/1048576.0);}
   if !procedural{palettes.push(upload(d,"Igor point palettes",bytemuck::cast_slice(&colors)));}
   let sun_depth=buf(d,"Igor point sun maps",SHADOW_BYTES,wgpu::BufferUsages::STORAGE);
   let c=wgpu::ShaderStages::COMPUTE;
@@ -299,7 +315,7 @@ impl PointRenderer{
    entry(9,c,storage(true)),entry(10,c,wgpu::BindingType::Texture{sample_type:wgpu::TextureSampleType::Float{filterable:true},view_dimension:wgpu::TextureViewDimension::D2Array,multisampled:false}),entry(11,c,wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)),entry(12,c,storage(true)),
   ]});
   let pl=d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor{label:Some("Igor point compute layout"),bind_group_layouts:&[Some(&layout)],immediate_size:0});
-  let shader=d.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("Igor packed point shader"),source:wgpu::ShaderSource::Wgsl(include_str!("point_forest.wgsl").into())});
+  let shader=d.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("Igor packed point shader"),source:wgpu::ShaderSource::Wgsl(bit_packed::shader(include_str!("point_forest.wgsl"),packed_jobs,packed_segments).into())});
   let mut compute:Vec<wgpu::ComputePipeline>=["clear","depth","depth1","depth2","depth3","owner","hiz_fine","hiz_coarse","resolve","resolve_smooth","shadow_clear","shadow_paint","cull_jobs"].into_iter().map(|name|d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor{label:Some(name),layout:Some(&pl),module:&shader,entry_point:Some(name),compilation_options:Default::default(),cache:None})).collect();
   // No unsupported shader is compiled on devices without the native feature.
   let requested=env("IGOR_FOREST_FUSED",0u32)!=0;
@@ -315,7 +331,7 @@ impl PointRenderer{
    let (density,_)=density.split_once("fn paint(").expect("camera paint");
    let prefix=prefix.replace("var<storage,read_write> sun_depth:array<atomic<u32>>;","var<storage,read_write> fused_keys:array<atomic<u64>>;");
    let source=format!("{prefix}fn near_density({density}\n{}",include_str!("point_fused.wgsl"));
-   let module=d.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("Igor fused depth owner"),source:wgpu::ShaderSource::Wgsl(source.into())});
+   let module=d.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("Igor fused depth owner"),source:wgpu::ShaderSource::Wgsl(bit_packed::shader(&source,packed_jobs,packed_segments).into())});
    for name in ["fused_paint","fused_unpack"]{
     compute.push(d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor{label:Some(name),layout:Some(&pl),module:&module,entry_point:Some(name),compilation_options:Default::default(),cache:None}));
    }
@@ -327,12 +343,13 @@ impl PointRenderer{
   let composite_shader=d.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("Igor point depth composite"),source:wgpu::ShaderSource::Wgsl(COMPOSITE.into())});
   let stride=(size_of::<Params>() as u64).div_ceil(u64::from(limits.min_uniform_buffer_offset_alignment).max(1))*u64::from(limits.min_uniform_buffer_offset_alignment).max(1);
   let radius=env("IGOR_SPLAT_RADIUS",2u32).min(12);
-  Ok(Self{pages,templates,palettes,sun_depth,materials,atlas,atlas_sampler,alpha_masks,procedural,submitted:[0;128],dirs,index_mode,adaptive:false,work:PointWork::default(),receiver:crate::shadow_receiver::Receiver::new(d),shadow_cache:None,fused,layout,composite_layout,composite_pl,composite_shader,pipelines:HashMap::new(),compute,targets:None,stride,static_bytes,budget,radius})
+  Ok(Self{pages,templates,palettes,sun_depth,materials,atlas,atlas_sampler,alpha_masks,procedural,submitted:[0;128],dirs,index_mode,adaptive:false,work:PointWork::default(),receiver:crate::shadow_receiver::Receiver::new(d),shadow_cache:None,fused,packed_jobs,layout,composite_layout,composite_pl,composite_shader,pipelines:HashMap::new(),compute,targets:None,stride,static_bytes,budget,radius})
  }
  fn ensure_targets(&mut self,d:&wgpu::Device,w:u32,h:u32,jobs:u64,uniforms:u64,mark_bytes:u64)->Result<(),Error>{
   let r=self.radius;
   if self.targets.as_ref().is_some_and(|t|t.width==w&&t.height==h&&t.radius==r&&t.job_capacity>=jobs&&t.uniform_capacity>=uniforms&&t.mark_capacity>=mark_bytes){return Ok(());}
-  let jb=jobs.max(size_of::<Job>() as u64).next_power_of_two();let ub=uniforms.max(self.stride).next_power_of_two();
+  let min_job=if self.packed_jobs{size_of::<bit_packed::PackedJob>()}else{size_of::<Job>()};
+  let jb=jobs.max(min_job as u64).next_power_of_two();let ub=uniforms.max(self.stride).next_power_of_two();
   let mark_capacity=if mark_bytes==0{0}else{mark_bytes.next_power_of_two()};
   let pb=pixel_bytes(w,h,r)+mark_capacity;
   let fused_bytes=if self.fused{u64::from(w+2*r)*u64::from(h+2*r)*8}else{0};
@@ -697,7 +714,9 @@ impl PointRenderer{
   work.merge_ms=merge_start.elapsed().as_secs_f32()*1000.0;
   work.plan_ms=plan_start.elapsed().as_secs_f32()*1000.0;
   let n=batches.len()+shadow_batches.len();
-  self.ensure_targets(d,w,h,jobs.len() as u64*size_of::<Job>() as u64,self.stride*(n+1) as u64,mark_bytes)?;
+  let packed_jobs=if self.packed_jobs{Some(jobs.iter().map(bit_packed::PackedJob::from_job).collect::<Result<Vec<_>,_>>()?)}else{None};
+  let job_bytes:&[u8]=if let Some(packed)=&packed_jobs{bytemuck::cast_slice(packed)}else{bytemuck::cast_slice(&jobs)};
+  self.ensure_targets(d,w,h,job_bytes.len() as u64,self.stride*(n+1) as u64,mark_bytes)?;
   self.pipeline(d,key);
   let target=self.targets.as_ref().unwrap();
   // A short temporal reuse window, invalidated on stream or reference-frame
@@ -744,7 +763,7 @@ impl PointRenderer{
    atmosphere:[cam.exposure_scale,(u32::from(hierarchy)| (u32::from(shared)<<1) | (near_density<<2) | (far_smooth<<6)) as f32,pixel_offset[0],pixel_offset[1]],
    viewport:[view.viewport_origin[0] as f32,view.viewport_origin[1] as f32,env("IGOR_FOREST_HIZ_REFINE",1u32).min(1) as f32,env("IGOR_FOREST_EARLY_Z",1u32).min(1) as f32],
   };
-  if !jobs.is_empty(){q.write_buffer(&target.jobs,0,bytemuck::cast_slice(&jobs));}
+  if !job_bytes.is_empty(){q.write_buffer(&target.jobs,0,job_bytes);}
   let mut uniforms=vec![0u8;self.stride as usize*(n+1)];
   uniforms[..size_of::<Params>()].copy_from_slice(bytemuck::bytes_of(&p));
   let has_seed=work.seed_blocks>0;
