@@ -106,7 +106,7 @@ fn pixel_bytes(w:u32,h:u32,r:u32)->u64{
  let w=u64::from(w+2*r);let h=u64::from(h+2*r);
  w*h*8+16+4*(w.div_ceil(4)*h.div_ceil(4)+w.div_ceil(16)*h.div_ceil(16))
 }
-struct Targets{width:u32,height:u32,radius:u32,job_capacity:u64,uniform_capacity:u64,jobs:wgpu::Buffer,uniform:wgpu::Buffer,binds:Vec<wgpu::BindGroup>,present:wgpu::BindGroup}
+struct Targets{width:u32,height:u32,radius:u32,job_capacity:u64,uniform_capacity:u64,mark_capacity:u64,pixels:wgpu::Buffer,jobs:wgpu::Buffer,uniform:wgpu::Buffer,binds:Vec<wgpu::BindGroup>,present:wgpu::BindGroup}
 /// CPU-side submission counters; GPU culling can reject more blocks.
 #[derive(Clone,Copy,Debug,Default)]
 pub struct PointWork {
@@ -288,15 +288,16 @@ impl PointRenderer{
   let radius=env("IGOR_SPLAT_RADIUS",2u32).min(12);
   Ok(Self{pages,templates,palettes,sun_depth,materials,atlas,atlas_sampler,alpha_masks,procedural,submitted:[0;128],dirs,index_mode,adaptive:false,work:PointWork::default(),receiver:crate::shadow_receiver::Receiver::new(d),layout,composite_layout,composite_pl,composite_shader,pipelines:HashMap::new(),compute,targets:None,stride,static_bytes,budget,radius})
  }
- fn ensure_targets(&mut self,d:&wgpu::Device,w:u32,h:u32,jobs:u64,uniforms:u64)->Result<(),Error>{
+ fn ensure_targets(&mut self,d:&wgpu::Device,w:u32,h:u32,jobs:u64,uniforms:u64,mark_bytes:u64)->Result<(),Error>{
   let r=self.radius;
-  if self.targets.as_ref().is_some_and(|t|t.width==w&&t.height==h&&t.radius==r&&t.job_capacity>=jobs&&t.uniform_capacity>=uniforms){return Ok(());}
+  if self.targets.as_ref().is_some_and(|t|t.width==w&&t.height==h&&t.radius==r&&t.job_capacity>=jobs&&t.uniform_capacity>=uniforms&&t.mark_capacity>=mark_bytes){return Ok(());}
   let jb=jobs.max(size_of::<Job>() as u64).next_power_of_two();let ub=uniforms.max(self.stride).next_power_of_two();
-  let pb=pixel_bytes(w,h,r);
+  let mark_capacity=if mark_bytes==0{0}else{mark_bytes.next_power_of_two()};
+  let pb=pixel_bytes(w,h,r)+mark_capacity;
   if pb.max(jb)>d.limits().max_storage_buffer_binding_size as u64||ub>d.limits().max_buffer_size||self.static_bytes+jb+ub+pb+u64::from(w)*u64::from(h)*8>self.budget{return Err("point frame buffers exceed device or GPU budget".into());}
   let jobs=buf(d,"Igor frame point jobs",jb,wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_DST);
   let uniform=buf(d,"Igor point parameters",ub,wgpu::BufferUsages::UNIFORM|wgpu::BufferUsages::COPY_DST);
-  let pixels=buf(d,"Igor point depth owner Hi-Z",pb,wgpu::BufferUsages::STORAGE);
+  let pixels=buf(d,"Igor point depth owner Hi-Z",pb,wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_DST);
   let image=tex(d,w,h,wgpu::TextureFormat::Rgba8Unorm);
   let depth=tex(d,w,h,wgpu::TextureFormat::R32Float);
   let uniform_binding=||wgpu::BindingResource::Buffer(wgpu::BufferBinding{buffer:&uniform,offset:0,size:wgpu::BufferSize::new(size_of::<Params>() as u64)});
@@ -320,7 +321,7 @@ impl PointRenderer{
    wgpu::BindGroupEntry{binding:1,resource:wgpu::BindingResource::TextureView(&depth)},
    wgpu::BindGroupEntry{binding:2,resource:uniform_binding()},
   ]});
-  self.targets=Some(Targets{width:w,height:h,radius:r,job_capacity:jb,uniform_capacity:ub,jobs,uniform,binds,present});
+  self.targets=Some(Targets{width:w,height:h,radius:r,job_capacity:jb,uniform_capacity:ub,mark_capacity,pixels,jobs,uniform,binds,present});
   Ok(())
  }
  fn pipeline(&mut self,d:&wgpu::Device,key:PipelineKey){
@@ -565,10 +566,22 @@ impl PointRenderer{
     }
    }
   }
+  // Each camera job owns a disjoint range of per-block depth-winner flags.
+  let mark_owner=env("IGOR_FOREST_OWNER_MARKS",0u32)!=0;
+  let mut mark_count=0u32;
+  if mark_owner{
+   for b in &batches{
+    for j in &mut jobs[b.start as usize..(b.start+b.len) as usize]{
+     j._pad0=mark_count;
+     mark_count=mark_count.checked_add(j.n).ok_or("forest owner mark count overflow")?;
+    }
+   }
+  }
+  let mark_bytes=u64::from(mark_count)*4;
   work.merge_ms=merge_start.elapsed().as_secs_f32()*1000.0;
   work.plan_ms=plan_start.elapsed().as_secs_f32()*1000.0;
   let n=batches.len()+shadow_batches.len();
-  self.ensure_targets(d,w,h,jobs.len() as u64*size_of::<Job>() as u64,self.stride*(n+1) as u64)?;
+  self.ensure_targets(d,w,h,jobs.len() as u64*size_of::<Job>() as u64,self.stride*(n+1) as u64,mark_bytes)?;
   self.pipeline(d,key);
   let target=self.targets.as_ref().unwrap();
   let p=Params{
@@ -578,7 +591,7 @@ impl PointRenderer{
    flags:[0,0,self.radius,env("IGOR_SHELL_REACH",0u32).min(16)],
    wind:[wind_dir.x,wind_dir.z,if native_view(){ref_anchor.length() as f32}else{0.0},env("IGOR_FOG_DENSITY",0.0018f32).clamp(0.0,0.03)],
    sun:sun.extend(shadow_on as u32 as f32).to_array(),shadow0:centers[0].extend(spans[0]).to_array(),shadow1:centers[1].extend(spans[1]).to_array(),
-   lighting:[lighting as u32 as f32,ao as u32 as f32,0.0,if self.procedural{4.0}else{0.0}],
+   lighting:[lighting as u32 as f32,ao as u32 as f32,mark_owner as u32 as f32,if self.procedural{4.0}else{0.0}],
    atmosphere:[cam.exposure_scale,0.0,pixel_offset[0],pixel_offset[1]],
    viewport:[view.viewport_origin[0] as f32,view.viewport_origin[1] as f32,env("IGOR_FOREST_HIZ_REFINE",1u32).min(1) as f32,env("IGOR_FOREST_EARLY_Z",1u32).min(1) as f32],
   };
@@ -614,6 +627,7 @@ impl PointRenderer{
     }
    });
   };
+  if mark_bytes>0{encoder.clear_buffer(&target.pixels,pixel_bytes(w,h,self.radius),Some(mark_bytes));}
   if shadow_on{
    stage(encoder,"igor_shadow_clear",&[(10,0,0,SHADOW_RES.div_ceil(8),SHADOW_RES.div_ceil(8))]);
    let commands:Vec<_>=shadow_batches.iter().enumerate().map(|(i,b)|(11,b.page,batches.len()+i+1,b.width,b.len)).collect();

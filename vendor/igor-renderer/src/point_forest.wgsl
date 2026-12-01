@@ -42,6 +42,7 @@ fn fine_dims()->vec2<u32>{return (padded()+3u)/4u;}
 fn coarse_dims()->vec2<u32>{return (padded()+15u)/16u;}
 fn fine_base()->u32{return count()*2u+4u;}
 fn coarse_base()->u32{return fine_base()+fine_dims().x*fine_dims().y;}
+fn marks_base()->u32{return coarse_base()+coarse_dims().x*coarse_dims().y;}
 @compute @workgroup_size(8,8)
 fn hiz_fine(@builtin(global_invocation_id) id:vec3<u32>){
  if any(id.xy>=fine_dims()){return;}
@@ -178,6 +179,7 @@ fn deform_wind(rest:vec3<f32>,point_word:u32,job:Job)->vec3<f32>{
 var<workgroup> chosen:Block;
 var<workgroup> local_block:Block;
 var<workgroup> active_block:u32;
+var<workgroup> depth_winner:atomic<u32>;
 // Each workgroup covers a dense block of up to 512 samples. A compact
 // segment table maps sample IDs to neighboring surface recipes.
 var<workgroup> recipe_segments:array<vec3<u32>,512>;
@@ -336,13 +338,18 @@ fn paint(g:vec3<u32>,lane:u32,color_pass:bool,band:u32){
  if job.n==0u||g.x>=job.n{return;}
  let enabled=p.up.w>0.5;
  if enabled&&!color_pass&&job.band!=band{return;}
+ let track_owner=p.lighting.z>0.5;
+ let mark=marks_base()+job._pad0+g.x;
+ // A block that never equaled or lowered any depth cannot own a final pixel.
  if lane==0u{
+  if track_owner&&!color_pass{atomicStore(&depth_winner,0u);}
   var b=blocks[job_block_index(job,g.x)];local_block=b;b.count=b.count&0x7fffffffu;
   chosen=world_bounds(b,job);
   // Use swept bounds for visibility only, never for point decoding.
   let margin=vec3<f32>(abs(job.wind.x)+job.wind.w,job.wind.w*0.28,abs(job.wind.y)+job.wind.w);
   let swept=Block(chosen.lo-margin,chosen.start,chosen.hi+margin,chosen.count);
   active_block=select(0u,1u,visible(swept));
+  if color_pass&&track_owner&&atomicLoad(&pixels[mark])==0u{active_block=0u;}
   // Owner runs after the final depth reduction, even for seed batches.
   if active_block!=0u&&enabled&&(color_pass||p.flags.y!=0u)&&covered(swept){
    if !color_pass{atomicAdd(&pixels[count()*2u+2u],1u);atomicAdd(&pixels[count()*2u+3u],(b.count+job.stride-1u)/job.stride);}
@@ -356,6 +363,7 @@ fn paint(g:vec3<u32>,lane:u32,color_pass:bool,band:u32){
  if active_block==0u{return;}
  if p.lighting.w>0.5{load_recipe_segments(local_block,lane);workgroupBarrier();}
  let early_z=p.viewport.w>0.5&&p.lighting.w>2.5&&!color_pass&&job.band==3u;
+ var won=false;
  for(var j=lane*job.stride;j<chosen.count;j+=128u*job.stride){
   let sample_point=local_sample(local_block,j,!color_pass&&!early_z);if !sample_point.valid{continue;}let pt=sample_point.word;
   let local_pos=sample_point.pos;
@@ -383,11 +391,24 @@ fn paint(g:vec3<u32>,lane:u32,color_pass:bool,band:u32){
   }}
   else{
    if early_z{
-    if atomicLoad(&pixels[at])<=key{continue;}
+    let old=atomicLoad(&pixels[at]);
+    if old<=key{
+     // Equal-depth candidates still need owner tie-breaking; marking even
+     // invalid masked candidates here is conservative.
+     if track_owner&&old==key{won=true;}
+     continue;
+    }
     if !mask_coverage(sample_point.descriptor,sample_point.bary){continue;}
    }
-   atomicMin(&pixels[at],key);
+   if track_owner{
+    if atomicMin(&pixels[at],key)>=key{won=true;}
+   }else{atomicMin(&pixels[at],key);}
   }
+ }
+ if track_owner&&!color_pass{
+  if won{atomicOr(&depth_winner,1u);}
+  workgroupBarrier();
+  if lane==0u&&atomicLoad(&depth_winner)!=0u{atomicStore(&pixels[mark],1u);}
  }
 }
 @compute @workgroup_size(128)
