@@ -284,7 +284,7 @@ fn storage(read_only: bool) -> wgpu::BindingType {
 
 const SURF_COUNT: u32 = 4096;
 // 32 x 32 x 12 one-meter buckets, 16 particle indices per bucket.
-const SURF_GRID_WORDS: u64 = 32 * 32 * 12 * 17;
+const SURF_GRID_WORDS: u64 = 32 * 32 * 12 * 17 + 64 * 64;
 const SURF_RECORD_BYTES: u64 = 32;
 
 struct SurfSimulation {
@@ -355,7 +355,15 @@ struct Compute {
     surf_bin: wgpu::ComputePipeline,
     surf_step: wgpu::ComputePipeline,
     surf_project: wgpu::ComputePipeline,
+    surf_blend: wgpu::ComputePipeline,
     surface: wgpu::ComputePipeline,
+}
+
+fn ocean_sample_bytes(size: [u32; 2], planes: u64) -> u64 {
+    let pixels = u64::from(size[0]) * u64::from(size[1]);
+    let reduced = u64::from(size[0].div_ceil(4)) * u64::from(size[1].div_ceil(4));
+    let words = if planes == 3 { (3 * pixels).max(2 * pixels + 4 * reduced) } else { 2 * pixels };
+    words * 4
 }
 
 struct Targets {
@@ -495,6 +503,7 @@ impl OceanRenderer {
         let surf_bin = make("bin_surf_particles");
         let surf_step = make("step_surf_particles");
         let surf_project = make("project_surf_particles");
+        let surf_blend = make("blend_surf_particles");
         let surface = make("generate_ocean");
         Compute {
             layout,
@@ -504,6 +513,7 @@ impl OceanRenderer {
             surf_bin,
             surf_step,
             surf_project,
+            surf_blend,
             surface,
         }
     }
@@ -535,7 +545,7 @@ impl OceanRenderer {
         let samples = buffer(
             device,
             "Igor water coverage and breaker samples",
-            u64::from(size[0]) * u64::from(size[1]) * 4 * planes,
+            ocean_sample_bytes(size, planes),
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         );
         let indirect = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -593,7 +603,7 @@ impl OceanRenderer {
         let water_mode = if physics_v3 { 3 } else if breaker_v2 { 2 } else if coverage_v1 { 1 } else { 0 };
         let planes = if breaker_v2 || physics_v3 { 3 } else { 2 };
         let limits = device.limits();
-        if u64::from(size[0]) * u64::from(size[1]) * 4 * planes
+        if ocean_sample_bytes(size, planes)
             > u64::from(limits.max_storage_buffer_binding_size)
         {
             return Err("ocean viewport exceeds the point depth storage binding size".into());
@@ -700,6 +710,8 @@ impl OceanRenderer {
                 pass.set_pipeline(&compute.surf_step);
                 pass.dispatch_workgroups(SURF_COUNT.div_ceil(64), 1, 1);
                 pass.set_pipeline(&compute.surf_project);
+                pass.dispatch_workgroups(SURF_COUNT, 1, 1);
+                pass.set_pipeline(&compute.surf_blend);
                 pass.dispatch_workgroups(SURF_COUNT, 1, 1);
             } else if breaker_v2 && !physics_v3 {
                 pass.set_pipeline(&compute.breaker);

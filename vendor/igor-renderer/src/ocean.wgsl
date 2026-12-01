@@ -1095,49 +1095,195 @@ fn step_surf_particles(@builtin(global_invocation_id) id: vec3<u32>) {
     }
 }
 
-// A physical particle is a coarse volume primitive; each screen sample
-// evaluates an analytic ellipsoid intersection. No mesh or billboard.
-@compute @workgroup_size(64)
-fn project_surf_particles(
-    @builtin(workgroup_id) group: vec3<u32>,
-    @builtin(local_invocation_index) lane: u32,
-) {
-    if group.x >= SURF_COUNT { return; }
-    let item = surf_particles[surf_destination() + group.x];
-    if item.position.w <= 0.0 { return; }
-    let at = surf_world(item.position.xyz);
-    let z = dot(at, p.forward.xyz);
-    let landed = item.velocity.w >= 0.75;
-    let radius = select(0.34, 0.42, landed);
-    let vertical = select(radius, 0.085, landed);
-    if z <= p.forward.w + 0.02 || sphere_outside_view(at, radius) { return; }
-    let projected = project(at, z);
-    let focal = max(abs(p.projection.x) * f32(p.viewport.x), abs(p.projection.y) * f32(p.viewport.y)) * 0.5;
-    // Deliberately bounded screen work per coarse particle. Very close
-    // particles may be clipped by this experimental budget.
-    let reach = i32(clamp(ceil(radius * focal / max(z - radius, 0.05) * 1.25), 1.0, 24.0));
-    let center = vec2<i32>(floor(projected));
-    let lo = max(center - vec2<i32>(reach), vec2<i32>(0));
-    let hi = min(center + vec2<i32>(reach), vec2<i32>(p.viewport.xy) - 1);
-    if any(hi < lo) { return; }
-    let size = vec2<u32>(hi - lo + 1);
-    let scale = vec3<f32>(radius, radius, vertical);
-    let origin = surf_local(at) / scale;
-    let foam = u32(round(clamp(item.velocity.w * smoothstep(0.0, 0.45, item.position.w), 0.0, 1.0) * 255.0));
-    for (var index = lane; index < size.x * size.y; index += 64u) {
-        let q = lo + vec2<i32>(i32(index % size.x), i32(index / size.x));
-        let ray = camera_ray(vec2<f32>(q) + 0.5);
-        let direction = surf_local(ray) / scale;
-        let a = dot(direction, direction);
-        let b = dot(origin, direction);
-        let discriminant = b*b - a * (dot(origin, origin) - 1.0);
-        if discriminant <= 0.0 { continue; }
-        let depth = (b - sqrt(discriminant)) / a;
-        if depth <= p.forward.w || depth >= scene_z(q + vec2<i32>(p.viewport.zw)) { continue; }
-        let packed = (bitcast<u32>(p.forward.w / depth) & 0xffffff00u) | max(1u, foam);
-        let dst = 2u * p.viewport.x * p.viewport.y + u32(q.x) + u32(q.y) * p.viewport.x;
-        atomicMax(&surface_samples[dst], packed);
+// Physical particles are control samples, not separately visible balls.
+// Project a support field at quarter resolution, then reconstruct a
+// weighted front layer. The third screen plane contains four reduced planes.
+const FOAM_OFFSET: u32 = 32u * 32u * 12u * 17u;
+const SURF_RADIUS: f32 = 0.65;
+fn surf_screen_size() -> vec2<u32> { return (p.viewport.xy + 3u) / 4u; }
+fn surf_screen_base(q: vec2<i32>) -> u32 {
+    let dims = surf_screen_size();
+    return 2u * p.viewport.x * p.viewport.y + 4u * (u32(q.x) + u32(q.y) * dims.x);
+}
+fn surf_screen_pixel(q: vec2<i32>) -> vec2<f32> {
+    return min((vec2<f32>(q) + 0.5) * 4.0, vec2<f32>(p.viewport.xy) - 0.5);
+}
+fn deposit_surf_foam(item: SurfParticle) {
+    // Foam is a continuous scalar field on the analytic water, never an
+    // opaque disc floating above it. Splat with a compact smooth kernel.
+    let center = vec2<i32>(floor((item.position.xy + 16.0) * 2.0));
+    let strength = item.velocity.w * smoothstep(0.0, 0.65, item.position.w);
+    for (var y = -2; y <= 2; y++) {
+        for (var x = -2; x <= 2; x++) {
+            let q = center + vec2<i32>(x, y);
+            if any(q < vec2<i32>(0)) || any(q >= vec2<i32>(64)) { continue; }
+            let pos = (vec2<f32>(q) + 0.5) * 0.5 - 16.0;
+            let w = 1.0 - smoothstep(0.0, 1.0, length(pos - item.position.xy));
+            let addr = FOAM_OFFSET + u32(q.x + 64 * q.y);
+            atomicMax(&surf_buckets[addr], u32(round(strength * w * 65535.0)));
+        }
     }
+}
+fn foam_cell(q: vec2<i32>) -> f32 {
+    if any(q < vec2<i32>(0)) || any(q >= vec2<i32>(64)) { return 0.0; }
+    return f32(atomicLoad(&surf_buckets[FOAM_OFFSET + u32(q.x + 64 * q.y)])) / 65535.0;
+}
+fn physical_foam(relative: vec3<f32>) -> f32 {
+    if p.physics_origin.w == 0.0 { return 0.0; }
+    let local_pos = surf_local(relative - p.physics_origin.xyz);
+    if any(abs(local_pos.xy) >= vec2<f32>(16.5)) { return 0.0; }
+    let uv = (local_pos.xy + 16.0) * 2.0 - 0.5;
+    let q = vec2<i32>(floor(uv));
+    let f = fract(uv);
+    let density = mix(mix(foam_cell(q), foam_cell(q + vec2<i32>(1,0)), f.x),
+        mix(foam_cell(q + vec2<i32>(0,1)), foam_cell(q + vec2<i32>(1,1)), f.x), f.y);
+    let world_uv = p.optics.zw + vec2<f32>(dot(relative,p.wind.xyz),dot(relative,p.wave_side.xyz));
+    let lace = smoothstep(0.23,0.70,foam_noise(world_uv*2.8,8191u));
+    return clamp(density * mix(0.45,1.15,lace),0.0,1.0);
+}
+struct SurfBounds { low: vec2<i32>, high: vec2<i32>, valid: bool }
+fn surf_bounds(at: vec3<f32>) -> SurfBounds {
+    let z = dot(at,p.forward.xyz);
+    let radius = SURF_RADIUS;
+    let dims = vec2<i32>(surf_screen_size());
+    let empty = SurfBounds(vec2<i32>(0),vec2<i32>(-1),false);
+    if z + radius <= p.forward.w { return empty; }
+    // A sphere crossing the near plane really can cover the entire view.
+    // Work is at quarter resolution, not truncated to a fixed square.
+    if z <= radius + p.forward.w {
+        return SurfBounds(vec2<i32>(0), dims - 1, true);
+    }
+    let v = vec2<f32>(dot(at,p.right.xyz),dot(at,p.up.xyz));
+    let ndc = v * p.projection.xy / z - p.projection.zw;
+    let extent = abs(p.projection.xy) * radius * (vec2<f32>(1.0) + abs(v)/z) / (z-radius);
+    let center = (ndc * vec2<f32>(0.5,-0.5)+0.5)*vec2<f32>(p.viewport.xy);
+    let reach = extent*0.5*vec2<f32>(p.viewport.xy);
+    let low = max(vec2<i32>(floor((center-reach)/4.0))-1,vec2<i32>(0));
+    let high = min(vec2<i32>(ceil((center+reach)/4.0))+1,dims-1);
+    return SurfBounds(low,high,all(high>=low));
+}
+// Returns front depth in view units, and a radial kernel weight. A broader
+// support than the physical spacing lets neighboring control volumes overlap.
+fn surf_intersection(at: vec3<f32>, q: vec2<i32>) -> vec2<f32> {
+    let pix = surf_screen_pixel(q);
+    let ray = camera_ray(pix);
+    let a = dot(ray,ray);
+    let b = dot(at,ray);
+    let middle = b/a;
+    let offset = at - ray*middle;
+    let radial2 = dot(offset,offset)/(SURF_RADIUS*SURF_RADIUS);
+    if radial2 >= 1.0 { return vec2<f32>(0.0); }
+    let root = SURF_RADIUS * sqrt((1.0-radial2)/a);
+    let z = middle-root;
+    if z <= p.forward.w || z >= scene_z(vec2<i32>(pix)+vec2<i32>(p.viewport.zw)) {
+        return vec2<f32>(0.0);
+    }
+    let k = 1.0-radial2;
+    return vec2<f32>(z,k*k);
+}
+
+@compute @workgroup_size(64)
+fn project_surf_particles(@builtin(workgroup_id) group: vec3<u32>,
+    @builtin(local_invocation_index) lane: u32) {
+    if group.x >= SURF_COUNT { return; }
+    let item = surf_particles[surf_destination()+group.x];
+    if item.position.w <= 0.0 { return; }
+    if item.velocity.w >= 0.75 {
+        if lane == 0u { deposit_surf_foam(item); }
+        return;
+    }
+    let at = surf_world(item.position.xyz);
+    let rect = surf_bounds(at);
+    if !rect.valid { return; }
+    let dims = vec2<u32>(rect.high-rect.low+1);
+    for (var index=lane; index<dims.x*dims.y; index+=64u) {
+        let q = rect.low+vec2<i32>(i32(index%dims.x),i32(index/dims.x));
+        let hit_info = surf_intersection(at,q);
+        if hit_info.y < 0.04 { continue; }
+        atomicMax(&surface_samples[surf_screen_base(q)],bitcast<u32>(p.forward.w/hit_info.x));
+    }
+}
+
+// Blend only contributions close to the winning front layer. Integer sums
+// are bounded: 4096 slots * 256 weight * 1024 offset fits u32.
+@compute @workgroup_size(64)
+fn blend_surf_particles(@builtin(workgroup_id) group: vec3<u32>,
+    @builtin(local_invocation_index) lane: u32) {
+    if group.x >= SURF_COUNT { return; }
+    let item = surf_particles[surf_destination()+group.x];
+    if item.position.w <= 0.0 || item.velocity.w >= 0.75 { return; }
+    let at = surf_world(item.position.xyz);
+    let rect = surf_bounds(at);
+    if !rect.valid { return; }
+    let dims = vec2<u32>(rect.high-rect.low+1);
+    for (var index=lane; index<dims.x*dims.y; index+=64u) {
+        let q = rect.low+vec2<i32>(i32(index%dims.x),i32(index/dims.x));
+        let hit_info = surf_intersection(at,q);
+        if hit_info.y < 0.04 { continue; }
+        let addr = surf_screen_base(q);
+        let seed = bitcast<f32>(atomicLoad(&surface_samples[addr]));
+        if seed <= 0.0 { continue; }
+        let delta = max(hit_info.x - p.forward.w/seed,0.0);
+        if delta >= 0.85 { continue; }
+        let w = u32(round(256.0*hit_info.y*(1.0-smoothstep(0.25,0.85,delta))));
+        if w == 0u { continue; }
+        atomicAdd(&surface_samples[addr+1u],w);
+        atomicAdd(&surface_samples[addr+2u],w*u32(round(delta*1024.0)));
+        atomicAdd(&surface_samples[addr+3u],w*u32(round(clamp(item.velocity.w,0.0,1.0)*255.0)));
+    }
+}
+
+struct SurfLayer { depth: f32, foam: f32, confidence: f32 }
+fn surf_layer_cell(q: vec2<i32>) -> SurfLayer {
+    if any(q < vec2<i32>(0)) || any(q >= vec2<i32>(surf_screen_size())) {
+        return SurfLayer(0.0,0.0,0.0);
+    }
+    let addr = surf_screen_base(q);
+    let seed = bitcast<f32>(atomicLoad(&surface_samples[addr]));
+    let weight = f32(atomicLoad(&surface_samples[addr+1u]));
+    if seed <= 0.0 || weight <= 0.0 { return SurfLayer(0.0,0.0,0.0); }
+    let z = p.forward.w/seed+f32(atomicLoad(&surface_samples[addr+2u]))/(1024.0*weight);
+    let foam = f32(atomicLoad(&surface_samples[addr+3u]))/(255.0*weight);
+    // A single isolated sphere cannot create an opaque water surface.
+    let confidence = smoothstep(260.0,460.0,weight);
+    return SurfLayer(z,foam,confidence);
+}
+fn reconstruct_surf_layer(pixel: vec2<i32>) -> SurfLayer {
+    let coord = (vec2<f32>(pixel)+0.5)/4.0-0.5;
+    let q = vec2<i32>(floor(coord));
+    let f = fract(coord);
+    var nearest = 1e15;
+    var layers: array<SurfLayer,4>;
+    for (var i=0u;i<4u;i++) {
+        let v = surf_layer_cell(q+vec2<i32>(i32(i%2u),i32(i/2u)));
+        layers[i]=v;
+        if v.confidence>0.0 { nearest=min(nearest,v.depth); }
+    }
+    var total=0.0;
+    var depth=0.0;
+    var foam=0.0;
+    var confidence=0.0;
+    for (var i=0u;i<4u;i++) {
+        let v=layers[i];
+        let w=select(1.0-f.x,f.x,(i&1u)!=0u)*select(1.0-f.y,f.y,i>=2u);
+        if v.confidence<=0.0 || abs(v.depth-nearest)>0.85 { continue; }
+        let mass=w*v.confidence;
+        total+=mass;
+        depth+=v.depth*mass;
+        foam+=v.foam*mass;
+        confidence+=mass;
+    }
+    if total<0.08 { return SurfLayer(0.0,0.0,0.0); }
+    return SurfLayer(depth/total,foam/total,clamp(confidence,0.0,1.0));
+}
+fn surf_layer_normal(pixel: vec2<i32>, at: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
+    let a=reconstruct_surf_layer(pixel+vec2<i32>(2,0));
+    let b=reconstruct_surf_layer(pixel+vec2<i32>(0,2));
+    if min(a.confidence,b.confidence)<0.15 { return fallback; }
+    let va=camera_ray(vec2<f32>(pixel)+vec2<f32>(2.5,0.5))*a.depth-at;
+    let vb=camera_ray(vec2<f32>(pixel)+vec2<f32>(0.5,2.5))*b.depth-at;
+    if max(length(va),length(vb))>0.85 { return fallback; }
+    return unit(cross(va,vb),fallback);
 }
 
 var<workgroup> tile_visible: atomic<u32>;
@@ -1207,7 +1353,9 @@ fn generate_ocean(
             let optical = optical_surface(resolved_material, resolved_up, resolved_bed, elevation(at));
             var normal = normalize(resolved_up - optical.gradient);
             if dot(normal, ray) > 0.0 { normal = -normal; }
-            color = shade(pixel, at, ray, resolved_up, normal, resolved_bed, optical.foam, z);
+            var foam = optical.foam;
+            if p.sun.w > 2.5 { foam = max(foam, physical_foam(at)); }
+            color = shade(pixel, at, ray, resolved_up, normal, resolved_bed, foam, z);
         }
         if p.sun.w <= 0.5 {
             // Composite only the nearest visible droplet, using the existing
@@ -1228,7 +1376,26 @@ fn generate_ocean(
                 d = spray_depth;
             }
         }
-        if p.sun.w > 1.5 {
+        if p.sun.w > 2.5 && p.physics_origin.w != 0.0 {
+            let layer = reconstruct_surf_layer(pixel);
+            if layer.confidence > 0.15 && layer.depth > p.forward.w && layer.depth < opaque_z {
+                let depth = p.forward.w/layer.depth;
+                if depth > d {
+                    let at = primary*layer.depth;
+                    let up = radial(at);
+                    let bed = seabed(mean_position(at),up);
+                    if bed.ocean > 0.025 && elevation(at) > bed.height + 0.005 {
+                        var normal = surf_layer_normal(pixel,at,up);
+                        if dot(normal,ray)>0.0 { normal=-normal; }
+                        let liquid = shade(pixel,at,ray,up,normal,bed,layer.foam,layer.depth);
+                        let background = select(textureLoad(scene_color,frame_pixel,0).rgb,color,d>0.0);
+                        color=mix(background,liquid,smoothstep(0.15,0.65,layer.confidence));
+                        // Avoid writing nearly transparent edges as opaque water.
+                        if layer.confidence>0.35 || d==0.0 { d=depth; }
+                    }
+                }
+            }
+        } else if p.sun.w > 1.5 && p.sun.w < 2.5 {
             let key = breaker_sample(pixel);
             let lip_depth = bitcast<f32>(key & 0xffffff00u);
             if lip_depth > max(d, p.forward.w / opaque_z) {
