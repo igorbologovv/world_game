@@ -17,6 +17,9 @@ struct TileDesc{offset:[f32;4],rotation:[f32;4],scale:[f32;4]}
 #[derive(Clone,Copy,Pod,Zeroable)]
 struct Params{clip:[[f32;4];4],eye:[f32;4],right:[f32;4],up:[f32;4],forward:[f32;4],light:[f32;4],clearing:[f32;4],extent:[u32;4],tasks:[u32;4]}
 const CELL_BYTES:u64=80;
+// A wider 2D dispatch supports dense fern populations without forcing
+// the entire source count into the old fixed 256-column worst-case bound.
+fn paint_width(limit:u32)->u32{limit.min(4096)}
 #[derive(Default,Debug)]
 pub struct PlantWork{pub patches:usize,pub cells:usize,pub upload_bytes:u64,pub cpu_ms:f64}
 struct Buffer{gpu:wgpu::Buffer,capacity:u64}
@@ -63,7 +66,8 @@ impl PlantRenderer{
   let setup_common=common.replace("var<storage,read> cells:","var<storage,read_write> cells:");
   let plan_shader=shader(d,"plant GPU setup",format!("{setup_common}\n{}",include_str!("plant_points_plan.wgsl")));
   let plan=compute(d,&plan_layout,&plan_shader,"prepare_cells");
-  let finish_shader=shader(d,"plant indirect args",include_str!("terrain_gpu_indirect.wgsl").to_owned());
+  let width=paint_width(d.limits().max_compute_workgroups_per_dimension);
+  let finish_shader=shader(d,"plant indirect args",format!("const PAINT_WIDTH:u32={width}u;\n{}",include_str!("plant_points_indirect.wgsl")));
   let finish=compute(d,&finish_layout,&finish_shader,"finish");
   let paint_shader=shader(d,"plant GPU paint",format!("{common}\n{}",include_str!("plant_points_paint.wgsl")));
   let paint=["paint_small","paint_medium","paint_large"].map(|name|compute(d,&paint_layout,&paint_shader,name));
@@ -117,11 +121,12 @@ impl PlantRenderer{
   let regions=self.region_count;
   if regions==0{return Ok(PlantWork::default());}
   let wb=u64::from(pixels)*8;let cb=u64::from(regions)*CELL_BYTES;let lb=u64::from(regions)*12;
-  if wb.max(cb).max(lb)>limit{return Err("GPU plant storage exceeds device limit".into());}
+  if wb.max(cb).max(lb)>limit{return Err(format!("GPU plant storage exceeds device limit: {regions} regions, projected cells {cb} bytes, limit {limit} bytes").into());}
   let max_dispatch=limits.max_compute_workgroups_per_dimension;
-  if max_dispatch<256||u64::from(regions)*16>256*u64::from(max_dispatch){return Err("GPU plant indirect dispatch exceeds device limit".into());}
+  let paint_width=paint_width(max_dispatch);
+  if paint_width==0||u64::from(regions)*16>u64::from(paint_width)*u64::from(max_dispatch)||regions>u32::MAX/16{return Err(format!("GPU plant indirect dispatch exceeds device limit: {regions} regions, width {paint_width}, limit {max_dispatch}").into());}
   let groups=regions.div_ceil(128);
-  let width=groups.min(256);let height=groups.div_ceil(width);
+  let width=groups.min(paint_width);let height=groups.div_ceil(width);
   let s=storage_usage();
   self.cells.ensure(d,"GPU projected plant cells",cb,s);self.lists.ensure(d,"plant region lists",lb,s);self.winners.ensure(d,"plant winners",wb,s);
   let params=Params{clip:view.clip,eye:DVec3::from_array(view.eye).as_vec3().extend(view.radius).to_array(),right:Vec3::from_array(view.right).extend(0.0).to_array(),up:Vec3::from_array(view.up).extend(0.0).to_array(),forward:Vec3::from_array(view.forward).extend(0.0).to_array(),light:Vec3::from_array(view.sun).extend(view.exposure).to_array(),clearing:[time,0.0,0.0,0.0],extent:[view.size[0],view.size[1],u32::from(view.biome),u32::from(view.detail)],tasks:[regions,width,u32::from(view.debug),0]};

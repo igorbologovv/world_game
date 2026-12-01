@@ -44,7 +44,7 @@ fn extract(mut frame:ResMut<Frame>,
   .map_or(Vec3::new(-0.5,0.8,0.3).normalize(),|(_,t)|t.back().as_vec3());
 }
 #[derive(Default)]
-struct State{renderer:Option<PlantRenderer>,failed:bool,last_report:Option<std::time::Instant>}
+struct State{renderer:Option<PlantRenderer>,failed:bool,last_report:Option<std::time::Instant>,last_error:Option<std::time::Instant>}
 fn draw(view:ViewQuery<(&ExtractedCamera,&ExtractedView,&ViewTarget,&ViewDepthStencilTexture,&Msaa,Option<&TemporalJitter>,Option<&MainPassResolutionOverride>)>,
  frame:Res<Frame>,device:Res<RenderDevice>,queue:Res<RenderQueue>,mut ctx:RenderContext,mut state:Local<State>){
  if frame.camera!=Some(view.entity())||frame.patches.is_empty()||state.failed{return;}
@@ -73,7 +73,18 @@ fn draw(view:ViewQuery<(&ExtractedCamera,&ExtractedView,&ViewTarget,&ViewDepthSt
  let timer=diagnostics.time_span(encoder,"igor_plant_visibility");
  let work=renderer.prepare(gpu,&queue,encoder,key,v,&frame.patches,frame.time);
  timer.end(encoder);
- let work=match work{Ok(w)=>w,Err(e)=>{warn!("Colibri plant frame (no mesh fallback): {e}");state.failed=true;return;}};
+ let work=match work{
+  Ok(w)=>{state.last_error=None;w},
+  Err(e)=>{
+   // A changing resident set can exceed a limit transiently. Retry on
+   // subsequent frames, without restoring legacy meshes or spamming logs.
+   if state.last_error.is_none_or(|t|t.elapsed().as_secs_f32()>=1.0){
+    warn!("Colibri plant frame (will retry; no mesh fallback): {e}");
+    state.last_error=Some(std::time::Instant::now());
+   }
+   return;
+  }
+ };
  if work.cells==0{return;}
  if state.last_report.is_none()||(std::env::var("IGOR_PLANT_GPU_STATS").as_deref()==Ok("1")&&state.last_report.is_some_and(|t|t.elapsed().as_secs_f32()>=1.0)){
   info!("Colibri GPU plants: {} batches/instances, {} source regions, {} geometry upload bytes, CPU {:.3} ms; NO mesh fallback",work.patches,work.cells,work.upload_bytes,work.cpu_ms);
