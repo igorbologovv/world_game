@@ -3,6 +3,7 @@ pub(crate) mod canopy;
 mod debug;
 mod fern;
 mod ground_cover;
+mod plant_points;
 mod hybrid;
 mod library;
 mod lod;
@@ -147,6 +148,7 @@ impl Plugin for ProceduralForestPlugin {
         hybrid::install(app);
         app.add_plugins(fern::FernPlugin);
         ground_cover::install(app);
+        plant_points::install(app);
         canopy::install(app);
     }
 }

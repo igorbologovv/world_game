@@ -38,6 +38,7 @@ pub(super) struct Models {
     pub detail: [(Handle<Mesh>, Aabb); 3],
     pub detail_material: StandardMaterial,
     pub cards: MeshBuilder,
+    pub point_lods: Option<[std::sync::Arc<igor_renderer::plant_gpu::PlantGeometry>;3]>,
     pub card_material: StandardMaterial,
 }
 
@@ -119,6 +120,7 @@ pub(super) fn finish(
                     .into(),
             );
         }
+        let point_lods = crate::forest::plant_points::enabled().then(||std::array::from_fn(|i|crate::forest::plant_points::geometry(&sources[i].0)));
         let mut detail = Vec::with_capacity(3);
         for (geometry, _) in sources {
             let mut mesh = geometry.finish();
@@ -129,6 +131,7 @@ pub(super) fn finish(
         Ok(Models {
             detail: detail.try_into().ok().expect("three detailed LODs"),
             detail_material,
+            point_lods,
             cards,
             card_material,
         })

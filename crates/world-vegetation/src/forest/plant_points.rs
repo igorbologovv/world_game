@@ -1,0 +1,88 @@
+//! Colibri ground vegetation bridge. Source meshes are never submitted in point mode.
+use std::sync::Arc;
+use bevy::{
+ camera::{Exposure,MainPassResolutionOverride,Viewport},
+ core_pipeline::{core_3d::{main_opaque_pass_3d,main_transparent_pass_3d},schedule::Core3d,Core3dSystems},
+ math::DVec3,prelude::*,
+ render::{camera::{ExtractedCamera,TemporalJitter},diagnostic::RecordDiagnostics,
+ renderer::{RenderContext,RenderDevice,RenderQueue,ViewQuery},sync_world::RenderEntity,
+ view::{ExtractedView,ViewDepthStencilTexture,ViewTarget},Extract,ExtractSchedule,RenderApp},
+};
+use igor_renderer::{PipelineKey,terrain::TerrainView,plant_gpu::{PlantRenderer,PlantGeometry,PlantVertex,PlantPatch}};
+use world_core::{planet::RADIUS,runtime::{GridCell,OpaquePointRendering,ReferenceFrames,WorldCamera}};
+use super::{MeshBuilder,ground_cover::{self,GroundCover},fern::{self,FernWorld}};
+pub(super) fn enabled()->bool{std::env::var("IGOR_PLANT_POINTS").as_deref()==Ok("1")}
+pub(super) fn geometry(mesh:&MeshBuilder)->Arc<PlantGeometry>{
+ let vertices=mesh.positions.iter().enumerate().map(|(i,&p)|{
+  let n=mesh.normals[i];let wind=mesh.wind.get(i).copied().unwrap_or([0.0,0.0]);
+  PlantVertex{position_weight:[p[0],p[1],p[2],wind[0]],normal_phase:[n[0],n[1],n[2],wind[1]],color:mesh.colors[i]}
+ }).collect();
+ Arc::new(PlantGeometry{vertices,indices:mesh.indices.clone()})
+}
+#[derive(Resource,Default)]
+struct Frame{camera:Option<Entity>,eye:DVec3,patches:Vec<PlantPatch>,sun:Vec3,time:f32,debug:bool}
+pub(super) fn install(app:&mut App){
+ if !enabled(){return;}
+ if let Some(render)=app.get_sub_app_mut(RenderApp){
+  render.init_resource::<Frame>().add_systems(ExtractSchedule,extract).add_systems(
+   Core3d,draw.in_set(Core3dSystems::MainPass).after(main_opaque_pass_3d).after(OpaquePointRendering).before(main_transparent_pass_3d));
+ }
+}
+fn extract(mut frame:ResMut<Frame>,
+ cover:Extract<Res<GroundCover>>,ferns:Extract<Res<FernWorld>>,
+ cameras:Extract<Query<(Entity,RenderEntity,&GridCell,&Transform),With<WorldCamera>>>,
+ frames:Extract<ReferenceFrames>,lights:Extract<Query<(&DirectionalLight,&GlobalTransform)>>,time:Extract<Res<Time>>){
+ frame.camera=None;frame.patches.clear();
+ let Ok((entity,render_entity,cell,transform))=cameras.single() else{return;};
+ let Some(grid)=frames.parent_frame(entity) else{return;};
+ let eye=grid.grid_position_double(cell,transform);frame.eye=eye;
+ ground_cover::point_patches(&cover,eye,&mut frame.patches);
+ fern::point_patches(&ferns,&mut frame.patches);
+ frame.camera=Some(render_entity);frame.time=time.elapsed_secs();
+ frame.debug=std::env::var("IGOR_PLANT_POINT_DEBUG").as_deref()==Ok("1");
+ frame.sun=lights.iter().max_by(|(a,_),(b,_)|a.illuminance.total_cmp(&b.illuminance))
+  .map_or(Vec3::new(-0.5,0.8,0.3).normalize(),|(_,t)|t.back().as_vec3());
+}
+#[derive(Default)]
+struct State{renderer:Option<PlantRenderer>,failed:bool,last_report:Option<std::time::Instant>}
+fn draw(view:ViewQuery<(&ExtractedCamera,&ExtractedView,&ViewTarget,&ViewDepthStencilTexture,&Msaa,Option<&TemporalJitter>,Option<&MainPassResolutionOverride>)>,
+ frame:Res<Frame>,device:Res<RenderDevice>,queue:Res<RenderQueue>,mut ctx:RenderContext,mut state:Local<State>){
+ if frame.camera!=Some(view.entity())||frame.patches.is_empty()||state.failed{return;}
+ let (camera,view,color,depth,msaa,jitter,resolution)=view.into_inner();
+ let viewport=Viewport::from_viewport_and_override(camera.viewport.as_ref(),resolution);
+ let size=viewport.as_ref().map_or(view.viewport.zw(),|v|v.physical_size);
+ if size.min_element()==0{return;}
+ let origin=viewport.as_ref().map_or(view.viewport.xy(),|v|v.physical_position);
+ let range=viewport.as_ref().map_or([0.0,1.0],|v|[v.depth.start,v.depth.end]);
+ let mut clip=view.clip_from_view;
+ if let Some(jitter)=jitter{jitter.jitter_projection(&mut clip,size.as_vec2());}
+ let rotation=view.world_from_view.rotation();
+ let key=PipelineKey{color:color.main_texture_format(),depth:depth.texture().format(),samples:msaa.samples()};
+ let gpu=device.wgpu_device();
+ if state.renderer.is_none(){
+  match PlantRenderer::new(gpu){Ok(r)=>state.renderer=Some(r),Err(e)=>{warn!("Colibri plants disabled (no mesh fallback): {e}");state.failed=true;return;}}
+ }
+ let v=TerrainView{eye:frame.eye.to_array(),radius:RADIUS as f32,clip:clip.to_cols_array_2d(),
+ right:(rotation*Vec3::X).to_array(),up:(rotation*Vec3::Y).to_array(),forward:(rotation*Vec3::NEG_Z).to_array(),
+ sun:frame.sun.to_array(),exposure:camera.exposure/(Exposure{ev100:13.0}).exposure(),size:size.to_array(),
+ clearing:[0.0;4],biome:false,detail:false,debug:frame.debug};
+ let recorder=ctx.diagnostic_recorder();let diagnostics=recorder.as_deref();
+ let state=&mut *state;
+ let renderer=state.renderer.as_mut().unwrap();
+ let encoder=ctx.command_encoder();
+ let timer=diagnostics.time_span(encoder,"igor_plant_visibility");
+ let work=renderer.prepare(gpu,&queue,encoder,key,v,&frame.patches,frame.time);
+ timer.end(encoder);
+ let work=match work{Ok(w)=>w,Err(e)=>{warn!("Colibri plant frame (no mesh fallback): {e}");state.failed=true;return;}};
+ if work.cells==0{return;}
+ if state.last_report.is_none()||(std::env::var("IGOR_PLANT_GPU_STATS").as_deref()==Ok("1")&&state.last_report.is_some_and(|t|t.elapsed().as_secs_f32()>=1.0)){
+  info!("Colibri GPU plants: {} batches/instances, {} source regions, {} geometry upload bytes, CPU {:.3} ms; NO mesh fallback",work.patches,work.cells,work.upload_bytes,work.cpu_ms);
+  state.last_report=Some(std::time::Instant::now());
+ }
+ let mut pass=ctx.command_encoder().begin_render_pass(&bevy::render::render_resource::RenderPassDescriptor{
+  label:Some("Colibri plant points"),color_attachments:&[Some(color.get_color_attachment())],
+  depth_stencil_attachment:Some(depth.get_attachment(bevy::render::render_resource::StoreOp::Store)),..default()});
+ pass.set_viewport(origin.x as f32,origin.y as f32,size.x as f32,size.y as f32,range[0],range[1]);
+ let timer=diagnostics.pass_span(&mut pass,"igor_plant_material");
+ renderer.draw(&mut pass,key);timer.end(&mut pass);
+}

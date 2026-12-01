@@ -88,7 +88,7 @@ impl Patch {
 }
 
 #[derive(Resource, Default)]
-struct GroundCover {
+pub(super) struct GroundCover {
     construction_revision: u64,
     patches: HashMap<Patch, PatchState>,
     order: Vec<Patch>,
@@ -106,6 +106,8 @@ struct PatchMeshes {
     detail: Option<Mesh>,
     origin: DVec3,
     rotation: Quat,
+    point_compact: Option<Arc<igor_renderer::plant_gpu::PlantGeometry>>,
+    point_detail: Option<Arc<igor_renderer::plant_gpu::PlantGeometry>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -124,6 +126,8 @@ struct GroundPatch {
     lod: LodState<Level>,
     center: DVec3,
     radius: f64,
+    point_compact: Option<Arc<igor_renderer::plant_gpu::PlantGeometry>>,
+    point_detail: Option<Arc<igor_renderer::plant_gpu::PlantGeometry>>,
 }
 
 #[derive(Resource)]
@@ -359,6 +363,8 @@ impl PatchUpdate<'_, '_, '_> {
             detail,
             origin,
             rotation,
+            point_compact,
+            point_detail,
         } = patch;
         let mut bounds = compact.get_aabb().expect("nonempty compact plant patch");
         bounds.half_extents += WIND_MARGIN;
@@ -374,6 +380,8 @@ impl PatchUpdate<'_, '_, '_> {
             lod: LodState::default(),
             center,
             radius: f64::from(bounds.half_extents.length()),
+            point_compact,
+            point_detail,
         }
     }
 
@@ -440,7 +448,7 @@ impl PatchUpdate<'_, '_, '_> {
             // A newly admitted batch is still in Commands until the deferred flush.
             if let Ok((mut handle, mut visibility)) = renderables.get_mut(entity) {
                 handle.set_if_neq(MeshMaterial3d(material.clone()));
-                visibility.set_if_neq(Visibility::Inherited);
+                visibility.set_if_neq(if super::plant_points::enabled(){Visibility::Hidden}else{Visibility::Inherited});
             }
         }
         if target == Level::Compact
@@ -522,7 +530,11 @@ fn load_patch(key: Patch, heights: &SurfaceHeights, library: &Library) -> Option
     if compact.indices.is_empty() {
         return None;
     }
+    let point_compact=super::plant_points::enabled().then(||super::plant_points::geometry(&compact));
+    let point_detail=(super::plant_points::enabled()&&upgrades>0).then(||super::plant_points::geometry(&detail));
     Some(PatchMeshes {
+        point_compact,
+        point_detail,
         compact: finish_patch(compact),
         detail: (upgrades > 0).then(|| finish_patch(detail)),
         origin,
@@ -1030,4 +1042,16 @@ mod tests {
             .into_iter()
             .all(|entity| app.world().get_entity(entity).is_err()));
     }
+}
+
+pub(super) fn point_patches(cover:&GroundCover,eye:DVec3,out:&mut Vec<igor_renderer::plant_gpu::PlantPatch>){
+ let mut patches:Vec<_>=cover.patches.iter().collect();patches.sort_unstable_by_key(|(key,_)|**key);
+ for (_,state) in patches{
+  let PatchState::Resident(p)=state else{continue;};
+  let distance=eye.distance(p.center) as f32;
+  let coverage=p.arrival*(1.0-super::lod::smoothstep(FADE_START,FADE_END,distance));
+  if coverage<=0.0{continue;}
+  let geo=if p.lod.current==Some(Level::Detail){p.point_detail.as_ref().or(p.point_compact.as_ref())}else{p.point_compact.as_ref()};
+  if let Some(geometry)=geo{out.push(igor_renderer::plant_gpu::PlantPatch{anchor:p.origin.to_array(),rotation:p.rotation.to_array(),scale:1.0,geometry:Arc::clone(geometry),coverage});}
+ }
 }

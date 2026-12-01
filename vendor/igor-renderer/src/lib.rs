@@ -14,6 +14,7 @@ pub mod ocean;
 pub mod terrain;
 /// GPU-driven terrain projection and visibility with resident heightfield tiles.
 pub mod terrain_gpu;
+pub mod plant_gpu;
 pub use point_gpu::{PointRenderer,PointRegion,PointView,PointWork};
 mod scene_canopy;
 mod shadow;

@@ -203,6 +203,7 @@ pub(super) struct FernWorld {
     last_eye: Option<DVec3>,
     extent: f64,
     pub metrics: Metrics,
+    point_patches: Vec<igor_renderer::plant_gpu::PlantPatch>,
 }
 
 impl FernWorld {
@@ -459,6 +460,37 @@ fn stream(
         commands.entity(entity).despawn();
     }
 
+    if super::plant_points::enabled(){
+        world.point_patches.clear();
+        let Some(lods)=&models.point_lods else{return;};
+        let step=time.delta_secs().min(0.075)/settings.transition_seconds.clamp(0.10,2.0);
+        let mut occupied:Vec<_>=world.chunks.iter_mut().filter_map(|(&key,c)|c.as_mut().map(|c|(key,c))).collect();
+        occupied.sort_unstable_by_key(|(key,_)|*key);
+        let mut near=Vec::new();
+        for (key,chunk) in &occupied{
+            for (i,fern) in chunk.plants.iter().enumerate(){
+                let distance=eye.distance(fern.plant.position) as f32;
+                if distance<bands[0]{near.push((distance,*key,i));}
+            }
+        }
+        near.sort_unstable_by(|a,b|a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+        let high:HashSet<_>=near.into_iter().take(settings.max_lod0.min(64)).map(|(_,key,i)|(key,i)).collect();
+        for (key,chunk) in occupied{
+            world.metrics.chunks+=1;
+            chunk.arrival=(chunk.arrival+step).min(1.0);
+            for (i,fern) in chunk.plants.iter_mut().enumerate(){
+                let distance=eye.distance(fern.plant.position) as f32;
+                let coverage=chunk.arrival*(1.0-smoothstep(outer-(outer*0.13).min(14.0),outer,distance));
+                if coverage<=0.0{continue;}
+                let mut level=choose_lod(distance,bands,settings.hysteresis.clamp(0.0,0.25),fern.lod.desired).min(2);
+                if level==0&&!high.contains(&(key,i)){level=1;}
+                fern.lod.desired=Some(level);
+                world.metrics.levels[level]+=1;
+                world.point_patches.push(igor_renderer::plant_gpu::PlantPatch{anchor:fern.plant.position.to_array(),rotation:fern.plant.rotation.to_array(),scale:fern.plant.scale,geometry:std::sync::Arc::clone(&lods[level]),coverage});
+            }
+        }
+        return;
+    }
     let h = settings.hysteresis.clamp(0.0, 0.25);
     let step = time.delta_secs().min(0.075) / settings.transition_seconds.clamp(0.10, 2.0);
     let mut nearest = Vec::new();
@@ -748,3 +780,5 @@ mod tests {
         assert_eq!(mesh.indices().unwrap().len(), 6);
     }
 }
+
+pub(super) fn point_patches(world:&FernWorld,out:&mut Vec<igor_renderer::plant_gpu::PlantPatch>){out.extend(world.point_patches.iter().cloned());}
