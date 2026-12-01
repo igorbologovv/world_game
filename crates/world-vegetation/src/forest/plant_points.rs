@@ -8,16 +8,15 @@ use bevy::{
  renderer::{RenderContext,RenderDevice,RenderQueue,ViewQuery},sync_world::RenderEntity,
  view::{ExtractedView,ViewDepthStencilTexture,ViewTarget},Extract,ExtractSchedule,RenderApp},
 };
-use igor_renderer::{PipelineKey,terrain::TerrainView,plant_gpu::{PlantRenderer,PlantGeometry,PlantVertex,PlantPatch}};
+use igor_renderer::{PipelineKey,terrain::TerrainView,plant_gpu::{PlantRenderer,PlantGeometry,SourceVertex,PlantPatch}};
 use world_core::{planet::RADIUS,runtime::{GridCell,OpaquePointRendering,ReferenceFrames,WorldCamera}};
 use super::{MeshBuilder,ground_cover::{self,GroundCover},fern::{self,FernWorld}};
 pub(super) fn enabled()->bool{std::env::var("IGOR_PLANT_POINTS").as_deref()==Ok("1")}
-pub(super) fn geometry(mesh:&MeshBuilder)->Arc<PlantGeometry>{
- let vertices=mesh.positions.iter().enumerate().map(|(i,&p)|{
-  let n=mesh.normals[i];let wind=mesh.wind.get(i).copied().unwrap_or([0.0,0.0]);
-  PlantVertex{position_weight:[p[0],p[1],p[2],wind[0]],normal_phase:[n[0],n[1],n[2],wind[1]],color:mesh.colors[i]}
+pub(super) fn geometry(mesh:&MeshBuilder,spacing:f32,max_points:usize)->Arc<PlantGeometry>{
+ let vertices:Vec<_>=mesh.positions.iter().enumerate().map(|(i,&position)|SourceVertex{
+  position,normal:mesh.normals[i],color:mesh.colors[i],wind:mesh.wind.get(i).copied().unwrap_or([0.0,0.0])
  }).collect();
- Arc::new(PlantGeometry{vertices,indices:mesh.indices.clone()})
+ Arc::new(igor_renderer::plant_gpu::bake(&vertices,&mesh.indices,spacing,max_points))
 }
 #[derive(Resource,Default)]
 struct Frame{camera:Option<Entity>,eye:DVec3,patches:Vec<PlantPatch>,sun:Vec3,time:f32,debug:bool}
@@ -70,7 +69,7 @@ fn draw(view:ViewQuery<(&ExtractedCamera,&ExtractedView,&ViewTarget,&ViewDepthSt
  let state=&mut *state;
  let renderer=state.renderer.as_mut().unwrap();
  let encoder=ctx.command_encoder();
- let timer=diagnostics.time_span(encoder,"igor_plant_visibility");
+ let timer=diagnostics.time_span(encoder,"igor_plant_prepare");
  let work=renderer.prepare(gpu,&queue,encoder,key,v,&frame.patches,frame.time);
  timer.end(encoder);
  let work=match work{
@@ -87,7 +86,7 @@ fn draw(view:ViewQuery<(&ExtractedCamera,&ExtractedView,&ViewTarget,&ViewDepthSt
  };
  if work.cells==0{return;}
  if state.last_report.is_none()||(std::env::var("IGOR_PLANT_GPU_STATS").as_deref()==Ok("1")&&state.last_report.is_some_and(|t|t.elapsed().as_secs_f32()>=1.0)){
-  info!("Colibri GPU plants: {} batches/instances, {} source regions, {} geometry upload bytes, CPU {:.3} ms; NO mesh fallback",work.patches,work.cells,work.upload_bytes,work.cpu_ms);
+  info!("Colibri GPU plants: {} batches/instances, {} selected points, {} geometry upload bytes, CPU {:.3} ms; NO mesh fallback",work.patches,work.cells,work.upload_bytes,work.cpu_ms);
   state.last_report=Some(std::time::Instant::now());
  }
  let mut pass=ctx.command_encoder().begin_render_pass(&bevy::render::render_resource::RenderPassDescriptor{

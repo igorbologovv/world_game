@@ -120,7 +120,10 @@ pub(super) fn finish(
                     .into(),
             );
         }
-        let point_lods = crate::forest::plant_points::enabled().then(||std::array::from_fn(|i|crate::forest::plant_points::geometry(&sources[i].0)));
+        let point_lods = crate::forest::plant_points::enabled().then(||{
+            let cloud=crate::forest::plant_points::geometry(&sources[0].0,0.0015,1_000_000);
+            std::array::from_fn(|_|std::sync::Arc::clone(&cloud))
+        });
         let mut detail = Vec::with_capacity(3);
         for (geometry, _) in sources {
             let mut mesh = geometry.finish();

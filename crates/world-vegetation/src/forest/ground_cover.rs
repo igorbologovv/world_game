@@ -106,8 +106,7 @@ struct PatchMeshes {
     detail: Option<Mesh>,
     origin: DVec3,
     rotation: Quat,
-    point_compact: Option<Arc<igor_renderer::plant_gpu::PlantGeometry>>,
-    point_detail: Option<Arc<igor_renderer::plant_gpu::PlantGeometry>>,
+    point_plants: Vec<igor_renderer::plant_gpu::PlantPatch>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -126,8 +125,7 @@ struct GroundPatch {
     lod: LodState<Level>,
     center: DVec3,
     radius: f64,
-    point_compact: Option<Arc<igor_renderer::plant_gpu::PlantGeometry>>,
-    point_detail: Option<Arc<igor_renderer::plant_gpu::PlantGeometry>>,
+    point_plants: Vec<igor_renderer::plant_gpu::PlantPatch>,
 }
 
 #[derive(Resource)]
@@ -363,8 +361,7 @@ impl PatchUpdate<'_, '_, '_> {
             detail,
             origin,
             rotation,
-            point_compact,
-            point_detail,
+            point_plants,
         } = patch;
         let mut bounds = compact.get_aabb().expect("nonempty compact plant patch");
         bounds.half_extents += WIND_MARGIN;
@@ -380,8 +377,7 @@ impl PatchUpdate<'_, '_, '_> {
             lod: LodState::default(),
             center,
             radius: f64::from(bounds.half_extents.length()),
-            point_compact,
-            point_detail,
+            point_plants,
         }
     }
 
@@ -501,6 +497,25 @@ fn load_patch(key: Patch, heights: &SurfaceHeights, library: &Library) -> Option
         .filter_map(|site| library.get(site).map(|model| (site, model)))
         .collect();
     let background = background(key, heights, origin, inverse, &sites);
+    let mut point_plants=Vec::new();
+    if super::plant_points::enabled(){
+        if !background.indices.is_empty(){
+            let geometry=super::plant_points::geometry(&background,0.004,500_000);
+            point_plants.push(igor_renderer::plant_gpu::PlantPatch{
+                anchor:origin.to_array(),rotation:rotation.to_array(),scale:[1.0;3],phase:0.0,
+                instance_wind:false,geometry,coverage:1.0,
+            });
+        }
+        for (site,model) in &sites{
+            if let Some(geometry)=&model.cloud{
+                let anchor=site.position-site.position.normalize()*0.045;
+                point_plants.push(igor_renderer::plant_gpu::PlantPatch{
+                    anchor:anchor.to_array(),rotation:site.rotation.to_array(),scale:site.scale.to_array(),phase:site.phase,
+                    instance_wind:true,geometry:Arc::clone(geometry),coverage:1.0,
+                });
+            }
+        }
+    }
     let mut compact = background.clone();
     let mut detail = background;
     let mut remaining = MAX_DETAIL_TRIANGLES.saturating_sub(
@@ -530,11 +545,8 @@ fn load_patch(key: Patch, heights: &SurfaceHeights, library: &Library) -> Option
     if compact.indices.is_empty() {
         return None;
     }
-    let point_compact=super::plant_points::enabled().then(||super::plant_points::geometry(&compact));
-    let point_detail=(super::plant_points::enabled()&&upgrades>0).then(||super::plant_points::geometry(&detail));
     Some(PatchMeshes {
-        point_compact,
-        point_detail,
+        point_plants,
         compact: finish_patch(compact),
         detail: (upgrades > 0).then(|| finish_patch(detail)),
         origin,
@@ -1051,7 +1063,12 @@ pub(super) fn point_patches(cover:&GroundCover,eye:DVec3,out:&mut Vec<igor_rende
   let distance=eye.distance(p.center) as f32;
   let coverage=p.arrival*(1.0-super::lod::smoothstep(FADE_START,FADE_END,distance));
   if coverage<=0.0{continue;}
-  let geo=if p.lod.current==Some(Level::Detail){p.point_detail.as_ref().or(p.point_compact.as_ref())}else{p.point_compact.as_ref()};
-  if let Some(geometry)=geo{out.push(igor_renderer::plant_gpu::PlantPatch{anchor:p.origin.to_array(),rotation:p.rotation.to_array(),scale:1.0,geometry:Arc::clone(geometry),coverage});}
+  for instance in &p.point_plants{
+   let mut instance=instance.clone();
+   // Preserve the original patch streaming fade. Shared clouds use
+   // independent per-instance screen density, not the old mesh LOD.
+   instance.coverage=coverage;
+   out.push(instance);
+  }
  }
 }

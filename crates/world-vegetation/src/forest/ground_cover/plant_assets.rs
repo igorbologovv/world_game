@@ -38,6 +38,7 @@ pub(super) enum PlantAssets {
 pub(super) struct Model {
     pub(super) compact: Geometry,
     pub(super) detail: Geometry,
+    pub(super) cloud: Option<Arc<igor_renderer::plant_gpu::PlantGeometry>>,
 }
 
 pub(super) struct Geometry {
@@ -139,7 +140,13 @@ pub(super) fn finish(
                             read("compact", COMPACT_TRIANGLES),
                         ) {
                             (Some(detail), Some(compact)) => {
-                                library.0[index][variant] = Some(Model { detail, compact })
+                                let cloud=crate::forest::plant_points::enabled().then(||{
+                                    let vertices:Vec<_>=detail.positions.iter().enumerate().map(|(i,&position)|igor_renderer::plant_gpu::SourceVertex{
+                                        position,normal:detail.normals[i],color:detail.colors[i],wind:[0.0;2],
+                                    }).collect();
+                                    Arc::new(igor_renderer::plant_gpu::bake(&vertices,&detail.indices,0.002,1_000_000))
+                                });
+                                library.0[index][variant] = Some(Model { detail, compact, cloud })
                             }
                             _ => warn!(
                                 "Missing or invalid ground plant mesh {stem} in {}",

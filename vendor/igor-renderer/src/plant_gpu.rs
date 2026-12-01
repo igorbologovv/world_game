@@ -1,25 +1,74 @@
-//! GPU screen-adaptive vegetation points.
-use std::{collections::HashMap,error::Error,sync::Arc,time::Instant};
+//! Independent, pre-baked vegetation point clouds. No source connectivity in the renderer.
+use std::{collections::{BTreeMap,HashMap},error::Error,sync::Arc,time::Instant};
 use bytemuck::{Pod,Zeroable};
 use glam::{DVec3,Vec3};
 use crate::{PipelineKey,terrain::TerrainView};
 #[repr(C)]
 #[derive(Clone,Copy,Pod,Zeroable,Debug)]
-pub struct PlantVertex{pub position_weight:[f32;4],pub normal_phase:[f32;4],pub color:[f32;4]}
-pub struct PlantGeometry{pub vertices:Vec<PlantVertex>,pub indices:Vec<u32>}
+pub struct PlantPoint(pub [u32;4]);
+/// Import-only source attributes. Not stored in GPU model data.
+#[derive(Clone,Copy)]
+pub struct SourceVertex{pub position:[f32;3],pub normal:[f32;3],pub color:[f32;4],pub wind:[f32;2]}
+pub struct PlantGeometry{
+ pub points:Vec<PlantPoint>,pub min:Vec3,pub extent:Vec3,pub area:f32,
+}
 #[derive(Clone)]
-pub struct PlantPatch{pub anchor:[f64;3],pub rotation:[f32;4],pub scale:f32,pub geometry:Arc<PlantGeometry>,pub coverage:f32}
+pub struct PlantPatch{
+ pub anchor:[f64;3],pub rotation:[f32;4],pub scale:[f32;3],pub phase:f32,
+ /// True for shared authored plants; false for already-batched background or static ferns.
+ pub instance_wind:bool,pub geometry:Arc<PlantGeometry>,pub coverage:f32,
+}
+fn q16(x:f32)->u32{(x.clamp(0.0,1.0)*65535.0).round() as u32}
+fn q8(x:f32)->u32{(x.clamp(0.0,1.0)*255.0).round() as u32}
+fn hash(mut x:u32)->u32{x^=x>>16;x=x.wrapping_mul(0x7feb352d);x^=x>>15;x=x.wrapping_mul(0x846ca68b);x^(x>>16)}
+fn unit(x:u32)->f32{(hash(x)>>8) as f32*(1.0/16777216.0)}
+/// Deterministic area-weighted point conversion at asset/patch preparation.
+/// No triangles, barycentric data, or references to source faces are retained.
+pub fn bake(source:&[SourceVertex],indices:&[u32],spacing:f32,max_points:usize)->PlantGeometry{
+ let mut lo=Vec3::splat(f32::INFINITY);let mut hi=Vec3::splat(f32::NEG_INFINITY);
+ for v in source{let p=Vec3::from_array(v.position);lo=lo.min(p);hi=hi.max(p);}
+ if source.is_empty(){return PlantGeometry{points:Vec::new(),min:Vec3::ZERO,extent:Vec3::ONE,area:0.0};}
+ let extent=(hi-lo).max(Vec3::splat(1e-6));
+ let mut cumulative=Vec::new();let mut area=0.0f64;
+ for f in indices.chunks_exact(3){
+  let [a,b,c]=[f[0] as usize,f[1] as usize,f[2] as usize];
+  if a>=source.len()||b>=source.len()||c>=source.len(){continue;}
+  let x=Vec3::from_array(source[a].position);let y=Vec3::from_array(source[b].position);let z=Vec3::from_array(source[c].position);
+  let weight=f64::from((y-x).cross(z-x).length())*0.5;
+  if weight>0.0&&weight.is_finite(){area+=weight;cumulative.push((area,[a,b,c]));}
+ }
+ if cumulative.is_empty(){return PlantGeometry{points:Vec::new(),min:lo,extent,area:0.0};}
+ let count=((area/f64::from(spacing.max(0.0005)).powi(2)).ceil() as usize).max(512).min(max_points.max(1));
+ let mut points=Vec::with_capacity(count);
+ // Low-discrepancy prefix in the area domain, decorrelated surface samples.
+ // Every prefix is a valid lower-density point cloud.
+ for i in 0..count{
+  let id=i as u32;
+  let target=(f64::from(id.reverse_bits())+0.5)/4294967296.0*area;
+  let k=cumulative.partition_point(|(end,_)|*end<=target).min(cumulative.len()-1);
+  let [a,b,c]=cumulative[k].1.map(|j|source[j]);
+  let mut u=unit(id.wrapping_mul(0x9e3779b9).wrapping_add(17));let mut v=unit(id.wrapping_mul(0x85ebca6b).wrapping_add(91));
+  if u+v>1.0{u=1.0-u;v=1.0-v;}
+  let w=1.0-u-v;
+  let pos=Vec3::from_array(a.position)*w+Vec3::from_array(b.position)*u+Vec3::from_array(c.position)*v;
+  let normal=(Vec3::from_array(a.normal)*w+Vec3::from_array(b.normal)*u+Vec3::from_array(c.normal)*v).normalize_or_zero();
+  let q=(pos-lo)/extent;
+  let color=std::array::from_fn::<_,4,_>(|j|q8(a.color[j]*w+b.color[j]*u+c.color[j]*v));
+  let weight=q8((a.wind[0]*w+b.wind[0]*u+c.wind[0]*v)/0.17);
+  let phase=q8(a.wind[1].rem_euclid(std::f32::consts::TAU)/std::f32::consts::TAU);
+  points.push(PlantPoint([q16(q.x)|(q16(q.y)<<16),q16(q.z)|(weight<<16)|(phase<<24),
+   q8(normal.x*0.5+0.5)|(q8(normal.y*0.5+0.5)<<8)|(q8(normal.z*0.5+0.5)<<16),
+   color[0]|(color[1]<<8)|(color[2]<<16)|(color[3]<<24)]));
+ }
+ PlantGeometry{points,min:lo,extent,area:area as f32}
+}
 type Result<T>=std::result::Result<T,Box<dyn Error>>;
 #[repr(C)]
 #[derive(Clone,Copy,Pod,Zeroable)]
-struct TileDesc{offset:[f32;4],rotation:[f32;4],scale:[f32;4]}
+struct TileDesc{offset:[f32;4],rotation:[f32;4],scale:[f32;4],lo:[f32;4],extent:[f32;4],data:[u32;4]}
 #[repr(C)]
 #[derive(Clone,Copy,Pod,Zeroable)]
 struct Params{clip:[[f32;4];4],eye:[f32;4],right:[f32;4],up:[f32;4],forward:[f32;4],light:[f32;4],clearing:[f32;4],extent:[u32;4],tasks:[u32;4]}
-const CELL_BYTES:u64=80;
-// A wider 2D dispatch supports dense fern populations without forcing
-// the entire source count into the old fixed 256-column worst-case bound.
-fn paint_width(limit:u32)->u32{limit.min(4096)}
 #[derive(Default,Debug)]
 pub struct PlantWork{pub patches:usize,pub cells:usize,pub upload_bytes:u64,pub cpu_ms:f64}
 struct Buffer{gpu:wgpu::Buffer,capacity:u64}
@@ -38,103 +87,114 @@ fn pipeline_layout(d:&wgpu::Device,bind:&wgpu::BindGroupLayout)->wgpu::PipelineL
 fn shader(d:&wgpu::Device,label:&str,source:String)->wgpu::ShaderModule{
  d.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some(label),source:wgpu::ShaderSource::Wgsl(source.into())})
 }
-fn compute(d:&wgpu::Device,l:&wgpu::BindGroupLayout,s:&wgpu::ShaderModule,name:&str)->wgpu::ComputePipeline{
- d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor{label:Some(name),layout:Some(&pipeline_layout(d,l)),module:s,entry_point:Some(name),compilation_options:Default::default(),cache:None})
-}
-fn bind(d:&wgpu::Device,l:&wgpu::BindGroupLayout,label:&str,buffers:&[(u32,&wgpu::Buffer)])->wgpu::BindGroup{
+
+fn bind(d:&wgpu::Device,l:&wgpu::BindGroupLayout,buffers:&[(u32,&wgpu::Buffer)])->wgpu::BindGroup{
  let entries:Vec<_>=buffers.iter().map(|(binding,b)|wgpu::BindGroupEntry{binding:*binding,resource:b.as_entire_binding()}).collect();
- d.create_bind_group(&wgpu::BindGroupDescriptor{label:Some(label),layout:l,entries:&entries})
+ d.create_bind_group(&wgpu::BindGroupDescriptor{label:Some("plant cloud frame"),layout:l,entries:&entries})
 }
-fn storage_usage()->wgpu::BufferUsages{wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_DST}
+fn usage()->wgpu::BufferUsages{wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_DST}
+fn identity(g:&Arc<PlantGeometry>)->usize{Arc::as_ptr(g) as usize}
+struct Page{
+ points:Buffer,tiles:Buffer,jobs:Buffer,models:Vec<Arc<PlantGeometry>>,offsets:HashMap<usize,u32>,
+ bind:Option<wgpu::BindGroup>,vertices:u32,
+}
+impl Page{
+ fn new(d:&wgpu::Device)->Self{Self{points:Buffer::new(d,"plant cloud page",16,usage()),tiles:Buffer::new(d,"plant instances",16,usage()),jobs:Buffer::new(d,"plant point jobs",16,usage()),models:Vec::new(),offsets:HashMap::new(),bind:None,vertices:0}}
+ fn sync(&mut self,d:&wgpu::Device,q:&wgpu::Queue,models:Vec<Arc<PlantGeometry>>)->Result<u64>{
+  if self.models.len()==models.len()&&self.models.iter().zip(&models).all(|(a,b)|Arc::ptr_eq(a,b)){return Ok(0);}
+  let count=models.iter().map(|m|m.points.len()).sum::<usize>();
+  let bytes=(count*std::mem::size_of::<PlantPoint>()) as u64;
+  self.points.ensure(d,"plant cloud page",bytes,usage());
+  self.offsets.clear();let mut offset=0usize;
+  for m in &models{
+   self.offsets.insert(identity(m),u32::try_from(offset)?);
+   if !m.points.is_empty(){q.write_buffer(&self.points.gpu,(offset*16) as u64,bytemuck::cast_slice(&m.points));}
+   offset+=m.points.len();
+  }
+  self.models=models;Ok(bytes)
+ }
+}
 pub struct PlantRenderer{
- plan_layout:wgpu::BindGroupLayout,finish_layout:wgpu::BindGroupLayout,paint_layout:wgpu::BindGroupLayout,draw_layout:wgpu::BindGroupLayout,
- plan:wgpu::ComputePipeline,finish:wgpu::ComputePipeline,paint:[wgpu::ComputePipeline;3],shader:wgpu::ShaderModule,
- draws:HashMap<PipelineKey,wgpu::RenderPipeline>,uniform:Buffer,vertices:Buffer,tiles:Buffer,cells:Buffer,lists:Buffer,counts:Buffer,args:Buffer,winners:Buffer,
- resident:Vec<Arc<PlantGeometry>>,source_regions:Buffer,region_count:u32,draw_bind:Option<wgpu::BindGroup>,pixels:u32,
+ draw_layout:wgpu::BindGroupLayout,shader:wgpu::ShaderModule,draws:HashMap<PipelineKey,wgpu::RenderPipeline>,uniform:Buffer,
+ pages:Vec<Page>,
 }
 impl PlantRenderer{
  pub fn new(d:&wgpu::Device)->Result<Self>{
-  if !d.features().contains(wgpu::Features::SHADER_INT64|wgpu::Features::SHADER_INT64_ATOMIC_ALL_OPS){return Err("plant points require native 64-bit atomics".into());}
-  let c=wgpu::ShaderStages::COMPUTE;let v=wgpu::ShaderStages::VERTEX;let f=wgpu::ShaderStages::FRAGMENT;
-  let uniform=||buffer(wgpu::BufferBindingType::Uniform);
-  let plan_layout=layout(d,"plant GPU setup",&[entry(0,c,uniform()),entry(1,c,storage(false)),entry(5,c,storage(false)),entry(6,c,storage(false)),entry(10,c,storage(true)),entry(11,c,storage(true)),entry(12,c,storage(true))]);
-  let finish_layout=layout(d,"plant indirect args",&[entry(6,c,storage(true)),entry(7,c,storage(false))]);
-  let paint_layout=layout(d,"plant GPU visibility",&[entry(0,c,uniform()),entry(1,c,storage(true)),entry(2,c,storage(false)),entry(5,c,storage(true)),entry(6,c,storage(true)),entry(10,c,storage(true))]);
-  let entries=[entry(0,v|f,uniform()),entry(1,v,storage(true)),entry(2,v,storage(true)),entry(10,v,storage(true)),entry(11,v,storage(true))];
-  let draw_layout=layout(d,"plant point material",&entries);
-  let common=include_str!("plant_points_common.wgsl");
-  let setup_common=common.replace("var<storage,read> cells:","var<storage,read_write> cells:");
-  let plan_shader=shader(d,"plant GPU setup",format!("{setup_common}\n{}",include_str!("plant_points_plan.wgsl")));
-  let plan=compute(d,&plan_layout,&plan_shader,"prepare_cells");
-  let width=paint_width(d.limits().max_compute_workgroups_per_dimension);
-  let finish_shader=shader(d,"plant indirect args",format!("const PAINT_WIDTH:u32={width}u;\n{}",include_str!("plant_points_indirect.wgsl")));
-  let finish=compute(d,&finish_layout,&finish_shader,"finish");
-  let paint_shader=shader(d,"plant GPU paint",format!("{common}\n{}",include_str!("plant_points_paint.wgsl")));
-  let paint=["paint_small","paint_medium","paint_large"].map(|name|compute(d,&paint_layout,&paint_shader,name));
-  let shader=shader(d,"plant point materials",format!("{common}\n{}",include_str!("plant_points_shade.wgsl")));
-  let s=storage_usage();
-  Ok(Self{plan_layout,finish_layout,paint_layout,draw_layout,plan,finish,paint,shader,draws:HashMap::new(),
-   uniform:Buffer::new(d,"plant view",std::mem::size_of::<Params>() as u64,wgpu::BufferUsages::UNIFORM|wgpu::BufferUsages::COPY_DST),
-   vertices:Buffer::new(d,"resident plant vertices",16,s),tiles:Buffer::new(d,"plant tile table",16,s),
-   cells:Buffer::new(d,"GPU projected plant cells",16,s),lists:Buffer::new(d,"plant region lists",16,s),counts:Buffer::new(d,"plant region counts",16,s),
-   args:Buffer::new(d,"plant indirect dispatch",36,s|wgpu::BufferUsages::INDIRECT),winners:Buffer::new(d,"plant winners",16,s),
-   resident:Vec::new(),source_regions:Buffer::new(d,"plant source regions",16,s),region_count:0,draw_bind:None,pixels:0})
+  let v=wgpu::ShaderStages::VERTEX;let f=wgpu::ShaderStages::FRAGMENT;
+  let draw_layout=layout(d,"plant clouds",&[entry(0,v|f,buffer(wgpu::BufferBindingType::Uniform)),entry(1,v,storage(true)),entry(2,v,storage(true)),entry(3,v,storage(true))]);
+  let shader=shader(d,"plant cloud points",include_str!("plant_cloud.wgsl").to_owned());
+  Ok(Self{draw_layout,shader,draws:HashMap::new(),uniform:Buffer::new(d,"plant cloud view",std::mem::size_of::<Params>() as u64,wgpu::BufferUsages::UNIFORM|wgpu::BufferUsages::COPY_DST),pages:Vec::new()})
  }
- fn sync_tiles(&mut self,d:&wgpu::Device,q:&wgpu::Queue,patches:&[PlantPatch],eye:DVec3,limit:u64)->Result<u64>{
-  let changed=self.resident.len()!=patches.len()||self.resident.iter().zip(patches).any(|(a,b)|!Arc::ptr_eq(a,&b.geometry));
-  let mut uploaded=0;
-  if changed{
-   let mut vertices=Vec::new();let mut regions=Vec::<[u32;4]>::new();let mut models=HashMap::<usize,u32>::new();
-   for (ti,patch) in patches.iter().enumerate(){
-    let geo=&patch.geometry;let identity=Arc::as_ptr(geo) as usize;
-    let base=if let Some(&base)=models.get(&identity){base}else{
-     if geo.indices.len()%3!=0||geo.indices.iter().any(|&i|i as usize>=geo.vertices.len()){return Err("invalid plant source geometry".into());}
-     let base=u32::try_from(vertices.len())?;
-     u32::try_from(vertices.len().checked_add(geo.vertices.len()).ok_or("plant vertex overflow")?)?;
-     vertices.extend_from_slice(&geo.vertices);models.insert(identity,base);base
-    };
-    for f in geo.indices.chunks_exact(3){regions.push([base+f[0],base+f[1],base+f[2],u32::try_from(ti)?]);}
-   }
-   self.region_count=u32::try_from(regions.len())?;
-   let vb=bytemuck::cast_slice::<PlantVertex,u8>(&vertices);let rb=bytemuck::cast_slice::<[u32;4],u8>(&regions);
-   if (vb.len() as u64).max(rb.len() as u64)>limit{return Err("plant source storage exceeds device limit".into());}
-   self.vertices.ensure(d,"plant resident vertices",vb.len() as u64,storage_usage());
-   self.source_regions.ensure(d,"plant resident regions",rb.len() as u64,storage_usage());
-   if !vb.is_empty(){q.write_buffer(&self.vertices.gpu,0,vb);}
-   if !rb.is_empty(){q.write_buffer(&self.source_regions.gpu,0,rb);}
-   uploaded=(vb.len()+rb.len()) as u64;
-   self.resident=patches.iter().map(|p|Arc::clone(&p.geometry)).collect();
-  }
-  let desc:Vec<_>=patches.iter().map(|p|TileDesc{offset:(DVec3::from_array(p.anchor)-eye).as_vec3().extend(p.coverage).to_array(),rotation:p.rotation,scale:[p.scale,0.0,0.0,0.0]}).collect();
-  let tb=bytemuck::cast_slice::<TileDesc,u8>(&desc);
-  if tb.len() as u64>limit{return Err("plant tile table exceeds device limit".into());}
-  self.tiles.ensure(d,"plant tile table",tb.len() as u64,storage_usage());q.write_buffer(&self.tiles.gpu,0,tb);
-  Ok(uploaded)
+ /// Select a prefix from the progressive cloud, based on the projected surface
+ /// area. There is no global point budget or triangle/coverage reconstruction.
+ fn count(g:&PlantGeometry,p:&PlantPatch,view:&TerrainView,eye:DVec3)->usize{
+  let scale=Vec3::from_array(p.scale).abs();
+  let radius=(g.extent*scale).length()*0.5+0.25;
+  let rotation=glam::Quat::from_array(p.rotation);
+  let center=(DVec3::from_array(p.anchor)-eye).as_vec3()+rotation*((g.min+g.extent*0.5)*Vec3::from_array(p.scale));
+  let z=center.dot(Vec3::from_array(view.forward));
+  if z+radius<=0.0{return 0;}
+  let focal=(view.clip[0][0].abs()*view.size[0] as f32).max(view.clip[1][1].abs()*view.size[1] as f32)*0.5;
+  // Conservative frustum rejection with a swept sphere.
+  let x=center.dot(Vec3::from_array(view.right));let y=center.dot(Vec3::from_array(view.up));
+  let ax=view.clip[0][0].abs();let ay=view.clip[1][1].abs();
+  if ax*x.abs()>z+radius*(1.0+ax*ax).sqrt()+0.01||ay*y.abs()>z+radius*(1.0+ay*ay).sqrt()+0.01{return 0;}
+  let depth=(z-radius).max(0.05);
+  let density=(focal/depth).powi(2);
+  let area=g.area*(scale.x*scale.y).max(scale.y*scale.z).max(scale.x*scale.z);
+  // Extra samples counter projected holes for thin leaves; never splat >1 pixel.
+  ((area*density*3.0).ceil() as usize).max(128).min(g.points.len())
  }
- pub fn prepare(&mut self,d:&wgpu::Device,q:&wgpu::Queue,encoder:&mut wgpu::CommandEncoder,key:PipelineKey,view:TerrainView,patches:&[PlantPatch],time:f32)->Result<PlantWork>{
+ pub fn prepare(&mut self,d:&wgpu::Device,q:&wgpu::Queue,_encoder:&mut wgpu::CommandEncoder,key:PipelineKey,view:TerrainView,patches:&[PlantPatch],time:f32)->Result<PlantWork>{
   let clock=Instant::now();
-  self.draw_bind=None;self.pixels=0;
+  for page in &mut self.pages{page.bind=None;page.vertices=0;}
   if patches.is_empty()||view.size.contains(&0){return Ok(PlantWork::default());}
-  let pixels=view.size[0].checked_mul(view.size[1]).ok_or("terrain pixel overflow")?;
   let limits=d.limits();let limit=u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
-  let uploaded=self.sync_tiles(d,q,patches,DVec3::from_array(view.eye),limit)?;
-  let regions=self.region_count;
-  if regions==0{return Ok(PlantWork::default());}
-  let wb=u64::from(pixels)*8;let cb=u64::from(regions)*CELL_BYTES;let lb=u64::from(regions)*12;
-  if wb.max(cb).max(lb)>limit{return Err(format!("GPU plant storage exceeds device limit: {regions} regions, projected cells {cb} bytes, limit {limit} bytes").into());}
-  let max_dispatch=limits.max_compute_workgroups_per_dimension;
-  let paint_width=paint_width(max_dispatch);
-  if paint_width==0||u64::from(regions)*16>u64::from(paint_width)*u64::from(max_dispatch)||regions>u32::MAX/16{return Err(format!("GPU plant indirect dispatch exceeds device limit: {regions} regions, width {paint_width}, limit {max_dispatch}").into());}
-  let groups=regions.div_ceil(128);
-  let width=groups.min(paint_width);let height=groups.div_ceil(width);
-  let s=storage_usage();
-  self.cells.ensure(d,"GPU projected plant cells",cb,s);self.lists.ensure(d,"plant region lists",lb,s);self.winners.ensure(d,"plant winners",wb,s);
-  let params=Params{clip:view.clip,eye:DVec3::from_array(view.eye).as_vec3().extend(view.radius).to_array(),right:Vec3::from_array(view.right).extend(0.0).to_array(),up:Vec3::from_array(view.up).extend(0.0).to_array(),forward:Vec3::from_array(view.forward).extend(0.0).to_array(),light:Vec3::from_array(view.sun).extend(view.exposure).to_array(),clearing:[time,0.0,0.0,0.0],extent:[view.size[0],view.size[1],u32::from(view.biome),u32::from(view.detail)],tasks:[regions,width,u32::from(view.debug),0]};
+  // Pages stay under the binding limit, with no global density cap. Retain the
+  // whole resident model set so camera motion alone never repacks geometry.
+  let mut unique=BTreeMap::<usize,Arc<PlantGeometry>>::new();
+  for p in patches{if !p.geometry.points.is_empty(){unique.entry(identity(&p.geometry)).or_insert_with(||Arc::clone(&p.geometry));}}
+  let mut sets=Vec::<Vec<Arc<PlantGeometry>>>::new();let mut current=Vec::new();let mut bytes=0u64;
+  let page_limit=limit.min(128*1024*1024);
+  for (_,g) in unique{
+   let n=g.points.len() as u64*16;if n>page_limit{return Err("single plant cloud exceeds GPU page size".into());}
+   if bytes+n>page_limit&&!current.is_empty(){sets.push(std::mem::take(&mut current));bytes=0;}
+   bytes+=n;current.push(g);
+  }
+  if !current.is_empty(){sets.push(current);}
+  while self.pages.len()<sets.len(){self.pages.push(Page::new(d));}
+  self.pages.truncate(sets.len());
+  let mut uploaded=0;let mut lookup=HashMap::new();
+  for (i,(page,models)) in self.pages.iter_mut().zip(sets).enumerate(){
+   uploaded+=page.sync(d,q,models)?;
+   for (&id,&offset) in &page.offsets{lookup.insert(id,(i,offset));}
+  }
+  let eye=DVec3::from_array(view.eye);
+  let mut tiles:Vec<Vec<TileDesc>>=(0..self.pages.len()).map(|_|Vec::new()).collect();
+  let mut jobs:Vec<Vec<[u32;2]>>=(0..self.pages.len()).map(|_|Vec::new()).collect();
+  let mut selected=0usize;
+  for p in patches{
+   if p.coverage<=0.0{continue;}
+   let Some(&(page,offset))=lookup.get(&identity(&p.geometry)) else{continue;};
+   let g=&p.geometry;let n=Self::count(g,p,&view,eye);
+   if n==0{continue;}
+   let id=u32::try_from(tiles[page].len())?;let n32=u32::try_from(n)?;
+   tiles[page].push(TileDesc{offset:(DVec3::from_array(p.anchor)-eye).as_vec3().extend(p.coverage).to_array(),rotation:p.rotation,
+    scale:Vec3::from_array(p.scale).extend(p.phase).to_array(),lo:g.min.extend(0.0).to_array(),extent:g.extent.extend(0.0).to_array(),data:[offset,n32,u32::from(p.instance_wind),0]});
+   for start in (0..n32).step_by(128){jobs[page].push([id,start]);}
+   selected+=n;
+  }
+  let params=Params{clip:view.clip,eye:eye.as_vec3().extend(view.radius).to_array(),right:Vec3::from_array(view.right).extend(0.0).to_array(),up:Vec3::from_array(view.up).extend(0.0).to_array(),forward:Vec3::from_array(view.forward).extend(0.0).to_array(),light:Vec3::from_array(view.sun).extend(view.exposure).to_array(),clearing:[time,0.0,0.0,0.0],extent:[view.size[0],view.size[1],0,0],tasks:[0,0,u32::from(view.debug),0]};
   q.write_buffer(&self.uniform.gpu,0,bytemuck::bytes_of(&params));
-  let setup=bind(d,&self.plan_layout,"terrain setup frame",&[(0,&self.uniform.gpu),(1,&self.cells.gpu),(5,&self.lists.gpu),(6,&self.counts.gpu),(10,&self.tiles.gpu),(11,&self.vertices.gpu),(12,&self.source_regions.gpu)]);
-  let finish=bind(d,&self.finish_layout,"plant indirect frame",&[(6,&self.counts.gpu),(7,&self.args.gpu)]);
-  let paint=bind(d,&self.paint_layout,"plant visibility frame",&[(0,&self.uniform.gpu),(1,&self.cells.gpu),(2,&self.winners.gpu),(5,&self.lists.gpu),(6,&self.counts.gpu),(10,&self.tiles.gpu)]);
-  self.draw_bind=Some(bind(d,&self.draw_layout,"plant material frame",&[(0,&self.uniform.gpu),(1,&self.cells.gpu),(2,&self.winners.gpu),(10,&self.tiles.gpu),(11,&self.vertices.gpu)]));
+  for (i,page) in self.pages.iter_mut().enumerate(){
+   if jobs[i].is_empty(){continue;}
+   let tb=bytemuck::cast_slice::<TileDesc,u8>(&tiles[i]);let jb=bytemuck::cast_slice::<[u32;2],u8>(&jobs[i]);
+   if (tb.len() as u64).max(jb.len() as u64)>limit{return Err("plant job table exceeds binding limit".into());}
+   page.tiles.ensure(d,"plant instances",tb.len() as u64,usage());page.jobs.ensure(d,"plant point jobs",jb.len() as u64,usage());
+   q.write_buffer(&page.tiles.gpu,0,tb);q.write_buffer(&page.jobs.gpu,0,jb);
+   page.vertices=u32::try_from(jobs[i].len())?.checked_mul(128).ok_or("plant draw count overflow")?;
+   page.bind=Some(bind(d,&self.draw_layout,&[(0,&self.uniform.gpu),(1,&page.points.gpu),(2,&page.tiles.gpu),(3,&page.jobs.gpu)]));
+  }
   self.draws.entry(key).or_insert_with(||{
    let pl=pipeline_layout(d,&self.draw_layout);
    d.create_render_pipeline(&wgpu::RenderPipelineDescriptor{label:Some("Colibri plants PointList"),layout:Some(&pl),
@@ -145,15 +205,23 @@ impl PlantRenderer{
     multisample:wgpu::MultisampleState{count:key.samples,..Default::default()},multiview_mask:None,cache:None})
   });
 
-  encoder.clear_buffer(&self.winners.gpu,0,Some(wb));encoder.clear_buffer(&self.counts.gpu,0,None);
-  // Separate passes keep storage writes and indirect reads in distinct usage scopes.
-  {let mut pass=encoder.begin_compute_pass(&wgpu::ComputePassDescriptor{label:Some("plant GPU projection"),timestamp_writes:None});pass.set_pipeline(&self.plan);pass.set_bind_group(0,&setup,&[]);pass.dispatch_workgroups(width,height,1);}
-  {let mut pass=encoder.begin_compute_pass(&wgpu::ComputePassDescriptor{label:Some("plant GPU indirect args"),timestamp_writes:None});pass.set_pipeline(&self.finish);pass.set_bind_group(0,&finish,&[]);pass.dispatch_workgroups(1,1,1);}
-  {let mut pass=encoder.begin_compute_pass(&wgpu::ComputePassDescriptor{label:Some("plant GPU pixel visibility"),timestamp_writes:None});pass.set_bind_group(0,&paint,&[]);for (i,p) in self.paint.iter().enumerate(){pass.set_pipeline(p);pass.dispatch_workgroups_indirect(&self.args.gpu,12*i as u64);}}
-  self.pixels=pixels;Ok(PlantWork{patches:patches.len(),cells:regions as usize,upload_bytes:uploaded,cpu_ms:clock.elapsed().as_secs_f64()*1000.0})
+  Ok(PlantWork{patches:patches.len(),cells:selected,upload_bytes:uploaded,cpu_ms:clock.elapsed().as_secs_f64()*1000.0})
  }
- pub fn draw(&self,pass:&mut wgpu::RenderPass<'_>,key:PipelineKey){if let Some(bind)=&self.draw_bind{pass.set_pipeline(&self.draws[&key]);pass.set_bind_group(0,bind,&[]);pass.draw(0..self.pixels,0..1);}}
+ pub fn draw(&self,pass:&mut wgpu::RenderPass<'_>,key:PipelineKey){
+  if let Some(pipeline)=self.draws.get(&key){
+   pass.set_pipeline(pipeline);
+   for page in &self.pages{if let Some(bind)=&page.bind{pass.set_bind_group(0,bind,&[]);pass.draw(0..page.vertices,0..1);}}
+  }
+ }
 }
-
-
-#[cfg(test)] mod tests{use super::*;#[test]fn layout(){assert_eq!(std::mem::size_of::<PlantVertex>(),48);assert_eq!(std::mem::size_of::<TileDesc>(),48);assert_eq!(std::mem::size_of::<Params>(),192);}}
+#[cfg(test)] mod tests{
+ use super::*;
+ #[test]fn bake_deterministic_and_bounded(){
+  let v=|p|SourceVertex{position:p,normal:[0.0,0.0,1.0],color:[0.3,0.5,0.1,1.0],wind:[0.0;2]};
+  let src=[v([0.0,0.0,0.0]),v([1.0,0.0,0.0]),v([0.0,1.0,0.0])];
+  let a=bake(&src,&[0,1,2],0.01,4096);let b=bake(&src,&[0,1,2],0.01,4096);
+  assert_eq!(a.points.len(),4096);assert_eq!(a.points.iter().map(|p|p.0).collect::<Vec<_>>(),b.points.iter().map(|p|p.0).collect::<Vec<_>>());
+  for p in a.points{assert!((p.0[0]&65535)+(p.0[0]>>16)<=65536);}
+  assert_eq!(std::mem::size_of::<PlantPoint>(),16);assert_eq!(std::mem::size_of::<TileDesc>(),96);assert_eq!(std::mem::size_of::<Params>(),192);
+ }
+}

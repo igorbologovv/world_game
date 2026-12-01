@@ -486,7 +486,7 @@ fn stream(
                 if level==0&&!high.contains(&(key,i)){level=1;}
                 fern.lod.desired=Some(level);
                 world.metrics.levels[level]+=1;
-                world.point_patches.push(igor_renderer::plant_gpu::PlantPatch{anchor:fern.plant.position.to_array(),rotation:fern.plant.rotation.to_array(),scale:fern.plant.scale,geometry:std::sync::Arc::clone(&lods[level]),coverage});
+                world.point_patches.push(igor_renderer::plant_gpu::PlantPatch{anchor:fern.plant.position.to_array(),rotation:fern.plant.rotation.to_array(),scale:[fern.plant.scale;3],phase:0.0,instance_wind:false,geometry:std::sync::Arc::clone(&lods[level]),coverage});
             }
         }
         return;
