@@ -1,7 +1,7 @@
 //! Colibri near ground: projected heightfield samples and winner-only textures.
 use std::{collections::HashMap,error::Error,sync::Arc};
 use bytemuck::{Pod,Zeroable};
-use glam::{DVec3,Mat4,Vec3,Vec4};
+use glam::{DVec3,DMat3,Mat4,Vec3,Vec4};
 use crate::PipelineKey;
 type Result<T>=std::result::Result<T,Box<dyn Error>>;
 #[repr(C)]
@@ -12,11 +12,11 @@ pub struct Patch{pub anchor:[f64;3],pub grid:usize,pub vertices:Arc<[GroundVerte
 #[derive(Clone,Copy)]
 pub struct TerrainView{
  pub eye:[f64;3],pub radius:f32,pub clip:[[f32;4];4],pub right:[f32;3],pub up:[f32;3],pub forward:[f32;3],
- pub sun:[f32;3],pub exposure:f32,pub size:[u32;2],pub clearing:[f32;4],pub biome:bool,pub detail:bool,pub step:f32,pub debug:bool,
+ pub sun:[f32;3],pub exposure:f32,pub size:[u32;2],pub clearing:[f32;4],pub biome:bool,pub detail:bool,pub debug:bool,
 }
 #[repr(C)]
 #[derive(Clone,Copy,Pod,Zeroable)]
-struct Cell{corners:[GroundVertex;4],control:[u32;4]}
+struct Cell{corners:[GroundVertex;3],row0:[f32;4],row1:[f32;4],row2:[f32;4],bounds:[u32;4]}
 #[repr(C)]
 #[derive(Clone,Copy,Pod,Zeroable)]
 struct Params{clip:[[f32;4];4],eye:[f32;4],right:[f32;4],up:[f32;4],forward:[f32;4],light:[f32;4],clearing:[f32;4],extent:[u32;4],tasks:[u32;4]}
@@ -35,11 +35,60 @@ fn storage(read_only:bool)->wgpu::BindingType{buffer(wgpu::BufferBindingType::St
 fn layout(d:&wgpu::Device,label:&str,entries:&[wgpu::BindGroupLayoutEntry])->wgpu::BindGroupLayout{d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor{label:Some(label),entries})}
 fn pipeline_layout(d:&wgpu::Device,bind:&wgpu::BindGroupLayout)->wgpu::PipelineLayout{d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor{label:None,bind_group_layouts:&[Some(bind)],immediate_size:0})}
 fn xyz(v:[f32;4])->Vec3{Vec3::new(v[0],v[1],v[2])}
-fn subdivisions(length:f32,step:f32)->u32{((length/step).ceil().clamp(1.0,128.0) as u32).next_power_of_two().min(128)}
+// Conservative screen bounds from homogeneous frustum clipping. The
+// clipped polygon is never drawn: points are evaluated on the source surface.
+fn pixel_bounds(q:[Vec4;3],size:[u32;2])->Option<[u32;4]>{
+ let mut poly=[Vec4::ZERO;12];poly[..3].copy_from_slice(&q);
+ let mut len=3usize;
+ let plane=|p:Vec4,k:usize|match k{0=>p.x+p.w,1=>p.w-p.x,2=>p.y+p.w,3=>p.w-p.y,4=>p.z,_=>p.w-p.z};
+ for k in 0..6{
+  if len==0{return None;}
+  let mut next=[Vec4::ZERO;12];let mut n=0usize;
+  let mut prev=poly[len-1];let mut dp=plane(prev,k);
+  for &curr in &poly[..len]{
+   let dc=plane(curr,k);
+   if (dp>=0.0)!=(dc>=0.0){next[n]=prev+(curr-prev)*(dp/(dp-dc));n+=1;}
+   if dc>=0.0{next[n]=curr;n+=1;}
+   prev=curr;dp=dc;
+  }
+  poly=next;len=n;
+ }
+ if len==0{return None;}
+ let mut lo=glam::Vec2::splat(f32::INFINITY);let mut hi=glam::Vec2::splat(f32::NEG_INFINITY);
+ let extent=glam::Vec2::new(size[0] as f32,size[1] as f32);
+ for &v in &poly[..len]{
+  if v.w<=0.0{return Some([0,0,size[0],size[1]]);}
+  let xy=(glam::Vec2::new(v.x,-v.y)/v.w*0.5+0.5)*extent;
+  lo=lo.min(xy);hi=hi.max(xy);
+ }
+ // Halo only expands the candidate search; it does not paint outside the surface.
+ let a=(lo.floor()-1.0).clamp(glam::Vec2::ZERO,extent).as_uvec2();
+ let b=(hi.ceil()+1.0).clamp(glam::Vec2::ZERO,extent).as_uvec2();
+ (a.x<b.x&&a.y<b.y).then_some([a.x,a.y,b.x-a.x,b.y-a.y])
+}
+fn make_cell(corners:[GroundVertex;3],q:[Vec4;3],size:[u32;2])->Option<Cell>{
+ let bounds=pixel_bounds(q,size)?;
+ // Invert the homogeneous source map once in f64. Shift the coordinate
+ // origin to the bounding rectangle, so even tiny far cells avoid f32
+ // cancellation in the shader. Row.w retains the source clip-space z.
+ let m=DMat3::from_cols_array(&[
+  q[0].x as f64,q[0].y as f64,q[0].w as f64,
+  q[1].x as f64,q[1].y as f64,q[1].w as f64,
+  q[2].x as f64,q[2].y as f64,q[2].w as f64]);
+ let det=m.determinant();
+ if !det.is_finite()||det.abs()<1e-18{return None;}
+ let inv=m.inverse().transpose();
+ let sx=2.0/f64::from(size[0]);let sy=-2.0/f64::from(size[1]);
+ let ox=(f64::from(bounds[0])+0.5)*sx-1.0;
+ let oy=(f64::from(bounds[1])+0.5)*sy+1.0;
+ let row=|v:DVec3,z:f32|[(v.x*sx) as f32,(v.y*sy) as f32,(v.x*ox+v.y*oy+v.z) as f32,z];
+ let row0=row(inv.x_axis,q[0].z);let row1=row(inv.y_axis,q[1].z);let row2=row(inv.z_axis,q[2].z);
+ if !row0.iter().chain(&row1).chain(&row2).all(|x|x.is_finite()){return None;}
+ Some(Cell{corners,row0,row1,row2,bounds})
+}
 fn plan(patches:&[Patch],view:TerrainView)->Result<(Vec<Cell>,Vec<[u32;2]>,TerrainWork)>{
  let eye=DVec3::from_array(view.eye);let right=Vec3::from_array(view.right);let up=Vec3::from_array(view.up);let forward=Vec3::from_array(view.forward);
- let clip=Mat4::from_cols_array_2d(&view.clip);let size=glam::Vec2::new(view.size[0] as f32,view.size[1] as f32);
- let step=view.step.clamp(0.35,2.0);
+ let clip=Mat4::from_cols_array_2d(&view.clip);
  let mut cells=Vec::new();let mut tasks=Vec::new();let mut work=TerrainWork::default();
  let project=|v:Vec3|clip*Vec4::new(v.dot(right),v.dot(up),-v.dot(forward),1.0);
  for patch in patches{
@@ -47,17 +96,20 @@ fn plan(patches:&[Patch],view:TerrainView)->Result<(Vec<Cell>,Vec<[u32;2]>,Terra
   if grid==0||patch.vertices.len()!=stride*stride{return Err("invalid terrain point grid".into());}
   let offset=(DVec3::from_array(patch.anchor)-eye).as_vec3();
   let verts:Vec<_>=patch.vertices.iter().map(|v|{let mut v=*v;v.position_height=(xyz(v.position_height)+offset).extend(v.position_height[3]).to_array();v}).collect();
+  let clips:Vec<_>=verts.iter().map(|v|project(xyz(v.position_height))).collect();
   for y in 0..grid{for x in 0..grid{
-   let a=y*stride+x;let corners=[verts[a],verts[a+1],verts[a+stride],verts[a+stride+1]];
-   let q=corners.map(|v|project(xyz(v.position_height)));
+   let a=y*stride+x;let b=a+1;let c=a+stride;let e=c+1;
+   let q=[clips[a],clips[b],clips[c],clips[e]];
    if q.iter().all(|v|v.w<=0.0)||q.iter().all(|v|v.x< -v.w)||q.iter().all(|v|v.x>v.w)||q.iter().all(|v|v.y< -v.w)||q.iter().all(|v|v.y>v.w)||q.iter().all(|v|v.z<0.0)||q.iter().all(|v|v.z>v.w){continue;}
-   let (nx,ny)=if q.iter().any(|v|v.w<=0.001||v.z>v.w){(128,128)}else{
-    let s=q.map(|v|glam::Vec2::new(v.x,v.y)/v.w*size*0.5);
-    (subdivisions(s[0].distance(s[1]).max(s[2].distance(s[3])),step),subdivisions(s[0].distance(s[2]).max(s[1].distance(s[3])),step))
-   };
-   if cells.len()>=1<<18{return Err("terrain cell ID overflow".into());}
-   let id=cells.len() as u32;cells.push(Cell{corners,control:[nx,ny,0,0]});
-   let n=nx*ny;work.samples+=u64::from(n);for i in 0..n.div_ceil(128){tasks.push([id,i*128]);}
+   // Retain the two affine heightfield regions of the original cell.
+   // No triangle draw calls; output is one surface point per covered pixel.
+   for ix in [[a,b,c],[e,c,b]]{
+    let Some(cell)=make_cell(ix.map(|i|verts[i]),ix.map(|i|clips[i]),view.size) else{continue;};
+    let n=cell.bounds[2].checked_mul(cell.bounds[3]).ok_or("terrain pixel region overflow")?;
+    let id=u32::try_from(cells.len())?;
+    cells.push(cell);work.samples+=u64::from(n);
+    for i in 0..n.div_ceil(128){tasks.push([id,i*128]);}
+   }
   }}
  }
  work.cells=cells.len();work.tasks=tasks.len();Ok((cells,tasks,work))
@@ -122,5 +174,18 @@ impl TerrainRenderer{
 #[cfg(test)]
 mod tests{
  use super::*;
- #[test]fn layout_and_id(){assert_eq!(std::mem::size_of::<GroundVertex>(),48);assert_eq!(std::mem::size_of::<Cell>(),208);assert_eq!(std::mem::size_of::<Params>(),192);assert_eq!(subdivisions(9.0,0.65),16);assert_eq!(subdivisions(1e8,0.65),128);assert_eq!((((1u32<<18)-1)<<14)|16383,u32::MAX);}
+ #[test]fn layout(){assert_eq!(std::mem::size_of::<GroundVertex>(),48);assert_eq!(std::mem::size_of::<Cell>(),208);assert_eq!(std::mem::size_of::<Params>(),192);}
+ #[test]fn perspective_weights(){
+  let q=[Vec4::new(-1.0,-1.0,0.2,2.0),Vec4::new(1.0,-1.0,0.2,2.0),Vec4::new(0.0,2.0,0.2,4.0)];
+  let c=make_cell([GroundVertex::zeroed();3],q,[101,101]).unwrap();
+  let v=Vec3::new(50.0-c.bounds[0] as f32,50.0-c.bounds[1] as f32,1.0);
+  let b=Vec3::new(xyz(c.row0).dot(v),xyz(c.row1).dot(v),xyz(c.row2).dot(v));
+  assert!(b.min_element()>0.0);
+  let p=q[0]*b.x+q[1]*b.y+q[2]*b.z;
+  assert!(p.x.abs()<1e-5&&p.y.abs()<1e-5&&(p.w-1.0).abs()<1e-5);
+ }
+ #[test]fn clipped_bounds(){
+  let q=[Vec4::new(-2.0,-1.0,0.2,1.0),Vec4::new(1.0,-1.0,0.2,1.0),Vec4::new(0.0,1.0,0.2,1.0)];
+  assert_eq!(pixel_bounds(q,[100,100]),Some([0,0,100,100]));
+ }
 }

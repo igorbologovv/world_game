@@ -215,3 +215,7 @@ CLOUD_CASE=celestial CLOUD_CAPTURE_DIR=target/celestial-cycle \\
 ## Colibri experimental point terrain
 
 `IGOR_TERRAIN_POINTS=1` replaces selected nearby terrain tiles with native one-pixel points (no triangle underlay). Far/coarse tiles keep the existing planet renderer. Missing point coverage, loading gaps and GPU errors remain visible, intentionally. `IGOR_TERRAIN_POINT_RANGE=80` selects nearby tiles, `IGOR_TERRAIN_POINT_STEP=0.65` controls projected sample spacing, `IGOR_TERRAIN_POINT_DEBUG=1` colors points magenta. Existing texture arrays, biome competition, wetness and normal/roughness maps are reused, with approximate Colibri lighting and explicit gradients. Requires fused-forest native int64 atomics. Run with `IGOR_NATIVE_VIEW=0` for the shared host render schedule. Physics and ocean remain unchanged. Other vegetation/clouds are not migrated yet.
+
+### Screen-adaptive terrain V2
+
+The regular 128×128 sample lattice is replaced by perspective-correct inverse mapping for each screen pixel in a conservative projected heightfield region. No triangles are submitted to the GPU rasterizer; the source surface is still piecewise affine. Each accepted pixel emits an actual terrain point and competes for depth. `IGOR_TERRAIN_POINT_RANGE` now defaults to 256 m (maximum 1024 m); `IGOR_TERRAIN_POINT_STEP` is obsolete. Cross-LOD source geometry seams and near/far lighting transitions may still need work.

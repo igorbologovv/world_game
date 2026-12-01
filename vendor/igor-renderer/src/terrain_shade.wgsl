@@ -528,7 +528,7 @@ struct PointOutput {
 fn vs(@builtin(vertex_index) i:u32)->PointOutput{
  let key=winners[i];
  if key==u64(0u){return PointOutput(vec4<f32>(2.0,2.0,2.0,1.0),vec4<f32>(0.0),vec4<f32>(0.0),vec4<f32>(0.0));}
- let id=~u32(key);let v=ground_sample(id>>14u,id&16383u);
+ let id=~u32(key);let v=ground_sample(id,vec2<u32>(i%p.extent.x,i/p.extent.x));
  let xy=vec2<f32>(f32(i%p.extent.x)+0.5,f32(i/p.extent.x)+0.5)/vec2<f32>(p.extent.xy);
  let ndc=xy*vec2<f32>(2.0,-2.0)+vec2<f32>(-1.0,1.0);
  return PointOutput(vec4<f32>(ndc,bitcast<f32>(u32(key>>32u)),1.0),v.position_height,v.normal_water,v.local);

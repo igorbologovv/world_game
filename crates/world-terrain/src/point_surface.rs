@@ -14,9 +14,9 @@ pub(super) fn enabled()->bool{std::env::var("IGOR_TERRAIN_POINTS").as_deref()==O
 fn number(name:&str,default:f32,min:f32,max:f32)->f32{
  std::env::var(name).ok().and_then(|v|v.parse::<f32>().ok()).filter(|v|v.is_finite()).unwrap_or(default).clamp(min,max)
 }
-pub(super) fn range()->f32{number("IGOR_TERRAIN_POINT_RANGE",80.0,8.0,256.0)}
+pub(super) fn range()->f32{number("IGOR_TERRAIN_POINT_RANGE",256.0,8.0,1024.0)}
 #[derive(Resource,Default)]
-struct Frame{camera:Option<Entity>,eye:DVec3,patches:Vec<Patch>,material:Option<TerrainMaterial>,sun:Vec3,step:f32,debug:bool}
+struct Frame{camera:Option<Entity>,eye:DVec3,patches:Vec<Patch>,material:Option<TerrainMaterial>,sun:Vec3,debug:bool}
 pub(super) fn install(app:&mut App){
  if !enabled(){return;}
  if let Some(render)=app.get_sub_app_mut(RenderApp){
@@ -34,7 +34,6 @@ fn extract(mut frame:ResMut<Frame>,
  let Ok((entity,render_entity,cell,transform))=cameras.single() else{return;};
  let Some(grid)=frames.parent_frame(entity) else{return;};
  frame.eye=grid.grid_position_double(cell,transform);
- frame.step=number("IGOR_TERRAIN_POINT_STEP",0.65,0.35,2.0);
  frame.debug=std::env::var("IGOR_TERRAIN_POINT_DEBUG").as_deref()==Ok("1");
  frame.patches=terrain.point_patches(frame.eye,f64::from(range()));
  frame.material=Some(material.clone());frame.camera=Some(render_entity);
@@ -68,7 +67,7 @@ fn draw(view:ViewQuery<(&ExtractedCamera,&ExtractedView,&ViewTarget,&ViewDepthSt
  let v=TerrainView{eye:frame.eye.to_array(),radius:RADIUS as f32,clip:clip.to_cols_array_2d(),
   right:(rotation*Vec3::X).to_array(),up:(rotation*Vec3::Y).to_array(),forward:(rotation*Vec3::NEG_Z).to_array(),
   sun:frame.sun.to_array(),exposure:camera.exposure/(Exposure{ev100:13.0}).exposure(),size:size.to_array(),
-  clearing:m.canopy_layout.clearing.to_array(),biome:m.biome_enabled!=0,detail:m.detail_enabled!=0,step:frame.step,debug:frame.debug};
+  clearing:m.canopy_layout.clearing.to_array(),biome:m.biome_enabled!=0,detail:m.detail_enabled!=0,debug:frame.debug};
  let textures=TerrainTextures{sampler:&a.sampler,arrays:[&a.texture_view,&n.texture_view,&da.texture_view,&dn.texture_view,&ba.texture_view,&bn.texture_view]};
  let recorder=ctx.diagnostic_recorder();let diagnostics=recorder.as_deref();
  let state=&mut *state;
@@ -80,7 +79,7 @@ fn draw(view:ViewQuery<(&ExtractedCamera,&ExtractedView,&ViewTarget,&ViewDepthSt
  let work=match work{Ok(w)=>w,Err(e)=>{warn!("Colibri terrain point frame (no mesh fallback): {e}");state.failed=true;return;}};
  if work.cells==0{return;}
  if !state.reported{
-  info!("Colibri terrain points: {} cells, {} samples, {} tasks; near mesh hidden, NO underlay",work.cells,work.samples,work.tasks);
+  info!("Colibri terrain points: {} heightfield regions, {} pixel candidates, {} tasks; near mesh hidden, NO underlay",work.cells,work.samples,work.tasks);
   state.reported=true;
  }
  let mut pass=ctx.command_encoder().begin_render_pass(&bevy::render::render_resource::RenderPassDescriptor{
