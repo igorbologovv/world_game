@@ -454,6 +454,9 @@ impl PointRenderer{
   let shadow_step=env("IGOR_SHADOW_PIXEL_STEP",0.9f32).clamp(0.5,3.0);
   // Experimental camera-only thinning beyond the existing Depth 3 boundary.
   let far_stride=env("IGOR_FOREST_FAR_STRIDE",1u32).clamp(1,32);
+  // Optional additional thinning for the most distant camera jobs only.
+  let horizon_stride=env("IGOR_FOREST_HORIZON_STRIDE",far_stride).clamp(far_stride,32);
+  let horizon_start=env("IGOR_FOREST_HORIZON_START",1024.0f32).clamp(128.0,2000.0);
   let smooth=env("IGOR_POINT_SMOOTH",1u32)!=0;
   let mut visible_ids:Vec<_>=candidates.iter().enumerate().filter_map(|(id,t)|t.visible.then_some(id)).collect();
   visible_ids.sort_unstable_by(|&a,&b|candidates[a].near.total_cmp(&candidates[b].near));
@@ -474,7 +477,8 @@ impl PointRenderer{
    }
    // Reuse the same deterministic sample subset in depth, seed and owner.
    // Shadows use their own jobs with stride=1, and near trees are unchanged.
-   if t.near>=128.0{stride=stride.max(far_stride);}
+   if t.near>=horizon_start{stride=stride.max(horizon_stride);}
+   else if t.near>=128.0{stride=stride.max(far_stride);}
    work.requested+=samples;
    work.selected+=samples.div_ceil(u64::from(stride));
    self.submitted[t.model]+=1;
