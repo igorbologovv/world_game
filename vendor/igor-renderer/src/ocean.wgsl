@@ -322,7 +322,8 @@ fn optical_surface(base: vec3<f32>, up: vec3<f32>, bed: Bed, surface_height: f32
         + carrier_sum * (scale_gradient * envelope + envelope_gradient * scale);
     let gx = dot(raw, axis);
     let gy = dot(raw, side);
-    let det = max(jxx * jyy - jxy * jxy, 0.18);
+    let jacobian = jxx * jyy - jxy * jxy;
+    let det = max(jacobian, 0.18);
     let corrected = axis * ((jyy * gx - jxy * gy) / det)
         + side * ((jxx * gy - jxy * gx) / det);
     // White breaking crests, a slower moving foam wake, and lace in the
@@ -349,6 +350,25 @@ fn optical_surface(base: vec3<f32>, up: vec3<f32>, bed: Bed, surface_height: f32
             max(trail, wash * mix(0.40, 1.0, lace)))
             * smoothstep(0.18, 0.8, p.optics.y)
             * (1.0 - smoothstep(0.8, 2.5, footprint)), 0.0, 1.0);
+    }
+    if p.sun.w > 0.5 && footprint < 2.5 && p.optics.y > 0.18 {
+        let uv = p.optics.zw + vec2<f32>(dot(base, p.wind.xyz), dot(base, p.wave_side.xyz));
+        // Keep the breakup in material coordinates; do not generate regular
+        // strips of opaque airborne points. Two scales give irregular bubbles
+        // and larger coherent foam patches. This is instantaneous, not history.
+        let drift = uv - vec2<f32>(p.sea.w * 0.45, 0.0);
+        let patch = foam_noise(drift * 0.5, 2047u);
+        var bubbles = 0.5;
+        if footprint < 0.55 {
+            bubbles = foam_noise(drift * 2.0 + vec2<f32>(patch * 2.0), 8191u);
+        }
+        let lace = smoothstep(0.27, 0.65, patch * 0.68 + bubbles * 0.32);
+        let source = 1.0 - smoothstep(0.30, 0.75, jacobian);
+        let offshore = smoothstep(7.0, 20.0, depth) * source
+            * smoothstep(0.45, 1.0, crest_sum * scale * envelope)
+            * smoothstep(0.45, 0.9, p.optics.y);
+        let breakup = mix(0.38, 1.0, lace);
+        foam = max(foam * breakup, offshore * lace * (1.0 - smoothstep(0.8, 2.5, footprint)));
     }
     return WaveOptics(corrected, foam);
 }
@@ -481,6 +501,28 @@ fn generate_surface_points(
     if z >= scene_z(frame_pixel) { return; }
     let d = p.forward.w / z;
     atomicMax(&surface_samples[pixel.x + pixel.y * p.viewport.x], bitcast<u32>(d));
+    // Preserve the exact point winner in the first plane. Only nearby
+    // missing pixels may use the second plane as a reconstruction seed.
+    // The second plane is the old spray buffer, so VRAM usage is unchanged.
+    if p.sun.w > 0.5 && length(at) * pixel_angle() < 0.30 {
+        let lower = vec2<i32>(floor(projected - vec2<f32>(0.5)));
+        let direct = vec2<i32>(pixel);
+        for (var y = 0; y < 2; y++) {
+            for (var x = 0; x < 2; x++) {
+                let q = lower + vec2<i32>(x, y);
+                if all(q == direct) || any(q < vec2<i32>(0)) || any(q >= vec2<i32>(p.viewport.xy)) { continue; }
+                let delta = vec2<f32>(q) + 0.5 - projected;
+                if dot(delta, delta) > 0.85 * 0.85 { continue; }
+                let index = p.viewport.x * p.viewport.y + u32(q.x) + u32(q.y) * p.viewport.x;
+                atomicMax(&surface_samples[index], bitcast<u32>(d));
+            }
+        }
+    }
+}
+
+fn support_depth(pixel: vec2<i32>) -> f32 {
+    let index = p.viewport.x * p.viewport.y + u32(pixel.x) + u32(pixel.y) * p.viewport.x;
+    return bitcast<f32>(atomicLoad(&surface_samples[index]));
 }
 
 fn sample_depth(pixel: vec2<i32>) -> f32 {
@@ -516,6 +558,32 @@ fn interpolate_depth(pixel: vec2<i32>) -> f32 {
     }
     return best;
 }
+struct ReconstructedWater {
+    depth: f32,
+    material: vec3<f32>,
+    bed: Bed,
+    up: vec3<f32>,
+}
+
+fn reconstruct_water(primary: vec3<f32>, d: f32, opaque_z: f32) -> ReconstructedWater {
+    let invalid = ReconstructedWater(0.0, vec3<f32>(0.0), Bed(0.0, 0.0, vec3<f32>(0.0)), vec3<f32>(0.0));
+    if d <= 0.0 || p.forward.w / d >= opaque_z { return invalid; }
+    let at = primary * (p.forward.w / d);
+    let spatial = mean_position(at);
+    let up = radial(spatial);
+    let bed = seabed(spatial, up);
+    if bed.ocean < 0.025 || elevation(at) <= bed.height + 0.005 { return invalid; }
+    let material = inverse_material_position(spatial, up, bed);
+    var source_bed = bed;
+    if bed.height > -12.0 { source_bed = seabed(material, radial(material)); }
+    let displacement = wave_displacement(material, up, source_bed);
+    let residual = abs(elevation(at) - displacement.height);
+    let error = length(material + displacement.horizontal - spatial);
+    let tolerance = max(0.08, length(at) * pixel_angle() * 0.8) + min(error * 0.7, 0.45);
+    if residual > tolerance { return invalid; }
+    return ReconstructedWater(d, material, bed, up);
+}
+
 fn reflect_sky(direction: vec3<f32>, up: vec3<f32>) -> vec3<f32> {
     let h = clamp(dot(direction, up), 0.0, 1.0);
     let horizon = vec3<f32>(0.35, 0.43, 0.48);
@@ -697,7 +765,10 @@ fn generate_ocean(
             let shell = ray_sphere(ray, WAVE_BOUND);
             if shell.y > p.forward.w * ray_length
                 && shell.x < min(opaque_z * ray_length, GEOMETRY_END / pixel_angle() + 2.0) {
-                d = interpolate_depth(pixel);
+                if p.sun.w > 0.5 {
+                    d = support_depth(pixel);
+                }
+                if d == 0.0 { d = interpolate_depth(pixel); }
             }
         }
         var color = vec3<f32>(0.0);
@@ -710,26 +781,17 @@ fn generate_ocean(
         // Direct samples were already tested against scene depth and seabed
         // during generation. Only newly interpolated pixels need validation.
         if missing && d > 0.0 {
-            let at = primary * (p.forward.w / d);
-            let spatial = mean_position(at);
-            let up = radial(spatial);
-            let bed = seabed(spatial, up);
-            let material = inverse_material_position(spatial, up, bed);
-            var source_bed = bed;
-            if bed.height > -12.0 { source_bed = seabed(material, radial(material)); }
-            let displacement = wave_displacement(material, up, source_bed);
-            let residual = abs(elevation(at) - displacement.height);
-            // The one-step inverse is approximate; allow its small horizontal
-            // residual times the maximum plausible local surface slope.
-            let error = length(material + displacement.horizontal - spatial);
-            let tolerance = max(0.08, length(at) * pixel_angle() * 0.8) + min(error * 0.7, 0.45);
-            if bed.ocean < 0.025 || p.forward.w / d >= opaque_z
-                || residual > tolerance || elevation(at) <= bed.height + 0.005 {
-                d = 0.0;
-            } else {
-                resolved_material = material;
-                resolved_bed = bed;
-                resolved_up = up;
+            var reconstruction = reconstruct_water(primary, d, opaque_z);
+            // A support seed may lie on the wrong side of a crest.
+            // If rejected, try the original bracketed interpolation once.
+            if reconstruction.depth == 0.0 && p.sun.w > 0.5 && support_depth(pixel) > 0.0 {
+                reconstruction = reconstruct_water(primary, interpolate_depth(pixel), opaque_z);
+            }
+            d = reconstruction.depth;
+            if d > 0.0 {
+                resolved_material = reconstruction.material;
+                resolved_bed = reconstruction.bed;
+                resolved_up = reconstruction.up;
                 has_resolved_material = true;
             }
         }
@@ -748,22 +810,24 @@ fn generate_ocean(
             if dot(normal, ray) > 0.0 { normal = -normal; }
             color = shade(pixel, at, ray, resolved_up, normal, resolved_bed, optical.foam, z);
         }
-        // Composite only the nearest visible droplet, using the existing
-        // point presentation and reverse-Z depth (one final point per pixel).
-        var spray_key = lip_sample(pixel);
-        // Neighborhood reads only where a nearby water surface is already
-        // visible, avoiding full-screen spray reconstruction.
-        if spray_key == 0u && d > 0.0 && p.optics.y > 0.24
-            && p.shelf_origin.w != 0.0 && abs(p.radial.w) <= 110.0
-            && p.forward.w / d < 160.0 {
-            spray_key = lip_resolve(pixel);
-        }
-        let spray_depth = bitcast<f32>(spray_key & 0xffffff00u);
-        if spray_depth > max(d, p.forward.w / opaque_z) {
-            if d == 0.0 { color = textureLoad(scene_color, frame_pixel, 0).rgb; }
-            let spray_color = vec3<f32>(0.87, 0.94, 0.97) * p.optics.x;
-            color = mix(color, spray_color, f32(spray_key & 255u) / 255.0);
-            d = spray_depth;
+        if p.sun.w <= 0.5 {
+            // Composite only the nearest visible droplet, using the existing
+            // point presentation and reverse-Z depth (one final point per pixel).
+            var spray_key = lip_sample(pixel);
+            // Neighborhood reads only where a nearby water surface is already
+            // visible, avoiding full-screen spray reconstruction.
+            if spray_key == 0u && d > 0.0 && p.optics.y > 0.24
+                && p.shelf_origin.w != 0.0 && abs(p.radial.w) <= 110.0
+                && p.forward.w / d < 160.0 {
+                spray_key = lip_resolve(pixel);
+            }
+            let spray_depth = bitcast<f32>(spray_key & 0xffffff00u);
+            if spray_depth > max(d, p.forward.w / opaque_z) {
+                if d == 0.0 { color = textureLoad(scene_color, frame_pixel, 0).rgb; }
+                let spray_color = vec3<f32>(0.87, 0.94, 0.97) * p.optics.x;
+                color = mix(color, spray_color, f32(spray_key & 255u) / 255.0);
+                d = spray_depth;
+            }
         }
         textureStore(point_depth, pixel, vec4<f32>(d));
         if d > 0.0 {

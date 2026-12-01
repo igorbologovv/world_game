@@ -107,7 +107,7 @@ fn direction_and_w(v: [f32; 3], w: f32) -> [f32; 4] {
 }
 
 impl Params {
-    fn new(view: OceanView, angular_count: u32) -> Self {
+    fn new(view: OceanView, angular_count: u32, coverage_v1: bool) -> Self {
         let eye = DVec3::from_array(view.eye);
         let wind = DVec3::from_array(view.wind).normalize_or_zero();
         let side = DVec3::from_array(view.wave_up)
@@ -163,7 +163,7 @@ impl Params {
                 eye.dot(wind).rem_euclid(4096.0) as f32,
                 eye.dot(side).rem_euclid(4096.0) as f32,
             ],
-            sun: direction_and_w(view.sun, 0.0),
+            sun: direction_and_w(view.sun, if coverage_v1 { 1.0 } else { 0.0 }),
             wind: direction_and_w(wind.as_vec3().to_array(), 0.0),
             wave_side: direction_and_w(side.as_vec3().to_array(), angular_count as f32),
             shelf_origin,
@@ -516,7 +516,10 @@ impl OceanRenderer {
         let radial = (focal * 3.0).ceil().clamp(1024.0, 4096.0) as u32;
         let angular = angular.div_ceil(TILE) * TILE;
         let radial = radial.div_ceil(TILE) * TILE;
-        queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&Params::new(view, angular)));
+        // Keep the original algorithm selectable without a separate build.
+        // V1 uses the existing spray plane for validated subpixel coverage.
+        let coverage_v1 = std::env::var("IGOR_WATER_V1").as_deref() != Ok("0");
+        queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&Params::new(view, angular, coverage_v1)));
         let compute = self
             .compute
             .entry(key.samples > 1)
@@ -578,8 +581,10 @@ impl OceanRenderer {
             pass.set_pipeline(&compute.samples);
             // Density follows screen resolution, without storing a mesh or a point cloud.
             pass.dispatch_workgroups(angular.div_ceil(64), radial, 1);
-            pass.set_pipeline(&compute.spray);
-            pass.dispatch_workgroups(64, 1, 48);
+            if !coverage_v1 {
+                pass.set_pipeline(&compute.spray);
+                pass.dispatch_workgroups(64, 1, 48);
+            }
             pass.set_pipeline(&compute.surface);
             pass.dispatch_workgroups(size[0].div_ceil(TILE), size[1].div_ceil(TILE), 1);
         }
