@@ -357,12 +357,12 @@ fn optical_surface(base: vec3<f32>, up: vec3<f32>, bed: Bed, surface_height: f32
         // strips of opaque airborne points. Two scales give irregular bubbles
         // and larger coherent foam patches. This is instantaneous, not history.
         let drift = uv - vec2<f32>(p.sea.w * 0.45, 0.0);
-        let patch = foam_noise(drift * 0.5, 2047u);
+        let foam_patch = foam_noise(drift * 0.5, 2047u);
         var bubbles = 0.5;
         if footprint < 0.55 {
-            bubbles = foam_noise(drift * 2.0 + vec2<f32>(patch * 2.0), 8191u);
+            bubbles = foam_noise(drift * 2.0 + vec2<f32>(foam_patch * 2.0), 8191u);
         }
-        let lace = smoothstep(0.27, 0.65, patch * 0.68 + bubbles * 0.32);
+        let lace = smoothstep(0.27, 0.65, foam_patch * 0.68 + bubbles * 0.32);
         let source = 1.0 - smoothstep(0.30, 0.75, jacobian);
         let offshore = smoothstep(7.0, 20.0, depth) * source
             * smoothstep(0.45, 1.0, crest_sum * scale * envelope)
