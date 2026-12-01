@@ -107,7 +107,7 @@ fn direction_and_w(v: [f32; 3], w: f32) -> [f32; 4] {
 }
 
 impl Params {
-    fn new(view: OceanView, angular_count: u32, coverage_v1: bool) -> Self {
+    fn new(view: OceanView, angular_count: u32, water_mode: u32) -> Self {
         let eye = DVec3::from_array(view.eye);
         let wind = DVec3::from_array(view.wind).normalize_or_zero();
         let side = DVec3::from_array(view.wave_up)
@@ -163,7 +163,7 @@ impl Params {
                 eye.dot(wind).rem_euclid(4096.0) as f32,
                 eye.dot(side).rem_euclid(4096.0) as f32,
             ],
-            sun: direction_and_w(view.sun, if coverage_v1 { 1.0 } else { 0.0 }),
+            sun: direction_and_w(view.sun, water_mode as f32),
             wind: direction_and_w(wind.as_vec3().to_array(), 0.0),
             wave_side: direction_and_w(side.as_vec3().to_array(), angular_count as f32),
             shelf_origin,
@@ -277,11 +277,13 @@ struct Compute {
     layout: wgpu::BindGroupLayout,
     samples: wgpu::ComputePipeline,
     spray: wgpu::ComputePipeline,
+    breaker: wgpu::ComputePipeline,
     surface: wgpu::ComputePipeline,
 }
 
 struct Targets {
     size: [u32; 2],
+    planes: u64,
     color: wgpu::TextureView,
     depth: wgpu::TextureView,
     tiles: wgpu::Buffer,
@@ -408,16 +410,18 @@ impl OceanRenderer {
         };
         let samples = make("generate_surface_points");
         let spray = make("generate_surf_spray");
+        let breaker = make("generate_breaker_lip");
         let surface = make("generate_ocean");
         Compute {
             layout,
             samples,
             spray,
+            breaker,
             surface,
         }
     }
 
-    fn targets(&self, device: &wgpu::Device, size: [u32; 2]) -> Targets {
+    fn targets(&self, device: &wgpu::Device, size: [u32; 2], planes: u64) -> Targets {
         let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING;
         let color = texture(
             device,
@@ -443,8 +447,8 @@ impl OceanRenderer {
         );
         let samples = buffer(
             device,
-            "Igor nearest spatial water sample and spray",
-            u64::from(size[0]) * u64::from(size[1]) * 8,
+            "Igor water coverage and breaker samples",
+            u64::from(size[0]) * u64::from(size[1]) * 4 * planes,
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         );
         let indirect = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -474,6 +478,7 @@ impl OceanRenderer {
         });
         Targets {
             size,
+            planes,
             color,
             depth,
             tiles,
@@ -495,8 +500,12 @@ impl OceanRenderer {
         depth: &wgpu::TextureView,
     ) -> Result<(), Box<dyn Error>> {
         let size = view.size;
+        let coverage_v1 = std::env::var("IGOR_WATER_V1").as_deref() != Ok("0");
+        let breaker_v2 = coverage_v1 && std::env::var("IGOR_WATER_V2").as_deref() == Ok("1");
+        let water_mode = if breaker_v2 { 2 } else if coverage_v1 { 1 } else { 0 };
+        let planes = if breaker_v2 { 3 } else { 2 };
         let limits = device.limits();
-        if u64::from(size[0]) * u64::from(size[1]) * 8
+        if u64::from(size[0]) * u64::from(size[1]) * 4 * planes
             > u64::from(limits.max_storage_buffer_binding_size)
         {
             return Err("ocean viewport exceeds the point depth storage binding size".into());
@@ -504,9 +513,9 @@ impl OceanRenderer {
         if self
             .targets
             .as_ref()
-            .is_none_or(|target| target.size != size)
+            .is_none_or(|target| target.size != size || target.planes != planes)
         {
-            self.targets = Some(self.targets(device, size));
+            self.targets = Some(self.targets(device, size, planes));
         }
         let target = self.targets.as_ref().unwrap();
         let focal = 0.5 * (size[1] as f32 * view.projection[1].abs())
@@ -518,8 +527,7 @@ impl OceanRenderer {
         let radial = radial.div_ceil(TILE) * TILE;
         // Keep the original algorithm selectable without a separate build.
         // V1 uses the existing spray plane for validated subpixel coverage.
-        let coverage_v1 = std::env::var("IGOR_WATER_V1").as_deref() != Ok("0");
-        queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&Params::new(view, angular, coverage_v1)));
+        queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&Params::new(view, angular, water_mode)));
         let compute = self
             .compute
             .entry(key.samples > 1)
@@ -581,7 +589,10 @@ impl OceanRenderer {
             pass.set_pipeline(&compute.samples);
             // Density follows screen resolution, without storing a mesh or a point cloud.
             pass.dispatch_workgroups(angular.div_ceil(64), radial, 1);
-            if !coverage_v1 {
+            if breaker_v2 {
+                pass.set_pipeline(&compute.breaker);
+                pass.dispatch_workgroups(1024, 8, 1);
+            } else if !coverage_v1 {
                 pass.set_pipeline(&compute.spray);
                 pass.dispatch_workgroups(64, 1, 48);
             }

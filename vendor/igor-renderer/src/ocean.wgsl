@@ -370,6 +370,7 @@ fn optical_surface(base: vec3<f32>, up: vec3<f32>, bed: Bed, surface_height: f32
         let breakup = mix(0.38, 1.0, lace);
         foam = max(foam * breakup, offshore * lace * (1.0 - smoothstep(0.8, 2.5, footprint)));
     }
+    if p.sun.w > 1.5 { foam *= 0.65; }
     return WaveOptics(corrected, foam);
 }
 
@@ -741,6 +742,161 @@ fn lip_resolve(pixel: vec2<i32>) -> u32 {
     return result;
 }
 
+
+struct BreakerAnchor {
+    position: vec3<f32>,
+    outward: vec3<f32>,
+    travel: vec3<f32>,
+    radius: f32,
+    strength: f32,
+    valid: u32,
+}
+var<workgroup> breaker_anchor: BreakerAnchor;
+
+// Directional derivatives of the same six long-wave height components.
+// Find an actual local crest near each carrier seed; no arbitrary white arcs.
+fn crest_derivatives(base: vec3<f32>, direction: vec3<f32>, bed: Bed) -> vec2<f32> {
+    let skew = 0.10 + 0.12 * coastal_factor(max(-bed.height, 0.0));
+    let lean = 0.10 * coastal_factor(max(-bed.height, 0.0));
+    var result = vec2<f32>(0.0);
+    for (var i = 0u; i < 6u; i++) {
+        let w = p.waves[i];
+        let k = w.direction.w * dot(direction, w.direction.xyz);
+        let phase = dot(base, w.direction.xyz) * w.direction.w + w.phase.y;
+        let c = cos(phase);
+        let sn = sin(phase);
+        let first = -sn - 4.0 * skew * sn * c + 2.0 * lean * (c*c-sn*sn);
+        let second = -c - 4.0 * skew * (c*c-sn*sn) - 8.0 * lean * sn*c;
+        result += w.phase.x * vec2<f32>(k * first, k*k * second);
+    }
+    return result;
+}
+
+fn breaker_span(i: u32) -> f32 {
+    // Denser samples close to the camera. The distribution is not the
+    // old airborne lattice of historical white spray rows.
+    let u = (f32(i) + 0.5) / 512.0 - 1.0;
+    return sign(u) * 64.0 * abs(u) * abs(u);
+}
+
+@compute @workgroup_size(64)
+fn generate_breaker_lip(
+    @builtin(workgroup_id) group: vec3<u32>,
+    @builtin(local_invocation_index) lane: u32,
+) {
+    if p.shelf_origin.w == 0.0 || p.optics.y < 0.18 || abs(p.radial.w) > 85.0 { return; }
+    if lane == 0u {
+        breaker_anchor.valid = 0u;
+        let local_up = p.radial.xyz;
+        let carrier = p.waves[4u];
+        let tangent = carrier.direction.xyz - local_up * dot(carrier.direction.xyz, local_up);
+        let direction = unit(tangent, p.wind.xyz);
+        let across = unit(cross(local_up, direction), p.wave_side.xyz);
+        let k = max(carrier.direction.w * length(tangent), 0.001);
+        let cross_base = -local_up * p.radial.w + across * breaker_span(group.x);
+        let phase = dot(cross_base, carrier.direction.xyz) * carrier.direction.w + carrier.phase.y;
+        let crest_number = round(phase / TAU) + f32(group.y) - 4.0;
+        let seed_distance = (crest_number * TAU - phase) / k;
+        // Eight distinct carrier crests, centered around the local observer.
+        let seed = mean_position(cross_base + direction * seed_distance);
+        if length(seed) < 155.0 && !sphere_outside_view(seed, 12.0) {
+            let seed_bed = seabed(seed, radial(seed));
+            if seed_bed.ocean > 0.025 && seed_bed.height > -8.0 && seed_bed.height < 0.35 {
+                var shift = 0.0;
+                for (var j = 0u; j < 3u; j++) {
+                    let deriv = crest_derivatives(seed + direction * shift, direction, seed_bed);
+                    if deriv.y >= -0.0001 { break; }
+                    shift = clamp(shift - clamp(deriv.x / deriv.y, -1.5, 1.5), -4.0, 4.0);
+                }
+                let base = mean_position(seed + direction * shift);
+                let up = radial(base);
+                let bed = seabed(base, up);
+                let depth = max(-bed.height, 0.20);
+                let crest = wave_displacement(base, up, bed);
+                let deriv = crest_derivatives(base, direction, bed);
+                let compression = smoothstep(0.012, 0.10, -deriv.y);
+                let breaker = smoothstep(0.14, 0.55, crest.height / max(depth, 0.55))
+                    * smoothstep(0.18, 0.75, crest.height)
+                    * (1.0 - smoothstep(3.0, 7.0, depth))
+                    * mix(0.55, 1.0, compression);
+                if bed.ocean > 0.025 && deriv.y < -0.0001 && abs(deriv.x) < 0.16
+                    && breaker > 0.10 && crest.height > bed.height + 0.10 {
+                    breaker_anchor.position = base + crest.horizontal + up * crest.height;
+                    breaker_anchor.outward = up;
+                    breaker_anchor.travel = unit(direction - up * dot(direction, up), direction);
+                    breaker_anchor.radius = clamp(crest.height * 0.68, 0.30, 1.8) * smoothstep(0.10, 0.55, breaker);
+                    breaker_anchor.strength = breaker;
+                    breaker_anchor.valid = 1u;
+                }
+            }
+        }
+    }
+    workgroupBarrier();
+    if breaker_anchor.valid == 0u { return; }
+
+    let t = f32(lane) / 63.0;
+    let theta = t * 3.05;
+    let radius = breaker_anchor.radius;
+    // Parametric overturning sheet. Forward coordinate increases and then
+    // decreases as the lip curls down; this is not a single-valued height map.
+    let forward = radius * (1.5 * sin(theta * 0.5) + 0.9 * sin(theta));
+    let lift = radius * (sin(theta * 0.75) - 0.45 * (1.0 - cos(theta)));
+    let at = breaker_anchor.position + breaker_anchor.travel * forward
+        + breaker_anchor.outward * lift;
+    let z = dot(at, p.forward.xyz);
+    if z <= p.forward.w { return; }
+    let projected = project(at, z);
+    if !in_view(projected) { return; }
+    // Reject lip points that have already reentered the actual water surface.
+    // Approximate inverse is the same as the base-water shading.
+    let spatial = mean_position(at);
+    let up = radial(spatial);
+    let bed = seabed(spatial, up);
+    if bed.ocean < 0.025 || elevation(at) <= bed.height + 0.02 { return; }
+    let material = inverse_material_position(spatial, up, bed);
+    let main_surface = wave_displacement(material, up, bed);
+    if t > 0.07 && elevation(at) < main_surface.height - 0.04 { return; }
+    let uv = p.optics.zw + vec2<f32>(dot(at, p.wind.xyz), dot(at, p.wave_side.xyz));
+    let bubbles = foam_noise(uv * 2.0, 8191u);
+    // The attached part is water. Air entrainment increases on the falling
+    // portion, rather than whitening the entire wave.
+    let foam = smoothstep(0.30, 0.85, t) * mix(0.65, 1.0, bubbles)
+        * smoothstep(0.10, 0.45, breaker_anchor.strength);
+    let packed = (bitcast<u32>(p.forward.w / z) & 0xffffff00u)
+        | max(1u, u32(round(255.0 * foam)));
+    let center = vec2<i32>(floor(projected));
+    let spacing = max(0.015, abs(breaker_span(min(group.x + 1u, 1023u)) - breaker_span(group.x)));
+    let pixel_span = max(spacing, radius * 0.10) / max(z * pixel_angle(), 0.001);
+    let support = clamp(pixel_span * 0.62, 0.80, 2.7);
+    let reach = i32(ceil(support));
+    for (var y = -reach; y <= reach; y++) {
+        for (var x = -reach; x <= reach; x++) {
+            let q = center + vec2<i32>(x, y);
+            if any(q < vec2<i32>(0)) || any(q >= vec2<i32>(p.viewport.xy)) { continue; }
+            let delta = vec2<f32>(q) + 0.5 - projected;
+            if dot(delta, delta) > support * support { continue; }
+            let index = 2u * p.viewport.x * p.viewport.y + u32(q.x) + u32(q.y) * p.viewport.x;
+            atomicMax(&surface_samples[index], packed);
+        }
+    }
+}
+
+fn breaker_sample(pixel: vec2<i32>) -> u32 {
+    if any(pixel < vec2<i32>(0)) || any(pixel >= vec2<i32>(p.viewport.xy)) { return 0u; }
+    return atomicLoad(&surface_samples[2u * p.viewport.x * p.viewport.y + u32(pixel.x) + u32(pixel.y) * p.viewport.x]);
+}
+
+fn breaker_normal(pixel: vec2<i32>, at: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
+    let keys = vec2<u32>(breaker_sample(pixel + vec2<i32>(1,0)), breaker_sample(pixel + vec2<i32>(0,1)));
+    let depths = bitcast<vec2<f32>>(keys & vec2<u32>(0xffffff00u));
+    if min(depths.x, depths.y) <= 0.0 { return fallback; }
+    let a = camera_ray(vec2<f32>(pixel) + vec2<f32>(1.5,0.5)) * (p.forward.w / depths.x) - at;
+    let b = camera_ray(vec2<f32>(pixel) + vec2<f32>(0.5,1.5)) * (p.forward.w / depths.y) - at;
+    let max_delta = max(0.12, length(at) * pixel_angle() * 5.0);
+    if max(length(a), length(b)) > max_delta { return fallback; }
+    return unit(cross(a,b), fallback);
+}
+
 var<workgroup> tile_visible: atomic<u32>;
 @compute @workgroup_size(8, 8)
 fn generate_ocean(
@@ -827,6 +983,23 @@ fn generate_ocean(
                 let spray_color = vec3<f32>(0.87, 0.94, 0.97) * p.optics.x;
                 color = mix(color, spray_color, f32(spray_key & 255u) / 255.0);
                 d = spray_depth;
+            }
+        }
+        if p.sun.w > 1.5 {
+            let key = breaker_sample(pixel);
+            let lip_depth = bitcast<f32>(key & 0xffffff00u);
+            if lip_depth > max(d, p.forward.w / opaque_z) {
+                let z = p.forward.w / lip_depth;
+                let at = primary * z;
+                let up = radial(at);
+                let bed = seabed(mean_position(at), up);
+                if bed.ocean > 0.025 && elevation(at) > bed.height + 0.005 {
+                    var normal = breaker_normal(pixel, at, up);
+                    if dot(normal, ray) > 0.0 { normal = -normal; }
+                    let foam = f32(key & 255u) / 255.0;
+                    color = shade(pixel, at, ray, up, normal, bed, foam, z);
+                    d = lip_depth;
+                }
             }
         }
         textureStore(point_depth, pixel, vec4<f32>(d));
