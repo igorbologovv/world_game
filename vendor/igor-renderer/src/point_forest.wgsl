@@ -228,7 +228,7 @@ fn detailed_rgb(d:u32,b:vec2<f32>)->vec3<f32>{
  return pow(clamp(color.rgb*bitcast<f32>(recipe_word(d+20u)),vec3<f32>(0.0),vec3<f32>(1.0)),vec3<f32>(1.0/2.2));
 }
 struct LocalSample{pos:vec3<f32>,word:u32,rgb:vec3<f32>,valid:bool,descriptor:u32,bary:vec2<f32>}
-fn local_sample(b:Block,j:u32)->LocalSample{
+fn local_sample(b:Block,j:u32,check_mask:bool)->LocalSample{
  if p.lighting.w>0.5{
   // The common one-segment case needs no search. Binary search bounds
   // lookup to nine iterations even for a block of tiny sampling domains.
@@ -256,7 +256,9 @@ fn local_sample(b:Block,j:u32)->LocalSample{
   if uv.x+uv.y>1.0{uv=vec2<f32>(1.0)-uv;}
   let pos=a+e1*uv.x+e2*uv.y;
   if p.lighting.w>2.5{
-   return LocalSample(pos,(entry>>8u)<<24u,vec3<f32>(0.0),mask_coverage(d,uv),d,uv);
+   var valid=true;
+   if check_mask{valid=mask_coverage(d,uv);}
+   return LocalSample(pos,(entry>>8u)<<24u,vec3<f32>(0.0),valid,d,uv);
   }
   if p.lighting.w>1.5{
    let color=texel_color(d,uv);
@@ -301,7 +303,7 @@ fn shadow_paint(@builtin(workgroup_id) g:vec3<u32>,@builtin(local_invocation_ind
  if p.lighting.w>0.5{load_recipe_segments(local_block,lane);workgroupBarrier();}
  let n=local_block.count&0x7fffffffu;
  for(var j=lane;j<n;j+=128u){
-  let sample_point=local_sample(local_block,j);if !sample_point.valid{continue;}let pt=sample_point.word;
+  let sample_point=local_sample(local_block,j,true);if !sample_point.valid{continue;}let pt=sample_point.word;
   let rest=world_point(sample_point.pos,job);
   let s=sun_projection(deform_wind(rest,pt,job),job.band);
   if any(s.xy<vec2<f32>(0.0))||any(s.xy>=vec2<f32>(1.0))||s.z<=0.0{continue;}
@@ -334,7 +336,7 @@ fn paint(g:vec3<u32>,lane:u32,color_pass:bool,band:u32){
  if active_block==0u{return;}
  if p.lighting.w>0.5{load_recipe_segments(local_block,lane);workgroupBarrier();}
  for(var j=lane*job.stride;j<chosen.count;j+=128u*job.stride){
-  let sample_point=local_sample(local_block,j);if !sample_point.valid{continue;}let pt=sample_point.word;
+  let sample_point=local_sample(local_block,j,!color_pass);if !sample_point.valid{continue;}let pt=sample_point.word;
   let local_pos=sample_point.pos;
   let rest=world_point(local_pos,job);
   let relative=deform_wind(rest,pt,job);
@@ -345,6 +347,8 @@ fn paint(g:vec3<u32>,lane:u32,color_pass:bool,band:u32){
   let at=index(vec2<u32>(xy));
   let key=bitcast<u32>(z);
   if color_pass{if atomicLoad(&pixels[at])==key{
+    // Depth is final; only check alpha coverage for depth winners.
+    if p.lighting.w>2.5&&!mask_coverage(sample_point.descriptor,sample_point.bary){continue;}
    // job.pad: tree ID in low 16 bits and model ID in next 7.
    let shell=select(0u,0x80000000u,(local_block.count&0x80000000u)!=0u&&job.band>=1u);
    if p.lighting.w>1.5{
