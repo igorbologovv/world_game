@@ -276,6 +276,7 @@ fn storage(read_only: bool) -> wgpu::BindingType {
 struct Compute {
     layout: wgpu::BindGroupLayout,
     samples: wgpu::ComputePipeline,
+    spray: wgpu::ComputePipeline,
     surface: wgpu::ComputePipeline,
 }
 
@@ -406,10 +407,12 @@ impl OceanRenderer {
             })
         };
         let samples = make("generate_surface_points");
+        let spray = make("generate_surf_spray");
         let surface = make("generate_ocean");
         Compute {
             layout,
             samples,
+            spray,
             surface,
         }
     }
@@ -440,8 +443,8 @@ impl OceanRenderer {
         );
         let samples = buffer(
             device,
-            "Igor nearest spatial water sample",
-            u64::from(size[0]) * u64::from(size[1]) * 4,
+            "Igor nearest spatial water sample and spray",
+            u64::from(size[0]) * u64::from(size[1]) * 8,
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         );
         let indirect = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -493,7 +496,7 @@ impl OceanRenderer {
     ) -> Result<(), Box<dyn Error>> {
         let size = view.size;
         let limits = device.limits();
-        if u64::from(size[0]) * u64::from(size[1]) * 4
+        if u64::from(size[0]) * u64::from(size[1]) * 8
             > u64::from(limits.max_storage_buffer_binding_size)
         {
             return Err("ocean viewport exceeds the point depth storage binding size".into());
@@ -575,6 +578,8 @@ impl OceanRenderer {
             pass.set_pipeline(&compute.samples);
             // Density follows screen resolution, without storing a mesh or a point cloud.
             pass.dispatch_workgroups(angular.div_ceil(64), radial, 1);
+            pass.set_pipeline(&compute.spray);
+            pass.dispatch_workgroups(16, 16, 4);
             pass.set_pipeline(&compute.surface);
             pass.dispatch_workgroups(size[0].div_ceil(TILE), size[1].div_ceil(TILE), 1);
         }

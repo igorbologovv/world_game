@@ -195,7 +195,7 @@ struct Displacement {
     height: f32,
     horizontal: vec3<f32>,
 }
-fn wave_displacement(base: vec3<f32>, up: vec3<f32>, bed: Bed) -> Displacement {
+fn wave_displacement_at(base: vec3<f32>, up: vec3<f32>, bed: Bed, age: f32) -> Displacement {
     let depth = max(-bed.height, 0.0);
     let coastal = coastal_factor(depth);
     let skew = 0.10 + 0.12 * coastal;
@@ -206,7 +206,7 @@ fn wave_displacement(base: vec3<f32>, up: vec3<f32>, bed: Bed) -> Displacement {
     var horizontal = vec3<f32>(0.0);
     for (var i = 0u; i < 6u; i++) {
         let w = p.waves[i];
-        let phase = dot(base, w.direction.xyz) * w.direction.w + w.phase.y;
+        let phase = dot(base, w.direction.xyz) * w.direction.w + w.phase.y + w.phase.z * age;
         let c = cos(phase);
         let sn = sin(phase);
         let travel = w.direction.xyz - up * dot(w.direction.xyz, up);
@@ -214,6 +214,28 @@ fn wave_displacement(base: vec3<f32>, up: vec3<f32>, bed: Bed) -> Displacement {
         horizontal -= travel * (w.phase.x * sn);
     }
     return Displacement(h * scale, horizontal * (scale * orbit_strength(depth)));
+}
+fn wave_displacement(base: vec3<f32>, up: vec3<f32>, bed: Bed) -> Displacement {
+    return wave_displacement_at(base, up, bed, 0.0);
+}
+fn hash01(seed: u32) -> f32 {
+    var x = seed;
+    x = (x ^ (x >> 16u)) * 0x7feb352du;
+    x = (x ^ (x >> 15u)) * 0x846ca68bu;
+    return f32((x ^ (x >> 16u)) >> 8u) / 16777216.0;
+}
+fn foam_hash(cell: vec2<i32>, mask: u32) -> f32 {
+    let c = bitcast<vec2<u32>>(cell) & vec2<u32>(mask);
+    return hash01(c.x * 0x9e3779b9u + c.y * 0x85ebca6bu);
+}
+fn foam_noise(uv: vec2<f32>, mask: u32) -> f32 {
+    let cell = vec2<i32>(floor(uv));
+    let f = fract(uv);
+    let t = f * f * (3.0 - 2.0 * f);
+    return mix(
+        mix(foam_hash(cell, mask), foam_hash(cell + vec2<i32>(1, 0), mask), t.x),
+        mix(foam_hash(cell + vec2<i32>(0, 1), mask), foam_hash(cell + vec2<i32>(1, 1), mask), t.x),
+        t.y);
 }
 // A single bounded inverse correction for the projected position. This is
 // not ray marching: estimate the material coordinate from the displaced point.
@@ -263,6 +285,7 @@ fn optical_surface(base: vec3<f32>, up: vec3<f32>, bed: Bed, surface_height: f32
     var gradient = vec3<f32>(0.0);
     var carrier_sum = 0.0;
     var crest_sum = 0.0;
+    var wake_sum = 0.0;
     for (var i = 0u; i < 8u; i++) {
         let w = p.waves[i];
         let k = w.direction.w;
@@ -288,6 +311,9 @@ fn optical_surface(base: vec3<f32>, up: vec3<f32>, bed: Bed, surface_height: f32
             jxy -= compression * tx * ty;
             jyy -= compression * ty * ty;
             crest_sum += amplitude * max(c, 0.0);
+            // At a fixed world point the phase decreases with time. Negative
+            // phase is the wake of a crest that has already passed.
+            wake_sum += amplitude * max(0.0, c * 0.45 - sn * 0.89);
         }
     }
     let raw = gradient * scale * envelope
@@ -297,16 +323,30 @@ fn optical_surface(base: vec3<f32>, up: vec3<f32>, bed: Bed, surface_height: f32
     let det = max(jxx * jyy - jxy * jxy, 0.18);
     let corrected = axis * ((jyy * gx - jxy * gy) / det)
         + side * ((jxx * gy - jxy * gx) / det);
-    // Thin crest aeration and shore wash, not a persistent fluid simulation.
-    let surf = 1.0 - smoothstep(2.0, 7.0, depth);
-    let breaking = smoothstep(0.35, 0.85, surface_height / max(depth, 0.55));
-    let crest = smoothstep(0.45, 1.45, crest_sum * scale * envelope);
-    let wash = 1.0 - smoothstep(0.025, 0.40, surface_height - bed.height);
-    let shallow = 1.0 - smoothstep(0.05, 0.75, abs(bed.height));
-    let foam = clamp(max(surf * breaking * crest * 0.76,
-        wash * shallow * smoothstep(0.04, 0.30, surface_height) * 0.48)
-        * smoothstep(0.20, 0.85, p.optics.y)
-        * (1.0 - smoothstep(0.8, 2.5, footprint)), 0.0, 1.0);
+    // White breaking crests, a slower moving foam wake, and lace in the
+    // shore wash. Only evaluate texture in the active near-shore surf.
+    var foam = 0.0;
+    if depth < 10.0 && footprint < 2.5 && p.optics.y > 0.18 {
+        let surf = 1.0 - smoothstep(3.0, 10.0, depth);
+        let breaking = smoothstep(0.18, 0.62, surface_height / max(depth, 0.55));
+        let compression = 1.0 - smoothstep(0.42, 0.86, det);
+        let crest = smoothstep(0.40, 1.18, crest_sum * scale * envelope);
+        let wake = smoothstep(0.48, 1.35, wake_sum * scale * envelope);
+        let wash = (1.0 - smoothstep(0.02, 0.60, surface_height - bed.height))
+            * (1.0 - smoothstep(0.12, 1.20, abs(bed.height)));
+        let uv = p.optics.zw + vec2<f32>(dot(base, p.wind.xyz), dot(base, p.wave_side.xyz));
+        let drift = uv - vec2<f32>(p.sea.w, 0.0);
+        let large = foam_noise(drift * 0.5, 2047u);
+        var detail = 0.5;
+        if footprint < 0.45 { detail = foam_noise(drift * 2.0 + vec2<f32>(large * 2.1, 0.0), 8191u); }
+        let lace = smoothstep(0.31, 0.68, large * 0.70 + detail * 0.30);
+        let whitecap = surf * crest * max(breaking, compression * 0.72);
+        let trail = surf * wake * lace * 0.70;
+        foam = clamp(max(whitecap * mix(0.68, 1.0, lace),
+            max(trail, wash * mix(0.18, 0.96, lace)))
+            * smoothstep(0.18, 0.8, p.optics.y)
+            * (1.0 - smoothstep(0.8, 2.5, footprint)), 0.0, 1.0);
+    }
     return WaveOptics(corrected, foam);
 }
 
@@ -520,6 +560,60 @@ fn shade(pixel: vec2<i32>, relative: vec3<f32>, ray: vec3<f32>, up: vec3<f32>, n
     return mix(clean, white, foam * 0.93);
 }
 
+// A separate bounded world-space emitter grid. Each lane reconstructs a
+// droplet's birth from the historical wave phase and advances a ballistic arc.
+// No persistent particle allocation and no triangle or expanded splat.
+@compute @workgroup_size(8, 8)
+fn generate_surf_spray(@builtin(global_invocation_id) id: vec3<u32>) {
+    if p.shelf_origin.w == 0.0 || p.optics.y < 0.24 || abs(p.radial.w) > 160.0 { return; }
+    // 2 m grid aligns exactly with the wrapped 4096 m world coordinates.
+    let cell = vec2<i32>(floor(p.optics.zw * 0.5)) + vec2<i32>(id.xy) - 64;
+    let wrapped = bitcast<vec2<u32>>(cell) & vec2<u32>(2047u);
+    let seed = wrapped.x * 0x9e3779b9u + wrapped.y * 0x85ebca6bu + id.z * 0x27d4eb2du;
+    let clock = p.sea.w + hash01(seed + 13u);
+    let age = fract(clock);
+    let life = 0.55 + 0.43 * hash01(seed + 31u);
+    if age >= life { return; }
+    let birth = seed + (u32(floor(clock)) & 4095u) * 0x165667b1u;
+    let jitter = vec2<f32>(hash01(birth + 3u), hash01(birth + 7u));
+    let offset = (vec2<f32>(cell) + jitter) * 2.0 - p.optics.zw;
+    let tangent = p.wind.xyz * offset.x + p.wave_side.xyz * offset.y;
+    let origin = tangent - p.radial.xyz * p.radial.w;
+    let base = mean_position(origin);
+    let up = radial(base);
+    let z0 = dot(base, p.forward.xyz);
+    if z0 < -8.0 || z0 > 190.0 { return; }
+    if sphere_outside_view(base, 14.0) { return; }
+    let bed = seabed(base, up);
+    if bed.ocean < 0.025 || bed.height < -9.0 || bed.height > 0.2 { return; }
+    let depth = max(-bed.height, 0.25);
+    let born = wave_displacement_at(base, up, bed, age);
+    if born.height < max(0.17, depth * 0.20) || born.height <= bed.height + 0.08 { return; }
+    let travel = unit(p.wind.xyz - up * dot(p.wind.xyz, up), p.wind.xyz);
+    let side = unit(cross(up, travel), p.wave_side.xyz);
+    let speed = (2.1 + 4.5 * hash01(birth + 17u)) * p.optics.y;
+    let vertical = (2.4 + 3.2 * hash01(birth + 19u)) * p.optics.y;
+    let lift = vertical * age - 4.905 * age * age;
+    if lift <= 0.015 { return; }
+    let velocity = travel * speed + side * ((hash01(birth + 29u) - 0.5) * 4.0);
+    let at = base + born.horizontal + up * (born.height + lift + 0.045) + velocity * age;
+    let z = dot(at, p.forward.xyz);
+    if z <= p.forward.w { return; }
+    let projected = project(at, z);
+    if !in_view(projected) { return; }
+    let pixel = vec2<u32>(projected);
+    let frame_pixel = vec2<i32>(pixel + p.viewport.zw);
+    if z >= scene_z(frame_pixel) { return; }
+    let fade = smoothstep(0.0, 0.055, age) * (1.0 - smoothstep(life * 0.58, life, age))
+        * (1.0 - smoothstep(80.0, 190.0, z));
+    let opacity = u32(round(clamp(fade * (0.50 + 0.48 * hash01(birth + 37u)), 0.0, 1.0) * 255.0));
+    if opacity == 0u { return; }
+    let d = p.forward.w / z;
+    let packed = (bitcast<u32>(d) & 0xffffff00u) | opacity;
+    let index = p.viewport.x * p.viewport.y + pixel.x + pixel.y * p.viewport.x;
+    atomicMax(&surface_samples[index], packed);
+}
+
 var<workgroup> tile_visible: atomic<u32>;
 @compute @workgroup_size(8, 8)
 fn generate_ocean(
@@ -594,6 +688,17 @@ fn generate_ocean(
             var normal = normalize(resolved_up - optical.gradient);
             if dot(normal, ray) > 0.0 { normal = -normal; }
             color = shade(pixel, at, ray, resolved_up, normal, resolved_bed, optical.foam, z);
+        }
+        // Composite only the nearest visible droplet, using the existing
+        // point presentation and reverse-Z depth (one final point per pixel).
+        let spray_index = p.viewport.x * p.viewport.y + id.x + id.y * p.viewport.x;
+        let spray_key = atomicLoad(&surface_samples[spray_index]);
+        let spray_depth = bitcast<f32>(spray_key & 0xffffff00u);
+        if spray_depth > max(d, p.forward.w / opaque_z) {
+            if d == 0.0 { color = textureLoad(scene_color, frame_pixel, 0).rgb; }
+            let spray_color = vec3<f32>(0.87, 0.94, 0.97) * p.optics.x;
+            color = mix(color, spray_color, f32(spray_key & 255u) / 255.0);
+            d = spray_depth;
         }
         textureStore(point_depth, pixel, vec4<f32>(d));
         if d > 0.0 {
