@@ -286,7 +286,7 @@ struct CloudPoint {
     axis_height: vec4<f32>,
 }
 const TILE_EDGE: u32 = 8u;
-const TILE_CAPACITY: u32 = 256u;
+const TILE_CAPACITY: u32 = 512u;
 const POINT_LIMIT: u32 = 262144u;
 fn half_size() -> vec2<u32> { return (cloud.viewport.zw + 1u) / 2u; }
 fn tile_size() -> vec2<u32> { return (half_size() + TILE_EDGE - 1u) / TILE_EDGE; }
@@ -456,7 +456,8 @@ const BINS: u32 = 12u;
 fn bin_for(t: f32) -> u32 {
     return min(u32(log(1.0 + max(t, 0.0) / 120.0) / log(2.7)), BINS - 1u);
 }
-fn bin_edge(i: u32) -> f32 { return 120.0 * (pow(2.7, f32(i)) - 1.0); }
+const BIN_EDGES: array<f32, 13> = array<f32, 13>(0.0000, 204.0000, 754.8000, 2241.9600, 6257.2920, 17098.6884, 46370.4587, 125404.2384, 338795.4438, 914951.6982, 2470573.5851, 6670752.6799, 18011236.2356);
+fn bin_edge(i: u32) -> f32 { return BIN_EDGES[i]; }
 
 // Antiderivative of (k - x*x)^2. x is the metric distance from
 // the closest point on the ray, so clipping is exact even inside a cloud.
@@ -474,12 +475,19 @@ fn resolve_points(input: FullscreenVertexOutput) -> Fragment {
     var limit = depth / max(-view.z, 1e-5);
     if ground.x > 0.0 { limit = min(limit, ground.x); }
     let clear = Fragment(vec4<f32>(0.0), vec2<f32>(0.0, depth));
+    let gap = max(cloud.layers.x - cloud.eye.w, cloud.eye.w - cloud.layers.w);
+    if limit <= max(gap, 0.0) { return clear; }
+    let outer = sphere_span(line, cloud.layers.w);
+    if outer.y <= 0.0 || outer.x >= limit { return clear; }
+    limit = min(limit, outer.y);
+    let liquid = shell_spans(sphere_span(line, cloud.layers.y), sphere_span(line, cloud.layers.x), limit);
+    let ice = shell_spans(outer, sphere_span(line, cloud.layers.z), limit);
     let tile = min(vec2<u32>(input.position.xy) / TILE_EDGE, tile_size() - 1u);
     let base = tile_base(tile);
     let count = tiles[base];
-    // Fail closed on capacity overflow instead of flickering as atomic
-    // insertion order changes. The reference renderer remains a safety net.
-    if tiles[1] != 0u || count > TILE_CAPACITY { return reference_clouds(input); }
+    // Never mix reference and point clouds by screen tile. A global flag
+    // is set by prepare on any overflow, before this pass starts.
+    if tiles[1] != 0u { return reference_clouds(input); }
     if count == 0u { return clear; }
     var accum: array<vec4<f32>, 12>;
     var depths: array<f32, 12>;
@@ -503,16 +511,27 @@ fn resolve_points(input: FullscreenVertexOutput) -> Fragment {
         let start = max(middle - radius, 0.0);
         let end = min(middle + radius, limit);
         if end <= start { continue; }
-        let first = bin_for(start);
-        let last = bin_for(end);
-        for (var b = first; b <= last; b += 1u) {
-            let lo = max(start, bin_edge(b));
-            let hi = select(min(end, bin_edge(b + 1u)), end, b == BINS - 1u);
-            if hi <= lo { continue; }
-            let integral = max(0.0, primitive((hi - middle) * scale, k) - primitive((lo - middle) * scale, k)) / scale;
-            let tau = integral * p.light_density.w;
-            accum[b] += vec4<f32>(p.light_density.xyz * tau, tau);
-            depths[b] += tau * (lo + hi) * 0.5;
+        // Curvature matters for wide tangent-space kernels. Integrate only
+        // inside their physical spherical deck, including the far interval
+        // when seen from orbit. No oversized slab below the condensation base.
+        let upper = length(cloud.eye.xyz + c) >= cloud.layers.z;
+        let spans = select(liquid, ice, upper);
+        for (var s = 0u; s < 2u; s += 1u) {
+            let segment = select(spans.xy, spans.zw, s == 1u);
+            let clipped_start = max(start, segment.x);
+            let clipped_end = min(end, segment.y);
+            if clipped_end <= clipped_start { continue; }
+            let first = bin_for(clipped_start);
+            let last = bin_for(clipped_end);
+            for (var b = first; b <= last; b += 1u) {
+                let lo = max(clipped_start, bin_edge(b));
+                let hi = select(min(clipped_end, bin_edge(b + 1u)), clipped_end, b == BINS - 1u);
+                if hi <= lo { continue; }
+                let integral = max(0.0, primitive((hi - middle) * scale, k) - primitive((lo - middle) * scale, k)) / scale;
+                let tau = integral * p.light_density.w;
+                accum[b] += vec4<f32>(p.light_density.xyz * tau, tau);
+                depths[b] += tau * (lo + hi) * 0.5;
+            }
         }
     }
     var result = Integral(vec3<f32>(0.0), 1.0, 0.0);

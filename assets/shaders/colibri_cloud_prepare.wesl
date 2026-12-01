@@ -294,7 +294,7 @@ struct CloudPoint {
     axis_height: vec4<f32>,
 }
 const TILE_EDGE: u32 = 8u;
-const TILE_CAPACITY: u32 = 256u;
+const TILE_CAPACITY: u32 = 512u;
 const POINT_LIMIT: u32 = 262144u;
 fn half_size() -> vec2<u32> { return (cloud.viewport.zw + 1u) / 2u; }
 fn tile_size() -> vec2<u32> { return (half_size() + TILE_EDGE - 1u) / TILE_EDGE; }
@@ -371,26 +371,42 @@ fn random01(i: u32) -> f32 {
 }
 
 struct Bounds { low: vec2<u32>, high: vec2<u32>, valid: bool }
-fn bounds(center: vec3<f32>, radius: f32) -> Bounds {
-    let v = (transpose(cloud.planet_from_view) * vec4<f32>(center - cloud.eye.xyz, 0.0)).xyz;
+// Tangent planes of the ellipsoid give exact extrema of x/depth and
+// y/depth. In particular a horizontal cloud sheet does not acquire a huge
+// vertical screen rectangle just because its horizontal radius is large.
+fn ratio_bounds(x: f32, d: f32, xx: f32, zz: f32, xz: f32) -> vec2<f32> {
+    let a = d * d - zz;
+    let mid = x * d - xz;
+    let rad = sqrt(max(d * d * xx + x * x * zz - 2.0 * x * d * xz + xz * xz - zz * xx, 0.0));
+    return vec2<f32>(mid - rad, mid + rad) / a;
+}
+
+fn bounds(center: vec3<f32>, horizontal: f32, vertical: f32) -> Bounds {
+    let rotation = transpose(cloud.planet_from_view);
+    let v = (rotation * vec4<f32>(center - cloud.eye.xyz, 0.0)).xyz;
+    let axis = (rotation * vec4<f32>(normalize(center), 0.0)).xyz;
     let d = -v.z;
+    let h2 = horizontal * horizontal;
+    let delta = vertical * vertical - h2;
+    let xx = h2 + delta * axis.x * axis.x;
+    let yy = h2 + delta * axis.y * axis.y;
+    let zz = max(h2 + delta * axis.z * axis.z, 1.0);
+    let dz = sqrt(zz);
     let size = tile_size();
     let empty = Bounds(vec2<u32>(0u), vec2<u32>(0u), false);
-    if d + radius <= 0.01 { return empty; }
-    // A conservative enclosing sphere bounds the projected ellipsoid.
-    if d <= radius + 1.0 {
-        return Bounds(vec2<u32>(0u), size - 1u, true);
-    }
-    let f = 1.0 / vec2<f32>(cloud.view_from_clip[0].x, cloud.view_from_clip[1].y);
-    let center_ndc = v.xy / d * f;
-    let extent = radius * (vec2<f32>(1.0) + abs(v.xy) / d) / (d - radius) * abs(f);
-    let lo = (center_ndc - extent) * 0.5 + 0.5;
-    let hi = (center_ndc + extent) * 0.5 + 0.5;
+    if d + dz <= 0.01 { return empty; }
+    // A volume crossing the near plane can cover the whole screen.
+    if d <= dz + 1.0 { return Bounds(vec2<u32>(0u), size - 1u, true); }
+    let f = abs(1.0 / vec2<f32>(cloud.view_from_clip[0].x, cloud.view_from_clip[1].y));
+    let bx = ratio_bounds(v.x, d, xx, zz, -delta * axis.x * axis.z) * f.x;
+    let by = ratio_bounds(v.y, d, yy, zz, -delta * axis.y * axis.z) * f.y;
+    let lo = vec2<f32>(bx.x, by.x) * 0.5 + 0.5;
+    let hi = vec2<f32>(bx.y, by.y) * 0.5 + 0.5;
     if any(hi < vec2<f32>(0.0)) || any(lo > vec2<f32>(1.0)) { return empty; }
-    let a = clamp(vec2<f32>(lo.x, 1.0 - hi.y), vec2<f32>(0.0), vec2<f32>(1.0));
-    let b = clamp(vec2<f32>(hi.x, 1.0 - lo.y), vec2<f32>(0.0), vec2<f32>(1.0));
-    return Bounds(min(vec2<u32>(a * vec2<f32>(half_size())) / TILE_EDGE, size - 1u),
-                  min(vec2<u32>(b * vec2<f32>(half_size())) / TILE_EDGE, size - 1u), true);
+    let low_uv = clamp(vec2<f32>(lo.x, 1.0 - hi.y), vec2<f32>(0.0), vec2<f32>(1.0));
+    let high_uv = clamp(vec2<f32>(hi.x, 1.0 - lo.y), vec2<f32>(0.0), vec2<f32>(1.0));
+    return Bounds(min(vec2<u32>(low_uv * vec2<f32>(half_size())) / TILE_EDGE, size - 1u),
+                  min(vec2<u32>(high_uv * vec2<f32>(half_size())) / TILE_EDGE, size - 1u), true);
 }
 
 fn emit_point(face: u32, uv: vec2<f32>, grid: f32, layer: u32, stack: u32, ice: bool, seed: u32, weight: f32, optical_key: u32) {
@@ -401,8 +417,8 @@ fn emit_point(face: u32, uv: vec2<f32>, grid: f32, layer: u32, stack: u32, ice: 
     let radius = base + (f32(layer) + 0.5 + 0.22 * (random01(seed) - 0.5)) * dh;
     let p = rotate_wind(direction * radius, ice, false);
     let spacing = 2.0 * radius / grid / sqrt(1.0 + dot(uv, uv));
-    let horizontal = spacing * 0.95;
-    let vertical = dh * 1.05;
+    let horizontal = spacing * 0.80;
+    let vertical = dh * 0.95;
     let extent = max(horizontal, vertical);
     let eye_delta = p - cloud.eye.xyz;
     let distance = length(eye_delta);
@@ -414,7 +430,7 @@ fn emit_point(face: u32, uv: vec2<f32>, grid: f32, layer: u32, stack: u32, ice: 
         let near_ground = -axis - sqrt(max(0.0, ground * ground - impact * impact));
         if near_ground < distance - extent { return; }
     }
-    let rect = bounds(p, extent);
+    let rect = bounds(p, horizontal, vertical);
     if !rect.valid { return; }
     let optical = optical_sample(optical_key, p, radius, spacing, extent, ice);
     let sample = Sample(optical.x, optical.y, -1.0);
@@ -436,62 +452,134 @@ fn emit_point(face: u32, uv: vec2<f32>, grid: f32, layer: u32, stack: u32, ice: 
         for (var x = rect.low.x; x <= rect.high.x; x += 1u) {
             let offset = tile_base(vec2<u32>(x, y));
             let slot = atomicAdd(&tiles[offset], 1u);
-            if slot < TILE_CAPACITY { atomicStore(&tiles[offset + 1u + slot], index); }
+            if slot < TILE_CAPACITY {
+                atomicStore(&tiles[offset + 1u + slot], index);
+            } else {
+                // A reference frame is preferable to a quilt of incompatible
+                // renderers. The resolve sees this flag after compute ends.
+                atomicStore(&tiles[1], 1u);
+            }
         }
+    }
+}
+
+// World-aligned cubemap clipmaps. Each level samples a fixed local
+// window of integer cells around the advected sub-camera direction.
+// Camera translation changes the window, not the position of existing points.
+const WINDOW: u32 = 48u;
+const LOCAL_CELLS: u32 = WINDOW * WINDOW;
+const GLOBAL_CELLS: u32 = 64u * 64u;
+
+fn face_uv(face: u32, p: vec3<f32>) -> vec3<f32> {
+    var q = vec3<f32>(0.0);
+    switch face {
+        case 0u: { q = vec3<f32>(-p.z, -p.y, p.x); }
+        case 1u: { q = vec3<f32>(p.z, -p.y, -p.x); }
+        case 2u: { q = vec3<f32>(p.x, p.z, p.y); }
+        case 3u: { q = vec3<f32>(p.x, -p.z, -p.y); }
+        case 4u: { q = vec3<f32>(p.x, -p.y, p.z); }
+        default: { q = vec3<f32>(-p.x, -p.y, -p.z); }
+    }
+    return vec3<f32>(q.xy / max(q.z, 1e-6), q.z);
+}
+
+fn level_grid(level: u32) -> u32 {
+    switch level {
+        case 0u: { return 8192u; }
+        case 1u: { return 2048u; }
+        case 2u: { return 512u; }
+        case 3u: { return 128u; }
+        default: { return 64u; }
+    }
+}
+
+fn level_offset(level: u32) -> u32 {
+    // Eight slots per horizontal cell (six liquid, two ice). All levels,
+    // faces and layers fit in a collision-free 32-bit logical ID space.
+    switch level {
+        case 0u: { return 0u; }
+        case 1u: { return 3221225472u; }
+        case 2u: { return 3422552064u; }
+        case 3u: { return 3435134976u; }
+        default: { return 3435921408u; }
+    }
+}
+
+fn level_weight(level: u32, distance: f32, altitude: f32) -> f32 {
+    let a = smoothstep(3500.0, 6000.0, distance);
+    let b = smoothstep(14000.0, 24000.0, distance);
+    let c = smoothstep(56000.0, 96000.0, distance);
+    // At ground level the outer local clipmap covers the geometric horizon.
+    // The global coarse layer is needed once we fly to higher altitudes.
+    let d = smoothstep(224000.0, 360000.0, distance) * smoothstep(1500.0, 2500.0, altitude);
+    switch level {
+        case 0u: { return 1.0 - a; }
+        case 1u: { return a - b; }
+        case 2u: { return b - c; }
+        case 3u: { return c - d; }
+        default: { return d; }
     }
 }
 
 @compute @workgroup_size(64, 1, 1)
 fn prepare_points(@builtin(global_invocation_id) id: vec3<u32>) {
-    let cell = id.x;
-    if cell >= 24576u || id.y >= 2u { return; }
-    let face = cell / 4096u;
-    let xy = vec2<u32>(cell % 64u, (cell / 64u) % 64u);
-    let ice = id.y == 1u;
-    let uv = (vec2<f32>(xy) + 0.5) * (2.0 / 64.0) - 1.0;
-    let r = select((cloud.layers.x + cloud.layers.y) * 0.5, (cloud.layers.z + cloud.layers.w) * 0.5, ice);
-    let parent = rotate_wind(cube_dir(face, uv) * r, ice, false);
-    let parent_extent = 2.0 * r / 64.0 * 1.8 + (cloud.layers.w - cloud.layers.x);
-    let delta = parent - cloud.eye.xyz;
-    let distance = length(delta);
-    if distance > parent_extent && cloud.eye.w > cloud.radii.x {
-        let dir = delta / distance;
-        let axis = dot(cloud.eye.xyz, dir);
-        let impact = length(cross(cloud.eye.xyz, dir));
-        let ground = cloud.radii.x - parent_extent;
+    if id.y >= 10u { return; }
+    let level = id.y / 2u;
+    let ice = (id.y & 1u) != 0u;
+    let grid = level_grid(level);
+    let global = level == 4u;
+    let cells = select(LOCAL_CELLS, GLOBAL_CELLS, global);
+    let width = select(WINDOW, 64u, global);
+    if id.x >= 6u * cells { return; }
+    let altitude = max(cloud.eye.w - cloud.radii.x, 0.0);
+    if global && altitude <= 1500.0 { return; }
+    let face = id.x / cells;
+    let i = id.x % cells;
+    let local_eye = normalize(rotate_wind(cloud.eye.xyz, ice, true));
+    var xy = vec2<i32>(i % width, i / width);
+    if !global {
+        let q = face_uv(face, local_eye);
+        if q.z <= 0.0 { return; }
+        let margin = f32(WINDOW) / f32(grid) + 0.02;
+        if any(abs(q.xy) > vec2<f32>(1.0 + margin)) { return; }
+        let center = vec2<i32>(floor(clamp(q.xy * 0.5 + 0.5, vec2<f32>(0.0), vec2<f32>(1.0)) * f32(grid)));
+        xy += center - vec2<i32>(i32(WINDOW / 2u));
+        if any(xy < vec2<i32>(0)) || any(xy >= vec2<i32>(i32(grid))) { return; }
+    }
+    let cell = u32(xy.y) * grid + u32(xy.x);
+    let key = level_offset(level) + (face * grid * grid + cell) * 8u;
+    let jitter = (vec2<f32>(random01(key ^ 0x9e3779b9u), random01(key ^ 0x94d049bbu)) - 0.5) * 0.25;
+    let uv = (vec2<f32>(xy) + 0.5 + jitter) * (2.0 / f32(grid)) - 1.0;
+    let dir = cube_dir(face, uv);
+    let r = select((cloud.layers.x + cloud.layers.y) * 0.5,
+                   (cloud.layers.z + cloud.layers.w) * 0.5, ice);
+    let ground_distance = length(dir - local_eye) * cloud.radii.x;
+    let height_gap = max(max(cloud.layers.x - cloud.eye.w, cloud.eye.w - cloud.layers.w), 0.0);
+    let distance = max(ground_distance, height_gap * 0.5);
+    let weight = level_weight(level, distance, altitude);
+    if weight <= 0.001 { return; }
+
+    let center = rotate_wind(dir * r, ice, false);
+    let spacing = 2.0 * r / f32(grid) / sqrt(1.0 + dot(uv, uv));
+    let extent = max(spacing, 3400.0);
+    let delta = center - cloud.eye.xyz;
+    let dist = length(delta);
+    if dist > extent && cloud.eye.w > cloud.radii.x {
+        let ray = delta / dist;
+        let axis = dot(cloud.eye.xyz, ray);
+        let impact = length(cross(cloud.eye.xyz, ray));
+        let ground = cloud.radii.x - extent;
         if ground > 0.0 && axis < 0.0 && impact < ground {
             let near_ground = -axis - sqrt(max(0.0, ground * ground - impact * impact));
-            if near_ground < distance - parent_extent { return; }
+            if near_ground < dist - extent { return; }
         }
     }
-    if !bounds(parent, parent_extent).valid { return; }
-    // Smoothly fade spatial levels by overlapping optical mass instead of
-    // changing the population at a single distance (see level_weight below).
-    let fine = 1.0 - smoothstep(4500.0, 8500.0, distance);
-    let medium = 1.0 - smoothstep(17000.0, 28000.0, distance);
-    for (var lod = 0u; lod < 3u; lod += 1u) {
-        let weight = select(select(1.0 - medium, medium * (1.0 - fine), lod == 1u), fine, lod == 2u);
-        if weight <= 0.001 { continue; }
-        let sub = 1u << (lod * 2u);
-        // Keep upper-deck wisps less expensive.
-        let actual = select(sub, min(sub, 4u), ice);
-        let grid = f32(64u * actual);
-        let stack = select(select(4u, 6u, lod == 1u), 12u, lod == 2u);
-        let count = select(stack, 3u, ice);
-        for (var y = 0u; y < actual; y += 1u) {
-            for (var x = 0u; x < actual; x += 1u) {
-                let key = cell * 65537u + y * 257u + x * 17u + lod * 7919u + id.y * 101u;
-                let jitter = vec2<f32>(random01(key), random01(key ^ 0x94d049bbu)) - 0.5;
-                let coord = (vec2<f32>(xy * actual + vec2<u32>(x, y)) + 0.5 + jitter * 0.35) * (2.0 / grid) - 1.0;
-                for (var z = 0u; z < count; z += 1u) {
-                    // Stable, collision-free logical id, independent of camera or time.
-                    // Per parent: 4 coarse, 96 medium, 3072 fine slots.
-                    let local = select(select(0u, 4u, lod == 1u), 100u, lod == 2u)
-                        + (y * actual + x) * count + z;
-                    let optical_key = 1u + (cell + id.y * 24576u) * 4096u + local;
-                    emit_point(face, coord, grid, z, count, ice, key + z * 37u, weight, optical_key);
-                }
-            }
-        }
+    // Conservative enclosing volume for all vertical samples in this cell.
+    if !bounds(center, spacing * 1.02, 3400.0).valid { return; }
+    let liquid_count = max(3u, 6u - level);
+    let count = select(liquid_count, 2u, ice);
+    for (var z = 0u; z < count; z += 1u) {
+        let optical_key = 1u + key + z + select(0u, 6u, ice);
+        emit_point(face, uv, f32(grid), z, count, ice, optical_key, weight, optical_key);
     }
 }

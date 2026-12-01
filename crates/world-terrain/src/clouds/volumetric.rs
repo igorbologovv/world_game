@@ -589,8 +589,8 @@ fn render_clouds(
             pass.set_bind_group(0, &common, &[]);
             pass.set_bind_group(1, &density, &[]);
             pass.set_bind_group(2, &write, &[]);
-            // 6 faces, 64x64 parent cells; near cells subdivide on the GPU.
-            pass.dispatch_workgroups(384, 2, 1);
+            // Four local clipmap levels plus the global orbital level, two decks.
+            pass.dispatch_workgroups(384, 10, 1);
             span.end(&mut pass);
         }
         {
@@ -652,7 +652,7 @@ fn render_clouds(
 // are cleared; point records are overwritten before publishing their indices.
 const POINT_LIMIT: u64 = 262_144;
 const TILE_EDGE: u32 = 8;
-const TILE_CAPACITY: u64 = 256;
+const TILE_CAPACITY: u64 = 512;
 const OPTICAL_CACHE_SLOTS: u64 = 262_144;
 const OPTICAL_CACHE_STRIDE: u64 = 20;
 
