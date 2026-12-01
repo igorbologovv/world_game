@@ -3,7 +3,7 @@ use bevy::{
  camera::{Exposure,MainPassResolutionOverride,Viewport},
  core_pipeline::{core_3d::{main_opaque_pass_3d,main_transparent_pass_3d},schedule::Core3d,Core3dSystems},
  math::DVec3,prelude::*,
- render::{camera::{ExtractedCamera,TemporalJitter},render_asset::RenderAssets,
+ render::{camera::{ExtractedCamera,TemporalJitter},diagnostic::RecordDiagnostics,render_asset::RenderAssets,
  renderer::{RenderContext,RenderDevice,RenderQueue,ViewQuery},sync_world::RenderEntity,texture::GpuImage,
  view::{ExtractedView,ViewDepthStencilTexture,ViewTarget},Extract,ExtractSchedule,RenderApp},
 };
