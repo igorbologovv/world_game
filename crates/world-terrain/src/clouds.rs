@@ -144,7 +144,7 @@ fn sync_legacy_sun(
     if materials.get(&handle.0).is_some_and(|m| m.sun_direction == direction && m.solar_illuminance == illuminance) {
         return;
     }
-    if let Some(material) = materials.get_mut(&handle.0) {
+    if let Some(mut material) = materials.get_mut(&handle.0) {
         material.sun_direction = direction;
         material.solar_illuminance = illuminance;
     }
