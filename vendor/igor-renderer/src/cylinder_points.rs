@@ -236,6 +236,10 @@ pub(crate) fn source(
         && crate::env("IGOR_DNA_BAKED_FORKS",0u32)!=0 && recipes[254]!=0 {
         baked_forks::build(&mut recipes,domains.len());
     }
+    if crate::env("IGOR_DNA_NATIVE",0u32)!=0 && crate::env("IGOR_DNA_COMPACT",0u32)!=0
+        && crate::env("IGOR_DNA_FAST",0u32)!=0 && recipes[255]!=0 {
+        baked_forks::build_polynomials(&mut recipes,domains.len());
+    }
     let area: f64 = domains.iter().map(|d| d.area).sum();
     if area <= 0.0 || count == 0 {
         return Err("empty cylinder point source".into());
@@ -532,6 +536,25 @@ mod baked_forks {
         if identity{return Cell::Identity;}
         if !accurate{return Cell::Unfit;}
         Cell::Fit(std::array::from_fn(|i|packed[i/2][i%2]))
+    }
+    // Change Hermite basis to power basis; fourth lane stores radius.
+    pub(super) fn build_polynomials(words:&mut Vec<u32>,domains:usize) {
+        let start=words.len();
+        let mut data=Vec::with_capacity(domains*12);
+        for i in 0..domains {
+            let at=PALETTE+i*WORDS;
+            if words[at+12]!=4 {data.extend([0u32;12]);continue;}
+            let c=Tube::read(words,at);
+            let da=c.slope[0]*c.span;let db=c.slope[1]*c.span;
+            let r2=3.0*(c.r1-c.r0)-2.0*da-db;
+            let r3=2.0*(c.r0-c.r1)+da+db;
+            for x in [c.c1.extend(da),c.c2.extend(r2),c.c3.extend(r3)]{
+                data.extend(x.to_array().map(f32::to_bits));
+            }
+        }
+        words[252]=start as u32;
+        eprintln!("Igor DNA power basis: {} bytes",data.len()*4);
+        words.extend(data);
     }
     pub(super) fn build(words:&mut Vec<u32>,domains:usize) {
         let table_words=domains*3;

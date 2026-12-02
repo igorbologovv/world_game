@@ -302,12 +302,24 @@ struct NativeRing {
  center:vec3<f32>, velocity:vec3<f32>, ex:vec3<f32>, ey:vec3<f32>,
  omega:vec3<f32>, radius:vec2<f32>, t:f32, linked:u32,
 }
+struct NativePolynomial { value:vec4<f32>, derivative:vec4<f32> }
+fn native_polynomial(c:TubeCurve,d:u32,t:f32)->NativePolynomial{
+ if NATIVE_FAST&&palette[252u]!=0u{
+  let at=palette[252u]+12u*((d-256u)/24u);
+  let b=cylinder_end(at);let e=cylinder_end(at+4u);let h=cylinder_end(at+8u);
+  let value=((h*t+e)*t+b)*t+c.a;
+  let derivative=(3.0*h*t+2.0*e)*t+b;
+  return NativePolynomial(vec4<f32>(value.xyz,clamp(value.w,min(c.a.w,c.b.w),max(c.a.w,c.b.w))),derivative);
+ }
+ let axis=tube_center(c);let r=tube_radius(c,t);
+ return NativePolynomial(vec4<f32>(cubic_value(axis,t),r.x),vec4<f32>(cubic_derivative(axis,t),r.y));
+}
 fn native_ring(c:TubeCurve,d:u32,t:f32)->NativeRing{
- let axis=tube_center(c);
+ let poly=native_polynomial(c,d,t);
  let frame=tube_frame(c,t);
- let center=cubic_value(axis,t);
- let r=tube_radius(c,t);
- return NativeRing(center,cubic_derivative(axis,t),
+ let center=poly.value.xyz;
+ let r=vec2<f32>(poly.value.w,poly.derivative.w);
+ return NativeRing(center,poly.derivative.xyz,
    rotate_point(vec3<f32>(1.0,0.0,0.0),frame.q),
    rotate_point(vec3<f32>(0.0,1.0,0.0),frame.q),
    frame.omega,r,t,u32(fork_ring_near(d,center,r.x,c.margin)));
@@ -352,7 +364,8 @@ fn native_probe(d:u32,uv:vec2<f32>)->vec3<f32>{
  let ring=vec3<f32>(cos(theta),sin(theta),0.0);
  if kind==4u{
   let c=tube_curve(d);
-  return cubic_value(tube_center(c),t)+tube_radius(c,t).x*rotate_point(ring,tube_frame(c,t).q);
+  let poly=native_polynomial(c,d,t);
+  return poly.value.xyz+poly.value.w*rotate_point(ring,tube_frame(c,t).q);
  }
  if kind==3u{
   let z=sin((t-0.5)*3.14159265359);

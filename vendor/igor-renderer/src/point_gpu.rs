@@ -226,7 +226,8 @@ fn point_shader(source: &str, packed_jobs: bool, packed_segments: bool, cylinder
  let inverse=native_cylinders&&env("IGOR_DNA_INVERSE",0u32)!=0&&env("IGOR_DNA_STRAIGHT",0u32)==1;
  let fair_budget=native_cylinders&&!inverse&&env("IGOR_DNA_FAIR_BUDGET",1u32)!=0;
  let compact=compact_dna(native_cylinders);
- format!("const CYLINDER_POINTS: bool = {cylinders};\nconst NATIVE_CYLINDERS: bool = {native_cylinders};\nconst NATIVE_RING_CACHE: bool = {ring_cache};\nconst NATIVE_INVERSE: bool = {inverse};\nconst NATIVE_FAIR_BUDGET: bool = {fair_budget};\nconst NATIVE_COMPACT: bool = {compact};\n{}\n{}",
+ let fast=compact&&env("IGOR_DNA_FAST",0u32)!=0;
+ format!("const CYLINDER_POINTS: bool = {cylinders};\nconst NATIVE_CYLINDERS: bool = {native_cylinders};\nconst NATIVE_RING_CACHE: bool = {ring_cache};\nconst NATIVE_INVERSE: bool = {inverse};\nconst NATIVE_FAIR_BUDGET: bool = {fair_budget};\nconst NATIVE_COMPACT: bool = {compact};\nconst NATIVE_FAST: bool = {fast};\n{}\n{}",
     bit_packed::shader(source,packed_jobs,packed_segments),include_str!("point_cylinders.wgsl"))
 }
 
