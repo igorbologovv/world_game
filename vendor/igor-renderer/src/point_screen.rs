@@ -13,7 +13,16 @@ struct ModelIndex{root:u32,recipe:u32}
 #[derive(Clone,Copy)]
 struct Span{lo:[u32;2],hi:[u32;2],node:u32,near:f32}
 #[derive(Clone,Copy)]
-struct Reference{instance:u32,node:u32,near:f32}
+struct Reference{instance:u32,node:u32,near:f32,mask:u64}
+// Rectangle clipped to the tile. Bit x+8*y corresponds to the GPU lane.
+// This is possible coverage, never proof that an opaque surface exists.
+fn tile_mask(span:Span,x:u32,y:u32)->u64{
+ let x0=span.lo[0].saturating_sub(x*TILE).min(TILE);let x1=span.hi[0].saturating_sub(x*TILE).min(TILE);
+ let y0=span.lo[1].saturating_sub(y*TILE).min(TILE);let y1=span.hi[1].saturating_sub(y*TILE).min(TILE);
+ if x0>=x1||y0>=y1{return 0;}
+ let row=(1u64<<x1)-(1u64<<x0);
+ let mut mask=0;for y in y0..y1{mask|=row<<(y*TILE);}mask
+}
 pub(super) struct Plan{
  pub(super) instances:Vec<ScreenInstance>, words:Vec<u32>,
  pub(super) refs:u64,pub(super) node_upper:u64,
@@ -41,18 +50,26 @@ fn build(nodes:&mut Vec<Node>,leaves:&mut [Node])->u32{
 // Conservative projection of the eight corners of a model-space AABB.
 // Bounds crossing the near plane cover the whole viewport rather than
 // disappearing or clipping a valid hit.
-fn project(node:Node,instance:&Candidate,p:&Params)->Option<Span>{
+struct Projection{origin:Vec3,axis:[Vec3;3]}
+impl Projection{
+ fn new(instance:&Candidate,p:&Params)->Self{
+  let right=Vec3::from_slice(&p.right);let up=Vec3::from_slice(&p.up);let forward=Vec3::from_slice(&p.forward);
+  let camera=|v:Vec3|Vec3::new(v.dot(right),-v.dot(up),v.dot(forward));
+  Self{origin:camera(instance.translation),axis:[Vec3::X,Vec3::Y,Vec3::Z].map(|v|camera(instance.rotation*v*instance.scale))}
+ }
+}
+fn project(node:Node,projection:&Projection,p:&Params)->Option<Span>{
  let w=p.screen[0];let h=p.screen[1];let near=p.eye_near[3];
- let right=Vec3::from_slice(&p.right);let up=Vec3::from_slice(&p.up);let forward=Vec3::from_slice(&p.forward);
  let mut lo=[f32::INFINITY;2];let mut hi=[f32::NEG_INFINITY;2];
  let mut zmin=f32::INFINITY;let mut zmax=f32::NEG_INFINITY;
+ let base=projection.origin+projection.axis[0]*node.lo[0]+projection.axis[1]*node.lo[1]+projection.axis[2]*node.lo[2];
+ let delta=[projection.axis[0]*(node.hi[0]-node.lo[0]),projection.axis[1]*(node.hi[1]-node.lo[1]),projection.axis[2]*(node.hi[2]-node.lo[2])];
  for i in 0..8{
-  let v=Vec3::new(if i&1==0{node.lo[0]}else{node.hi[0]},if i&2==0{node.lo[1]}else{node.hi[1]},if i&4==0{node.lo[2]}else{node.hi[2]});
-  let v=instance.rotation*(v*instance.scale)+instance.translation;
-  let z=v.dot(forward);zmin=zmin.min(z);zmax=zmax.max(z);
+  let v=base+(if i&1!=0{delta[0]}else{Vec3::ZERO})+(if i&2!=0{delta[1]}else{Vec3::ZERO})+(if i&4!=0{delta[2]}else{Vec3::ZERO});
+  let z=v.z;zmin=zmin.min(z);zmax=zmax.max(z);
   if z>near{
-   let x=w*0.5+v.dot(right)*p.right[3]/z+p.atmosphere[2];
-   let y=h*0.5-v.dot(up)*p.screen[2]/z+p.atmosphere[3];
+   let x=w*0.5+v.x*p.right[3]/z+p.atmosphere[2];
+   let y=h*0.5+v.y*p.screen[2]/z+p.atmosphere[3];
    lo[0]=lo[0].min(x);lo[1]=lo[1].min(y);hi[0]=hi[0].max(x);hi[1]=hi[1].max(y);
   }
  }
@@ -100,7 +117,7 @@ impl ScreenRenderer{
   let cylinders=include_str!("point_cylinders.wgsl").split_once("// Center, frame and differential are shared by angular sites.").expect("DNA cylinder evaluator").0.replace("palette[","palette[recipe_base+");
   let source=format!("{}\n{}\n{}",include_str!("point_screen_common.wgsl"),cylinders,include_str!("point_screen.wgsl"));
   let module=d.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("DNA screen analytic intersections"),source:wgpu::ShaderSource::Wgsl(source.into())});
-  let pipe=d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor{label:Some("DNA screen-owned pixels"),layout:Some(&pl),module:&module,entry_point:Some("screen_render"),compilation_options:Default::default(),cache:None});
+  let pipe=d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor{label:Some("DNA screen-owned pixels"),layout:Some(&pl),module:&module,entry_point:Some(if env("IGOR_DNA_SCREEN_PACKET",1u32)!=0{"screen_packet"}else{"screen_render"}),compilation_options:Default::default(),cache:None});
   eprintln!("Igor DNA SCREEN: {} static BVH nodes, {} models; 8x8 tiles, exclusive pixel writes",nodes.len(),indices.len());
   Ok(Self{nodes,models:indices,node_buffer,recipes,layout,pipe,frame:None})
  }
@@ -108,20 +125,21 @@ impl ScreenRenderer{
  pub(super) fn plan(&self,candidates:&[Candidate],p:&Params)->Result<Plan,Error>{
   let tx=(p.screen[0] as u32).div_ceil(TILE);let ty=(p.screen[1] as u32).div_ceil(TILE);
   let nt=(tx as usize).checked_mul(ty as usize).ok_or("DNA screen tile overflow")?;
-  let cut=env("IGOR_DNA_SCREEN_CUT_PX",32u32).clamp(8,128);
+  let cut=env("IGOR_DNA_SCREEN_CUT_PX",8u32).clamp(4,128);
+  let max_nodes=env("IGOR_DNA_SCREEN_SUBTREE",15u32).clamp(1,63);
   let max_refs=env("IGOR_DNA_SCREEN_MAX_REFS",1_000_000u64).min(2_000_000);
   let max_work=env("IGOR_DNA_SCREEN_MAX_WORK",80_000_000u64).min(160_000_000);
   let parts=parallel_chunks(candidates,1,|_,part|{
    let mut out=Vec::new();
    for c in part{
     if !c.visible||c.scale<=0.0{continue;}
-    let m=self.models[c.model];let inv=c.rotation.conjugate();
+    let m=self.models[c.model];let inv=c.rotation.conjugate();let projection=Projection::new(c,p);
     let mut spans=Vec::new();
     let mut i=m.root;let end=self.nodes[i as usize].escape;
     while i<end{
      let n=self.nodes[i as usize];
-     let Some(mut span)=project(n,c,p) else{i=n.escape;continue;};
-     if n.descriptor!=INTERNAL||(span.hi[0]-span.lo[0]).max(span.hi[1]-span.lo[1])<=cut{
+     let Some(mut span)=project(n,&projection,p) else{i=n.escape;continue;};
+     if n.descriptor!=INTERNAL||(n.escape-i<=max_nodes&&(span.hi[0]-span.lo[0]).max(span.hi[1]-span.lo[1])<=cut){
       span.node=i;spans.push(span);i=n.escape;
      }else{i+=1;}
     }
@@ -137,10 +155,15 @@ impl ScreenRenderer{
     let x0=span.lo[0]/TILE;let x1=span.hi[0].div_ceil(TILE).min(tx);
     let y0=span.lo[1]/TILE;let y1=span.hi[1].div_ceil(TILE).min(ty);
     let n=u64::from(self.nodes[span.node as usize].escape-span.node);
-    let count=u64::from(x1-x0)*u64::from(y1-y0);
-    refs=refs.saturating_add(count);node_upper=node_upper.saturating_add(count*n*64);
-    if refs>max_refs||node_upper>max_work{return Err(format!("DNA SCREEN preflight rejected: {refs} tile refs, {node_upper} worst-case pixel/node visits; reduce forest/window or adjust SCREEN_CUT_PX").into());}
-    for y in y0..y1{for x in x0..x1{bins[(y*tx+x) as usize].push(Reference{instance:id,node:span.node,near:span.near});}}
+    for y in y0..y1{for x in x0..x1{
+     let mask=tile_mask(span,x,y);if mask==0{continue;}
+     refs=refs.saturating_add(1);
+     // Only lanes in this conservative projection can enter the subtree.
+     // Count a group/node visit too; no credit for speculative occlusion.
+     node_upper=node_upper.saturating_add(n*(1+u64::from(mask.count_ones())));
+     if refs>max_refs||node_upper>max_work{return Err(format!("DNA SCREEN preflight rejected: {refs} tile refs, {node_upper} masked worst-case visits; reduce forest/window or SCREEN_SUBTREE").into());}
+     bins[(y*tx+x) as usize].push(Reference{instance:id,node:span.node,near:span.near,mask});
+    }}
    }
   }
   let mut words=vec![0u32;nt*2];
@@ -156,7 +179,7 @@ impl ScreenRenderer{
   });
   for (i,bin) in sorted.into_iter().flatten(){
    words[i*2]=words.len() as u32;words[i*2+1]=bin.len() as u32;
-   for r in bin{words.extend([r.instance,r.node,r.near.to_bits()]);}
+   for r in bin{words.extend([r.instance,r.node,r.near.to_bits(),r.mask as u32,(r.mask>>32) as u32]);}
   }
   Ok(Plan{instances,words,refs,node_upper})
  }
@@ -204,6 +227,18 @@ impl ScreenRenderer{
 #[cfg(test)]
 mod tests{
  use super::*;
+ #[test] fn tile_mask_clips_across_edges(){
+  let s=Span{lo:[6,7],hi:[10,9],node:0,near:1.0};
+  assert_eq!(tile_mask(s,0,0),3u64<<62);
+  assert_eq!(tile_mask(s,1,0),3u64<<56);
+  assert_eq!(tile_mask(s,0,1),3u64<<6);
+  assert_eq!(tile_mask(s,1,1),3);
+  assert_eq!(tile_mask(s,2,1),0);
+ }
+ #[test] fn tile_mask_full(){
+  let s=Span{lo:[0,0],hi:[8,8],node:0,near:1.0};
+  assert_eq!(tile_mask(s,0,0),u64::MAX);
+ }
  #[test] fn preorder_escape_is_conservative(){
   let mut leaves:Vec<_>=(0..7).map(|i|Node{lo:[i as f32,0.,0.],hi:[i as f32+1.,1.,1.],descriptor:i,escape:0}).collect();
   let mut nodes=Vec::new();assert_eq!(build(&mut nodes,&mut leaves),0);

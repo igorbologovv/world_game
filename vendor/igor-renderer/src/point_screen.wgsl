@@ -161,10 +161,12 @@ fn screen_render(@builtin(global_invocation_id) id:vec3<u32>,@builtin(workgroup_
  let first=lists[2u*tile];let count=lists[2u*tile+1u];
  var best=empty_hit();var winner=0u;
  for(var j=0u;j<count;j++){
-  let at=first+j*3u;let lower=bitcast<f32>(lists[at+2u]);
+  let at=first+j*5u;let lower=bitcast<f32>(lists[at+2u]);
   // Sorted by conservative lower depth, not object center. A filled
   // pixel stops only when no remaining subtree can be nearer.
   if lower>=best.z{break;}
+  let lane=(id.x&7u)+8u*(id.y&7u);
+  if (lists[at+3u+(lane>>5u)]&(1u<<(lane&31u)))==0u{continue;}
   let instance_id=lists[at];let instance=instances[instance_id];recipe_base=instance.info.x;
   let r=Ray(instance.origin_scale.xyz,rotate_point(ray,instance.inverse)*instance.origin_scale.w,rotate_point(ex,instance.inverse),rotate_point(ey,instance.inverse));
   var i=lists[at+1u];let end=nodes[i].escape;
@@ -187,4 +189,132 @@ fn screen_render(@builtin(global_invocation_id) id:vec3<u32>,@builtin(workgroup_
   packed=(u64(~bitcast<u32>(best.z))<<32u)|u64((normal<<16u)|rgb.x|(rgb.y<<5u)|(rgb.z<<11u));
  }
  output_keys[id.x+id.y*size.x]=packed;
+}
+
+ // Collective packet path: one shared cursor through the reference list
+ // AND through each selected subtree. Every lane still owns its output.
+ // A hit is not final until the next conservative depth lower bound passes it.
+var<workgroup> packet_header:vec2<u32>;
+var<workgroup> packet_ref:vec4<u32>;
+var<workgroup> packet_mask:vec2<u32>;
+var<workgroup> packet_instance:Instance;
+var<workgroup> packet_node:Node;
+var<workgroup> packet_state:vec4<u32>;
+var<workgroup> packet_meta:vec2<u32>;
+var<workgroup> packet_next:u32;
+var<workgroup> packet_done:array<atomic<u32>,2>;
+var<workgroup> packet_vote:array<atomic<u32>,8>;
+
+// Use the identical analytic evaluator in both modes. Common bounds,
+// descriptor IDs, instance transform and traversal cursor are loaded once
+// by lane zero. Surface roots, UV and color remain pixel-specific.
+@compute @workgroup_size(8,8,1)
+fn screen_packet(@builtin(global_invocation_id) id:vec3<u32>,
+ @builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation_index) lane:u32){
+ let size=vec2<u32>(p.screen.xy);
+ let inside=all(id.xy<size);
+ let bit=1u<<(lane&31u);let word=lane>>5u;
+ let tile=group.x+group.y*((size.x+7u)/8u);
+ if lane==0u{
+  packet_header=vec2<u32>(lists[2u*tile],lists[2u*tile+1u]);
+  atomicStore(&packet_done[0],0u);atomicStore(&packet_done[1],0u);
+ }
+ let header=workgroupUniformLoad(&packet_header);
+ var finished=!inside;
+ if finished{atomicOr(&packet_done[word],bit);}
+ let xy=(vec2<f32>(id.xy)+0.5-p.screen.xy*0.5-p.atmosphere.zw)/vec2<f32>(p.right.w,p.screen.z);
+ let ray=p.forward.xyz+p.right.xyz*xy.x-p.up.xyz*xy.y;
+ let ex=normalize(cross(ray,p.up.xyz));let ey=normalize(cross(ray,ex));
+ var best=empty_hit();var winner=0u;
+ // Even off-screen lanes participate in synchronization. No early returns.
+ workgroupBarrier();
+ for(var j=0u;j<header.y;j++){
+  if lane==0u{
+   let at=header.x+5u*j;
+   packet_ref=vec4<u32>(lists[at],lists[at+1u],lists[at+2u],0u);
+   packet_mask=vec2<u32>(lists[at+3u],lists[at+4u]);
+  }
+  let reference=workgroupUniformLoad(&packet_ref);
+  let mask=packet_mask;
+  let lower=bitcast<f32>(reference.z);
+  // First cube: no preceding occluder. Subsequent cubes: mark final
+  // pixels only when the ordered lower bound proves they cannot change.
+  if j!=0u&&!finished&&best.z<=lower{
+   finished=true;atomicOr(&packet_done[word],bit);
+  }
+  workgroupBarrier();
+  if lane==0u{
+   let done=vec2<u32>(atomicLoad(&packet_done[0]),atomicLoad(&packet_done[1]));
+   if all(done==vec2<u32>(0xffffffffu)){
+    packet_state=vec4<u32>(0u);
+   }else if all((mask&~done)==vec2<u32>(0u)){
+    packet_state=vec4<u32>(1u,0u,0u,0u);
+   }else{
+    packet_instance=instances[reference.x];
+    packet_node=nodes[reference.y];
+    packet_state=vec4<u32>(2u,packet_node.escape,packet_node.descriptor,0u);
+   }
+  }
+  let state=workgroupUniformLoad(&packet_state);
+  if state.x==0u{break;}
+  if state.x==1u{continue;}
+  let active_lane=!finished&&((mask[word]&bit)!=0u);
+  let instance=packet_instance;
+  recipe_base=instance.info.x;
+  var r=Ray(vec3<f32>(0.0),vec3<f32>(0.0,0.0,1.0),vec3<f32>(1.0,0.0,0.0),vec3<f32>(0.0,1.0,0.0));
+  if active_lane{
+   r=Ray(instance.origin_scale.xyz,rotate_point(ray,instance.inverse)*instance.origin_scale.w,rotate_point(ex,instance.inverse),rotate_point(ey,instance.inverse));
+  }
+  var i=reference.y;
+  let end=state.y;
+  // Single preorder cursor; a whole subtree is skipped if no active ray
+  // can intersect its box before the best depth. Vote only on internals.
+  loop{
+   if i>=end{break;}
+   if i!=reference.y{
+    if lane==0u{
+     packet_node=nodes[i];
+     packet_meta=vec2<u32>(packet_node.escape,packet_node.descriptor);
+    }
+   }else if lane==0u{packet_meta=state.yz;}
+   let meta=workgroupUniformLoad(&packet_meta);
+   let n=packet_node;
+   var interval=vec2<f32>(MISS,-MISS);
+   if active_lane{interval=box_interval(n,r,best.z);}
+   let relevant=active_lane&&interval.x<=interval.y&&interval.x<best.z;
+   if meta.y==0xffffffffu{
+    // Eight row-local vote words rather than contending on one word.
+    if lane<8u{atomicStore(&packet_vote[lane],0u);}
+    workgroupBarrier();
+    if relevant{atomicOr(&packet_vote[lane>>3u],1u<<(lane&7u));}
+    workgroupBarrier();
+    if lane==0u{
+     var any_hit=0u;
+     for(var row=0u;row<8u;row++){any_hit|=atomicLoad(&packet_vote[row]);}
+     packet_next=select(meta.x,i+1u,any_hit!=0u);
+    }
+    i=workgroupUniformLoad(&packet_next);
+   }else{
+    if relevant{
+     let h=intersect(meta.y,r,interval,best.z);
+     if h.z<best.z{best=h;winner=reference.x;}
+    }
+    // Complete all reads before lane zero replaces the shared node.
+    workgroupBarrier();
+    i+=1u;
+   }
+  }
+  workgroupBarrier();
+ }
+ if inside{
+  var packed=u64(0u);
+  if best.z<MISS{
+   let instance=instances[winner];recipe_base=instance.info.x;
+   let local_normal=oct_encode(best.normal);
+   let rgb=vec3<u32>(round(detailed_rgb(best.descriptor|(local_normal<<16u),best.uv)*vec3<f32>(31.0,63.0,31.0)));
+   let normal=oct_encode(rotate_point(best.normal,vec4<f32>(-instance.inverse.xyz,instance.inverse.w)));
+   packed=(u64(~bitcast<u32>(best.z))<<32u)|u64((normal<<16u)|rgb.x|(rgb.y<<5u)|(rgb.z<<11u));
+  }
+  output_keys[id.x+id.y*size.x]=packed;
+ }
 }
