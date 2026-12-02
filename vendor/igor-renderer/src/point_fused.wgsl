@@ -84,7 +84,10 @@ fn fused_project(pos:vec3<f32>,word:u32,job:Job)->FusedProjection{
  let z=dot(relative,p.forward.xyz);
  if z<=p.eye_near.w{return FusedProjection(0u,0u,u64(0u),false,vec2<f32>(0.0));}
  let xy=projected_pixel(relative,z);
- if any(xy<vec2<f32>(0.0))||any(xy>=vec2<f32>(padded())){
+ return fused_project_xy(xy,z);
+}
+fn fused_project_xy(xy:vec2<f32>,z:f32)->FusedProjection{
+ if z<=p.eye_near.w||any(xy<vec2<f32>(0.0))||any(xy>=vec2<f32>(padded())){
   return FusedProjection(0u,0u,u64(0u),false,vec2<f32>(0.0));
  }
  let at=index(vec2<u32>(xy));
@@ -141,10 +144,41 @@ fn fused_write(s:LocalSample,job:Job,hit:FusedProjection){
    atomicMax(&fused_keys[count()+at],fused_key(depth,normal_id));
   }
 }
-fn native_paint_ring_site(d:u32,c:TubeCurve,r:NativeRing,f:f32,job:Job){
- native_paint_ring_radial(d,c,r,f,native_ring_radial(r,f),job);
+// Transform the whole cosine/sine basis once, not every angular site.
+fn native_camera_vector(v:vec3<f32>)->vec3<f32>{
+ return vec3<f32>(dot(v,p.right.xyz)*p.right.w,-dot(v,p.up.xyz)*p.screen.z,dot(v,p.forward.xyz));
 }
-fn native_paint_ring_radial(d:u32,c:TubeCurve,r:NativeRing,f:f32,radial:vec3<f32>,job:Job){
+fn native_prepare_ring(c:TubeCurve,d:u32,t:f32,job:Job)->NativeRing{
+ var r=native_ring(c,d,t);
+ if NATIVE_SURFACE&&r.linked==0u&&all(job.wind.xy==vec2<f32>(0.0))&&job.wind.w==0.0{
+  r.screen_center=native_camera_vector(world_point(r.center,job));
+  let scale=r.radius.x*job.origin_scale.w;
+  r.screen_x=native_camera_vector(rotate_point(r.ex,job.rotation)*scale);
+  r.screen_y=native_camera_vector(rotate_point(r.ey,job.rotation)*scale);
+  r.screen_valid=1u;
+ }
+ return r;
+}
+fn native_paint_ring_site(d:u32,c:TubeCurve,r:NativeRing,f:f32,job:Job){
+ let theta=f*6.28318530718;
+ native_paint_ring_radial(d,c,r,f,vec2<f32>(cos(theta),sin(theta)),job);
+}
+fn native_paint_ring_radial(d:u32,c:TubeCurve,r:NativeRing,f:f32,cs:vec2<f32>,job:Job){
+ let radial=r.ex*cs.x+r.ey*cs.y;
+ // The projected function yields (x*z,y*z,z) directly. Perspective
+ // division, visibility and winner reduction are still necessary.
+ if NATIVE_SURFACE&&r.screen_valid!=0u{
+  let q=r.screen_center+r.screen_x*cs.x+r.screen_y*cs.y;
+  if q.z<=p.eye_near.w{return;}
+  let xy=p.screen.xy*0.5+p.atmosphere.zw+f32(p.flags.z)+q.xy/q.z;
+  let hit=fused_project_xy(xy,q.z);
+  if !hit.valid{return;}
+  let n=native_ring_normal_cs(r,radial,cs);
+  // fused_write only uses the descriptor and UV for material and normal.
+  let sample=LocalSample(vec3<f32>(0.0),0u,vec3<f32>(0.0),true,d|(oct_encode(n)<<16u),vec2<f32>(r.t,f));
+  fused_write(sample,job,hit);
+  return;
+ }
  let pos=r.center+r.radius.x*radial;
  var linked=r.linked!=0u;
  if linked{
@@ -159,7 +193,7 @@ fn native_paint_ring_radial(d:u32,c:TubeCurve,r:NativeRing,f:f32,radial:vec3<f32
  if !linked{
   let hit=fused_project(pos,0u,job);
   if !hit.valid{return;}
-  let n=native_ring_normal(r,radial);
+  let n=native_ring_normal_cs(r,radial,cs);
   let s=LocalSample(pos,0u,vec3<f32>(0.0),true,d|(oct_encode(n)<<16u),vec2<f32>(r.t,f));
   fused_write(s,job,hit);
   return;
@@ -170,7 +204,7 @@ fn native_paint_ring_radial(d:u32,c:TubeCurve,r:NativeRing,f:f32,radial:vec3<f32
   let e=vec3<f32>(c.margin*job.origin_scale.w+0.00001);
   if !visible(Block(q-e,d,q+e,1u)){return;}
  }
- let n=native_ring_normal(r,radial);
+ let n=native_ring_normal_cs(r,radial,cs);
  let joined=fork_surface_cached(d,c,r.t,f,pos,oct_decode(oct_encode(n)));
  if !joined.valid{return;}
  fused_sample(LocalSample(joined.pos,0u,vec3<f32>(0.0),true,
@@ -553,7 +587,7 @@ fn native_ring_walk(d:u32,c:TubeCurve,r:NativeRing,grid:vec2<u32>,row:u32,
    if (step_index&15u)==0u&&step_index!=0u{
     theta=f*6.28318530718;cs=vec2<f32>(cos(theta),sin(theta));
    }
-   native_paint_ring_radial(d,c,r,f,r.ex*cs.x+r.ey*cs.y,job);
+   native_paint_ring_radial(d,c,r,f,cs,job);
    cs=vec2<f32>(cs.x*step_cs.x-cs.y*step_cs.y,cs.y*step_cs.x+cs.x*step_cs.y);
    j+=width;step_index+=1u;
   }
@@ -574,7 +608,7 @@ fn native_paint_tube_grid(d:u32,grid:vec2<u32>,uv0:vec2<f32>,uv1:vec2<f32>,lane:
  for(var first=0u;first<grid.x;first+=rings){
   let row=first+ring_lane;
   if angular_lane==0u&&row<grid.x{
-   let ring=native_ring(c,d,native_ring_t(row,grid.x,uv0,uv1));
+   let ring=native_prepare_ring(c,d,native_ring_t(row,grid.x,uv0,uv1),job);
    native_rings[ring_lane]=ring;
    native_sectors[ring_lane]=native_ring_sector(ring,eye,can_cull);
   }
@@ -664,7 +698,7 @@ fn fused_native_far(@builtin(workgroup_id) g:vec3<u32>,@builtin(local_invocation
   let c=tube_curve(b.start);
   let can_cull=native_sector_safe(b,job);let eye=native_local_eye(job);
   for(var row=0u;row<grid.x;row++){
-   let r=native_ring(c,b.start,native_ring_t(row,grid.x,uv0,uv1));
+   let r=native_prepare_ring(c,b.start,native_ring_t(row,grid.x,uv0,uv1),job);
    native_ring_walk(b.start,c,r,grid,row,uv0,uv1,0u,1u,job,native_ring_sector(r,eye,can_cull));
   }
  }else{

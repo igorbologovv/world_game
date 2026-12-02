@@ -336,7 +336,8 @@ fn point_shader(source: &str, packed_jobs: bool, packed_segments: bool, cylinder
  let compact=compact_dna(native_cylinders);
  let fast=compact&&env("IGOR_DNA_FAST",0u32)!=0;
  let subpixel=compact&&temporal_subpixel();
- format!("const CYLINDER_POINTS: bool = {cylinders};\nconst NATIVE_CYLINDERS: bool = {native_cylinders};\nconst NATIVE_RING_CACHE: bool = {ring_cache};\nconst NATIVE_INVERSE: bool = {inverse};\nconst NATIVE_FAIR_BUDGET: bool = {fair_budget};\nconst NATIVE_COMPACT: bool = {compact};\nconst NATIVE_FAST: bool = {fast};\nconst NATIVE_SUBPIXEL: bool = {subpixel};\n{}\n{}",
+ let surface=compact&&env("IGOR_DNA_SURFACE",0u32)!=0;
+ format!("const CYLINDER_POINTS: bool = {cylinders};\nconst NATIVE_CYLINDERS: bool = {native_cylinders};\nconst NATIVE_RING_CACHE: bool = {ring_cache};\nconst NATIVE_INVERSE: bool = {inverse};\nconst NATIVE_FAIR_BUDGET: bool = {fair_budget};\nconst NATIVE_COMPACT: bool = {compact};\nconst NATIVE_FAST: bool = {fast};\nconst NATIVE_SUBPIXEL: bool = {subpixel};\nconst NATIVE_SURFACE: bool = {surface};\n{}\n{}",
     bit_packed::shader(source,packed_jobs,packed_segments),include_str!("point_cylinders.wgsl"))
 }
 

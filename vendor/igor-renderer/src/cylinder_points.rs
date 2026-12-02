@@ -240,6 +240,10 @@ pub(crate) fn source(
         && crate::env("IGOR_DNA_FAST",0u32)!=0 && recipes[255]!=0 {
         baked_forks::build_polynomials(&mut recipes,domains.len());
     }
+    if crate::env("IGOR_DNA_NATIVE",0u32)!=0 && crate::env("IGOR_DNA_COMPACT",0u32)!=0
+        && crate::env("IGOR_DNA_SURFACE",0u32)!=0 && recipes[255]!=0 {
+        baked_forks::build_surface_basis(&mut recipes,domains.len());
+    }
     let area: f64 = domains.iter().map(|d| d.area).sum();
     if area <= 0.0 || count == 0 {
         return Err("empty cylinder point source".into());
@@ -554,6 +558,60 @@ mod baked_forks {
         }
         words[252]=start as u32;
         eprintln!("Igor DNA power basis: {} bytes",data.len()*4);
+        words.extend(data);
+    }
+    // Exact rational form of the normalized quaternion interpolation.
+    // If q(s)=q0+d*s, then R(q/|q|)e=N_e(s)/D(s), D=dot(q,q).
+    // Both N and D are quadratic in s=smooth(t). No sampled points.
+    // Pack the denominator into the fourth lanes of the X basis.
+    pub(super) fn build_surface_basis(words:&mut Vec<u32>,domains:usize) {
+        let start=words.len();
+        let mut data=Vec::with_capacity(domains*24);
+        let mut accepted=0usize;
+        let mut rejected=0usize;
+        for i in 0..domains {
+            let at=PALETTE+i*WORDS;
+            if words[at+12]!=4 {data.extend([0u32;24]);continue;}
+            let c=Tube::read(words,at);
+            let q=c.q0;let d=c.q1-q;
+            let a=q.truncate();let b=d.truncate();
+            let den=[q.dot(q),2.0*q.dot(d),d.dot(d)];
+            let coefficients=|e:Vec3| {
+                let x=a.cross(e);let y=b.cross(e);
+                [den[0]*e+2.0*(q.w*x+a.cross(x)),
+                 den[1]*e+2.0*(q.w*y+d.w*x+a.cross(y)+b.cross(x)),
+                 den[2]*e+2.0*(d.w*y+b.cross(y))]
+            };
+            let x=coefficients(Vec3::X);let y=coefficients(Vec3::Y);
+            // Check the algebra and f32 conditioning against the original
+            // reference, including its angular differential.
+            let mut ok=true;
+            for k in 0..=16 {
+                let t=k as f32/16.0;let s=smooth(t);let ds=6.0*t*(1.0-t);
+                let h=(den[2]*s+den[1])*s+den[0];
+                if !h.is_finite()||h<0.24 {ok=false;break;}
+                let dh=2.0*den[2]*s+den[1];
+                let eval=|v:[Vec3;3]|{
+                    let value=((v[2]*s+v[1])*s+v[0])/h;
+                    let derivative=((2.0*v[2]*s+v[1])-value*dh)*(ds/h);
+                    (value,derivative)
+                };
+                let (ex,dx)=eval(x);let (ey,dy)=eval(y);
+                let (reference,omega)=c.frame(t);
+                let rx=rotate(reference,Vec3::X);let ry=rotate(reference,Vec3::Y);
+                if !ex.is_finite()||!ey.is_finite()||!dx.is_finite()||!dy.is_finite()
+                    ||ex.distance(rx)>0.00002||ey.distance(ry)>0.00002
+                    ||dx.distance(omega.cross(rx))>0.0001||dy.distance(omega.cross(ry))>0.0001 {
+                    ok=false;break;
+                }
+            }
+            if !ok{data.extend([0u32;24]);rejected+=1;continue;}
+            for k in 0..3{data.extend(x[k].extend(den[k]).to_array().map(f32::to_bits));}
+            for k in 0..3{data.extend(y[k].extend(0.0).to_array().map(f32::to_bits));}
+            accepted+=1;
+        }
+        words[251]=start as u32;
+        eprintln!("Igor DNA surface basis: {accepted} exact rational spans, {rejected} reference fallbacks, {} bytes",data.len()*4);
         words.extend(data);
     }
     pub(super) fn build(words:&mut Vec<u32>,domains:usize) {

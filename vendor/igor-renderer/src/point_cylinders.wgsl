@@ -301,6 +301,34 @@ fn cylinder_at(d:u32,axial:f32,f:f32,check_mask:bool,area_sampling:bool)->LocalS
 struct NativeRing {
  center:vec3<f32>, velocity:vec3<f32>, ex:vec3<f32>, ey:vec3<f32>,
  omega:vec3<f32>, radius:vec2<f32>, t:f32, linked:u32,
+ // Axial derivatives of the scaled cosine/sine basis.
+ dx:vec3<f32>, dy:vec3<f32>,
+ // Homogeneous camera-space coefficients, filled once per ring.
+ screen_center:vec3<f32>, screen_x:vec3<f32>, screen_y:vec3<f32>, screen_valid:u32,
+}
+struct NativeBasis { ex:vec3<f32>,ey:vec3<f32>,dx:vec3<f32>,dy:vec3<f32> }
+fn native_basis(c:TubeCurve,d:u32,t:f32,use_baked:bool)->NativeBasis{
+ if NATIVE_SURFACE&&use_baked&&palette[251u]!=0u{
+  let at=palette[251u]+24u*((d-256u)/24u);
+  let a=cylinder_end(at);let b=cylinder_end(at+4u);let e=cylinder_end(at+8u);
+  if a.w>0.0{
+   let y0=cylinder_end(at+12u).xyz;let y1=cylinder_end(at+16u).xyz;let y2=cylinder_end(at+20u).xyz;
+   let s=t*t*(3.0-2.0*t);
+   let h=(e.w*s+b.w)*s+a.w;
+   let inv=1.0/h;
+   let ex=((e.xyz*s+b.xyz)*s+a.xyz)*inv;
+   let ey=((y2*s+y1)*s+y0)*inv;
+   let dh=2.0*e.w*s+b.w;
+   let scale=6.0*t*(1.0-t)*inv;
+   let dx=(2.0*e.xyz*s+b.xyz-ex*dh)*scale;
+   let dy=(2.0*y2*s+y1-ey*dh)*scale;
+   return NativeBasis(ex,ey,dx,dy);
+  }
+ }
+ let frame=tube_frame(c,t);
+ let ex=rotate_point(vec3<f32>(1.0,0.0,0.0),frame.q);
+ let ey=rotate_point(vec3<f32>(0.0,1.0,0.0),frame.q);
+ return NativeBasis(ex,ey,cross(frame.omega,ex),cross(frame.omega,ey));
 }
 struct NativePolynomial { value:vec4<f32>, derivative:vec4<f32> }
 fn native_polynomial(c:TubeCurve,d:u32,t:f32)->NativePolynomial{
@@ -316,13 +344,25 @@ fn native_polynomial(c:TubeCurve,d:u32,t:f32)->NativePolynomial{
 }
 fn native_ring(c:TubeCurve,d:u32,t:f32)->NativeRing{
  let poly=native_polynomial(c,d,t);
- let frame=tube_frame(c,t);
  let center=poly.value.xyz;
  let r=vec2<f32>(poly.value.w,poly.derivative.w);
- return NativeRing(center,poly.derivative.xyz,
-   rotate_point(vec3<f32>(1.0,0.0,0.0),frame.q),
-   rotate_point(vec3<f32>(0.0,1.0,0.0),frame.q),
-   frame.omega,r,t,u32(fork_ring_near(d,center,r.x,c.margin)));
+ let linked=u32(fork_ring_near(d,center,r.x,c.margin));
+ let zero=vec3<f32>(0.0);
+ // Preserve the exact old evaluator for fork-influenced rings and for
+ // the disabled experiment; their correction coefficients were fit
+ // against that reference.
+ if !NATIVE_SURFACE||linked!=0u{
+  let frame=tube_frame(c,t);
+  let ex=rotate_point(vec3<f32>(1.0,0.0,0.0),frame.q);
+  let ey=rotate_point(vec3<f32>(0.0,1.0,0.0),frame.q);
+  return NativeRing(center,poly.derivative.xyz,ex,ey,frame.omega,r,t,linked,
+    r.y*ex+r.x*cross(frame.omega,ex),r.y*ey+r.x*cross(frame.omega,ey),zero,zero,zero,0u);
+ }
+ let basis=native_basis(c,d,t,true);
+ // Reconstruct angular velocity only for the existing facing-sector test.
+ let omega=cross(basis.ex,basis.dx)+basis.ex*dot(cross(basis.ey,basis.dy),basis.ex);
+ return NativeRing(center,poly.derivative.xyz,basis.ex,basis.ey,omega,r,t,linked,
+    r.y*basis.ex+r.x*basis.dx,r.y*basis.ey+r.x*basis.dy,zero,zero,zero,0u);
 }
 fn native_ring_radial(r:NativeRing,f:f32)->vec3<f32>{
  let theta=f*6.28318530718;
@@ -331,6 +371,14 @@ fn native_ring_radial(r:NativeRing,f:f32)->vec3<f32>{
 fn native_ring_normal(r:NativeRing,radial:vec3<f32>)->vec3<f32>{
  let angular=cross(cross(r.ex,r.ey),radial);
  let dt=r.velocity+r.radius.y*radial+r.radius.x*cross(r.omega,radial);
+ let n=cross(angular,dt);
+ if dot(n,n)>1e-14{return normalize(n);}
+ return radial;
+}
+fn native_ring_normal_cs(r:NativeRing,radial:vec3<f32>,cs:vec2<f32>)->vec3<f32>{
+ if !NATIVE_SURFACE||r.linked!=0u{return native_ring_normal(r,radial);}
+ let angular=r.ey*cs.x-r.ex*cs.y;
+ let dt=r.velocity+r.dx*cs.x+r.dy*cs.y;
  let n=cross(angular,dt);
  if dot(n,n)>1e-14{return normalize(n);}
  return radial;
@@ -365,6 +413,10 @@ fn native_probe(d:u32,uv:vec2<f32>)->vec3<f32>{
  if kind==4u{
   let c=tube_curve(d);
   let poly=native_polynomial(c,d,t);
+  if NATIVE_SURFACE&&c.margin<=0.0{
+   let basis=native_basis(c,d,t,true);
+   return poly.value.xyz+poly.value.w*(basis.ex*ring.x+basis.ey*ring.y);
+  }
   return poly.value.xyz+poly.value.w*rotate_point(ring,tube_frame(c,t).q);
  }
  if kind==3u{
