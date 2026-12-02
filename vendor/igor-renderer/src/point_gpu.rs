@@ -316,6 +316,11 @@ fn compact_dna(native:bool)->bool{
  native&&env("IGOR_DNA_COMPACT",0u32)!=0
  && !(env("IGOR_DNA_INVERSE",0u32)!=0&&env("IGOR_DNA_STRAIGHT",0u32)==1)
 }
+fn temporal_uv_repair()->bool{
+ env("IGOR_DNA_UV_REPAIR",0u32)!=0&&temporal_subpixel()
+ &&env("IGOR_DNA_ANCHOR",1u32)!=0&&env("IGOR_DNA_MASK_REPAIR",1u32)!=0
+ &&env("IGOR_DNA_SURFACE",0u32)!=0
+}
 fn temporal_subpixel()->bool{
  env("IGOR_DNA_TEMPORAL",0u32)!=0&&env("IGOR_DNA_RECURRENT",0u32)!=0&&env("IGOR_DNA_SUBPIXEL",1u32)!=0
 }
@@ -338,7 +343,8 @@ fn point_shader(source: &str, packed_jobs: bool, packed_segments: bool, cylinder
  let subpixel=compact&&temporal_subpixel();
  let surface=compact&&env("IGOR_DNA_SURFACE",0u32)!=0;
  let differential=surface&&env("IGOR_DNA_DIFFERENTIAL",0u32)!=0;
- format!("const CYLINDER_POINTS: bool = {cylinders};\nconst NATIVE_CYLINDERS: bool = {native_cylinders};\nconst NATIVE_RING_CACHE: bool = {ring_cache};\nconst NATIVE_INVERSE: bool = {inverse};\nconst NATIVE_FAIR_BUDGET: bool = {fair_budget};\nconst NATIVE_COMPACT: bool = {compact};\nconst NATIVE_FAST: bool = {fast};\nconst NATIVE_SUBPIXEL: bool = {subpixel};\nconst NATIVE_SURFACE: bool = {surface};\nconst NATIVE_DIFFERENTIAL: bool = {differential};\n{}\n{}",
+ let uv_repair=surface&&temporal_uv_repair();
+ format!("const CYLINDER_POINTS: bool = {cylinders};\nconst NATIVE_CYLINDERS: bool = {native_cylinders};\nconst NATIVE_RING_CACHE: bool = {ring_cache};\nconst NATIVE_INVERSE: bool = {inverse};\nconst NATIVE_FAIR_BUDGET: bool = {fair_budget};\nconst NATIVE_COMPACT: bool = {compact};\nconst NATIVE_FAST: bool = {fast};\nconst NATIVE_SUBPIXEL: bool = {subpixel};\nconst NATIVE_SURFACE: bool = {surface};\nconst NATIVE_DIFFERENTIAL: bool = {differential};\nconst NATIVE_UV_REPAIR: bool = {uv_repair};\n{}\n{}",
     bit_packed::shader(source,packed_jobs,packed_segments),include_str!("point_cylinders.wgsl"))
 }
 
@@ -486,7 +492,7 @@ impl PointRenderer{
    let prefix=prefix.replace("var<storage,read_write> sun_depth:array<atomic<u32>>;","var<storage,read_write> fused_keys:array<atomic<u64>>;");
    let source=format!("{prefix}fn near_density({density}\n{}",include_str!("point_fused.wgsl"));
    let module=d.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("Igor fused depth owner"),source:wgpu::ShaderSource::Wgsl(point_shader(&source,packed_jobs,packed_segments,cylinders,native_cylinders).into())});
-   let names=if compact{&["fused_paint","fused_unpack","fused_native_far","fused_native_demand","compact_hiz_fine","compact_repair_mask"][..]}else if native_cylinders&&env("IGOR_DNA_INVERSE",0u32)!=0&&env("IGOR_DNA_STRAIGHT",0u32)==1{&["fused_paint","fused_unpack","fused_native_far","fused_inverse_paint"][..]}else if native_cylinders&&env("IGOR_DNA_FAIR_BUDGET",1u32)!=0{&["fused_paint","fused_unpack","fused_native_far","fused_native_demand"][..]}else if native_cylinders{&["fused_paint","fused_unpack","fused_native_far"][..]}else{&["fused_paint","fused_unpack"][..]};
+   let names=if compact{&["fused_paint","fused_unpack","fused_native_far","fused_native_demand","compact_hiz_fine","compact_repair_mask","compact_uv_repair"][..]}else if native_cylinders&&env("IGOR_DNA_INVERSE",0u32)!=0&&env("IGOR_DNA_STRAIGHT",0u32)==1{&["fused_paint","fused_unpack","fused_native_far","fused_inverse_paint"][..]}else if native_cylinders&&env("IGOR_DNA_FAIR_BUDGET",1u32)!=0{&["fused_paint","fused_unpack","fused_native_far","fused_native_demand"][..]}else if native_cylinders{&["fused_paint","fused_unpack","fused_native_far"][..]}else{&["fused_paint","fused_unpack"][..]};
    for &name in names{
     compute.push(d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor{label:Some(name),layout:Some(&pl),module:&module,entry_point:Some(name),compilation_options:Default::default(),cache:None}));
    }
@@ -512,7 +518,8 @@ impl PointRenderer{
   let centers=u64::from(w+2*r)*u64::from(h+2*r);
   let normal_bytes=if self.stable_normals&&!self.compact{centers*4}else{0};
   let pb=pixel_bytes(w,h,r)-(if self.compact{centers*8}else{0})+normal_bytes+mark_capacity;
-  let fused_bytes=if self.fused{centers*if self.stable_normals&&!self.compact{16}else{8}}else{0};
+  let uv_bytes=self.compact&&self.temporal.is_some()&&temporal_uv_repair();
+  let fused_bytes=if self.fused{centers*if uv_bytes||(self.stable_normals&&!self.compact){16}else{8}}else{0};
   let output_bytes=if self.compact{8}else{u64::from(w)*u64::from(h)*8};
   let history_bytes=if self.temporal.is_some(){fused_bytes+size_of::<TemporalUniform>() as u64}else{0};
   if pb.max(jb).max(fused_bytes)>d.limits().max_storage_buffer_binding_size as u64||ub>d.limits().max_buffer_size||self.static_bytes+jb+ub+pb+fused_bytes+output_bytes+history_bytes>self.budget{return Err("point frame buffers exceed device or GPU budget".into());}
@@ -855,6 +862,10 @@ impl PointRenderer{
   let temporal_on=self.temporal.is_some()&&!wind_on&&self.radius==0;
   let temporal_scene_id=if temporal_on{temporal_scene(regions,native_budget,env("IGOR_DNA_PIXEL_STEP",0.8f32).clamp(0.15,4.0),lod)}else{0};
   let recurrent=temporal_on&&env("IGOR_DNA_RECURRENT",0u32)!=0;
+  // A descriptor is only unique within one model and instance. Restrict
+  // this first experiment to a scene with exactly one placed tree.
+  let uv_active=recurrent&&temporal_uv_repair()&&candidates.len()==1
+   &&regions.iter().map(|r|r.region.placed.len()).sum::<usize>()==1;
   let recurrent_old=self.temporal_frame.filter(|f|recurrent&&f.scene==temporal_scene_id
    &&f.last.size==pose.size&&f.last.projection==pose.projection&&f.last.near==pose.near);
   // A recurrent scatter is lossy: when several samples collide, all but
@@ -1034,6 +1045,7 @@ impl PointRenderer{
   // Native mode does not otherwise use flags.w (legacy shell reach).
   // Keep the display-only gap resolve active during the settling delay.
   if masked&&(moving.is_some()||(recurrent_idle&&old.is_some_and(|f|f.age>0))){p.flags[3]=1;}
+  if uv_active{p.atmosphere[1]=(p.atmosphere[1] as u32|2048) as f32;}
   if moving.is_some(){
    let repair=env("IGOR_DNA_TEMPORAL_REPAIR",0.08f32).clamp(0.0,1.0);
    p.screen[3]=if repair==0.0{0.0}else{(native_budget as f32*repair).max(1.0).floor()};
@@ -1066,7 +1078,8 @@ impl PointRenderer{
   }
   if let Some(keys)=&target.fused_keys{encoder.clear_buffer(keys,0,None);}
   if let (Some(frame),Some(pipe),Some(t))=(moving,self.temporal.as_ref(),target.temporal.as_ref()){
-   let u=temporal_uniform(if recurrent&&!anchored{frame.last}else{frame.key},pose,ref_from_world,frame.age);
+   let mut u=temporal_uniform(if recurrent&&!anchored{frame.last}else{frame.key},pose,ref_from_world,frame.age);
+   u.size[3]=u32::from(uv_active);
    q.write_buffer(&t.uniform,0,bytemuck::bytes_of(&u));
    profile(encoder,"igor_temporal_reproject",&mut |encoder|{
     let mut pass=encoder.begin_compute_pass(&wgpu::ComputePassDescriptor{label:Some("Igor DNA temporal reproject"),timestamp_writes:None});
@@ -1107,6 +1120,14 @@ impl PointRenderer{
   if masked&&moving.is_some()&&p.screen[3]>0.0{
    // Mask reuses the fine/coarse Hi-Z scratch; no extra allocation.
    stage(encoder,"igor_repair_mask",&[(18,0,0,pw.div_ceil(16),ph.div_ceil(16))]);
+   // All camera batches describe the same instance in this mode.
+   // Use its real transform and palette even for a domain omitted
+   // from the bounded rotating repair subset.
+   if uv_active{
+    if let Some(b)=batches.first(){
+     stage(encoder,"igor_uv_repair",&[(19,b.page,1,pw.div_ceil(8),ph.div_ceil(8))]);
+    }
+   }
   }
   if fair_budget&&p.screen[3]>0.0{
    let demand:Vec<_>=batches.iter().enumerate().map(|(i,b)|
@@ -1147,13 +1168,13 @@ impl PointRenderer{
     // current screen-space depth competition or left the viewport.
     if recurrent&&!anchored{
      if let (Some(keys),Some(t))=(&target.fused_keys,&target.temporal){
-      encoder.copy_buffer_to_buffer(keys,0,&t.history,0,u64::from(w)*u64::from(h)*8);
+      encoder.copy_buffer_to_buffer(keys,0,&t.history,0,keys.size());
      }
     }
     self.temporal_frame=Some(TemporalFrame{last:pose,age:frame.age.saturating_add(1),
      cursor:repair_cursor,last_motion:std::time::Instant::now(),..frame});
    }else if let (Some(keys),Some(t))=(&target.fused_keys,&target.temporal){
-    encoder.copy_buffer_to_buffer(keys,0,&t.history,0,u64::from(w)*u64::from(h)*8);
+    encoder.copy_buffer_to_buffer(keys,0,&t.history,0,keys.size());
     self.temporal_frame=Some(TemporalFrame{key:pose,last:pose,scene:temporal_scene_id,age:0,cursor:0,last_motion:std::time::Instant::now(),key_time:std::time::Instant::now()});
    }
   }else{self.temporal_frame=None;}

@@ -63,7 +63,16 @@ fn reproject(@builtin(global_invocation_id) id:vec3<u32>){
   let packed=subxy.x|(subxy.y<<6u);
   let new_high=((~bitcast<u32>(new_z))&0xffffff00u)|(packed>>4u);
   let new_low=(low&0xfff0ffffu)|((packed&15u)<<16u);
-  atomicMax(&winners[dst.x+dst.y*p.size.x],(u64(new_high)<<32u)|u64(new_low));
+  let dest=dst.x+dst.y*p.size.x;
+  atomicMax(&winners[dest],(u64(new_high)<<32u)|u64(new_low));
+  if p.size.w!=0u{
+   let count=p.size.x*p.size.y;
+   let m=history[count+at];
+   if m!=u64(0u)&&(u32(m>>32u)&0xffffff00u)==(high&0xffffff00u){
+    let moved=(u64(new_high&0xffffff00u)<<32u)|(m&u64(0xffffffffffu));
+    atomicMax(&winners[count+dest],moved);
+   }
+  }
  }else{
   let dst=vec2<u32>(xy);
   let projected=(u64(~bitcast<u32>(new_z))<<32u)|u64(low);

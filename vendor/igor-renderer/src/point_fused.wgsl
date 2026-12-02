@@ -109,10 +109,25 @@ fn fused_sample(s:LocalSample,job:Job){
  let hit=fused_project(s.pos,s.word,job);
  if hit.valid{fused_write(s,job,hit);}
 }
+fn uv_state_on()->bool{return NATIVE_UV_REPAIR&&(u32(p.atmosphere.y)&2048u)!=0u;}
+fn uv_meta_rank(key:u64)->u32{return u32(key>>32u)&0xffffff00u;}
+fn uv_meta_pack(rank:u32,d:u32,uv:vec2<f32>)->u64{
+ let q=vec2<u32>(round(clamp(uv,vec2<f32>(0.0),vec2<f32>(1.0))*4095.0));
+ return (u64(rank&0xffffff00u)<<32u)|(u64(d&65535u)<<24u)|u64(q.x|(q.y<<12u));
+}
+fn uv_capture(s:LocalSample,hit:FusedProjection){
+ // Only full anchors record parameter seeds. Parallel reductions of
+ // the color and metadata are independent, so validate before reuse.
+ if !uv_state_on()||repair_mask_on(){return;}
+ let d=s.descriptor&65535u;
+ if palette[d+12u]!=4u{return;}
+ atomicMax(&fused_keys[count()+hit.at],uv_meta_pack(winner_depth_rank(hit.depth),d,s.bary));
+}
 fn fused_write(s:LocalSample,job:Job,hit:FusedProjection){
   let at=hit.at;let depth=hit.depth;let previous=hit.previous;
   if !mask_coverage(s.descriptor,s.bary){return;}
   if NATIVE_COMPACT{
+   uv_capture(s,hit);
    // One coherent winner: exact depth + RGB565 + oct16.
    let c=vec3<u32>(round(detailed_rgb(s.descriptor,s.bary)*vec3<f32>(31.0,63.0,31.0)));
    let rgb=c.x|(c.y<<5u)|(c.z<<11u);
@@ -598,7 +613,7 @@ fn native_ring_walk(d:u32,c:TubeCurve,r:NativeRing,grid:vec2<u32>,row:u32,
 // at a requested pixel center. Adjacent pixels reuse the previous root.
 struct DiffEval{
  xy:vec2<f32>, z:f32, du:vec2<f32>, dv:vec2<f32>,
- normal:vec3<f32>, facing:f32, valid:bool,
+ normal:vec3<f32>, facing:f32, valid:bool,pos:vec3<f32>,
 }
 fn diff_cross(a:vec2<f32>,b:vec2<f32>)->f32{return a.x*b.y-a.y*b.x;}
 fn diff_eval(c:TubeCurve,d:u32,uv:vec2<f32>,job:Job)->DiffEval{
@@ -617,7 +632,7 @@ fn diff_eval(c:TubeCurve,d:u32,uv:vec2<f32>,job:Job)->DiffEval{
  let normal=cross(angular,tangent);
  let n2=dot(normal,normal);
  if q.z<=p.eye_near.w||n2<1e-14||radius<=1e-7{
-  return DiffEval(vec2<f32>(0.0),0.0,vec2<f32>(0.0),vec2<f32>(0.0),vec3<f32>(0.0),0.0,false);
+  return DiffEval(vec2<f32>(0.0),0.0,vec2<f32>(0.0),vec2<f32>(0.0),vec3<f32>(0.0),0.0,false,pos);
  }
  let qu=native_camera_vector(rotate_point(tangent,job.rotation)*job.origin_scale.w);
  let qv=native_camera_vector(rotate_point(around,job.rotation)*job.origin_scale.w);
@@ -627,7 +642,7 @@ fn diff_eval(c:TubeCurve,d:u32,uv:vec2<f32>,job:Job)->DiffEval{
  let xy=p.screen.xy*0.5+p.atmosphere.zw+f32(p.flags.z)+ratio;
  let n=normal*inverseSqrt(n2);
  let facing=dot(rotate_point(n,job.rotation),-rel)*inverseSqrt(max(dot(rel,rel),1e-14));
- return DiffEval(xy,q.z,du,dv,n,facing,true);
+ return DiffEval(xy,q.z,du,dv,n,facing,true,pos);
 }
 fn diff_well_conditioned(e:DiffEval,span:vec2<f32>)->bool{
  if !e.valid{return false;}
@@ -993,11 +1008,123 @@ fn compact_repair_mask(@builtin(workgroup_id) g:vec3<u32>,
    let z0=bitcast<f32>(min_depth);let z1=bitcast<f32>(max_depth);
    if mask!=0u||z1-z0>max(0.001,z0*0.025){mask=65535u;}
   }
-  atomicStore(&pixels[fine_base()+tile.x+tile.y*fine_dims().x],mask);
+  // Upper bit indicates existing surface coverage, not another dirty bit.
+  // Coarse culling still uses the original unmodified mask.
+  atomicStore(&pixels[fine_base()+tile.x+tile.y*fine_dims().x],mask|select(0u,65536u,uv_state_on()&&valid!=0u));
   atomicMax(&repair_max_depth,select(max_depth,0xffffffffu,mask!=0u));
  }
  workgroupBarrier();
  if lane==0u{
   atomicStore(&pixels[coarse_base()+g.x+g.y*coarse_dims().x],atomicLoad(&repair_max_depth));
  }
+}
+
+
+// UV continuation uses the reprojected, immutable metadata plane.
+// One invocation owns one missing screen pixel. No cascading propagation
+// through fabricated UVs, no interpolation of color or depth.
+fn uv_repair_reserve()->bool{
+ let at=counter_base()+1u;
+ // Reserve at most half the frame repair budget; each accepted candidate
+ // pays for four evaluations (seed + initial solve + two refinements).
+ let cap=u32(p.screen.w)/2u;
+ loop{
+  let used=atomicLoad(&pixels[at]);
+  if used>=cap||cap-used<4u{return false;}
+  let r=atomicCompareExchangeWeak(&pixels[at],used,used+4u);
+  if r.exchanged{return true;}
+ }
+ return false;
+}
+fn uv_seed_key(q:vec2<i32>)->u64{
+ if any(q<vec2<i32>(0))||any(q>=vec2<i32>(padded())){return u64(0u);}
+ let at=index(vec2<u32>(q));
+ let m=atomicLoad(&fused_keys[count()+at]);
+ if m==u64(0u){return m;}
+ let color=atomicLoad(&fused_keys[at]);
+ if color==u64(0u)||uv_meta_rank(m)!=winner_previous_rank(color){return u64(0u);}
+ return m;
+}
+fn uv_repair_safe(e:DiffEval)->bool{
+ if !e.valid||e.facing<=0.10{return false;}
+ let a=length(e.du);let b=length(e.dv);
+ return a>1e-4&&b>1e-4&&abs(diff_cross(e.du,e.dv))>max(1e-5,0.12*a*b);
+}
+var<workgroup> uv_tile_active:u32;
+@compute @workgroup_size(8,8)
+fn compact_uv_repair(@builtin(workgroup_id) g:vec3<u32>,
+ @builtin(global_invocation_id) id:vec3<u32>,@builtin(local_invocation_index) lane:u32){
+ if !NATIVE_UV_REPAIR{return;}
+ if lane==0u{
+  uv_tile_active=0u;
+  // A 2-cell halo admits seeds up to eight pixels away, but entire
+  // sky workgroups bypass all per-pixel search and evaluation.
+  let center=vec2<i32>(g.xy*2u);
+  let lo=max(center-2,vec2<i32>(0));
+  let hi=min(center+3,vec2<i32>(fine_dims())-1);
+  for(var y=lo.y;y<=hi.y;y++){for(var x=lo.x;x<=hi.x;x++){
+   let word=atomicLoad(&pixels[fine_base()+u32(x)+u32(y)*fine_dims().x]);
+   if (word&65536u)!=0u{uv_tile_active=1u;break;}
+  }}
+ }
+ if workgroupUniformLoad(&uv_tile_active)==0u{return;}
+ if any(id.xy>=padded())||!uv_state_on(){return;}
+ let at=index(id.xy);
+ if atomicLoad(&fused_keys[at])!=u64(0u)||!repair_dirty(id.xy){return;}
+ // Search nearest-to-farthest in eight directions, bounded to 8 px.
+ let directions=array<vec2<i32>,8>(vec2<i32>(1,0),vec2<i32>(-1,0),
+  vec2<i32>(0,1),vec2<i32>(0,-1),vec2<i32>(1,1),vec2<i32>(-1,1),
+  vec2<i32>(1,-1),vec2<i32>(-1,-1));
+ var m=u64(0u);var source=vec2<i32>(id.xy);
+ for(var step=1;step<=8;step*=2){
+  for(var j=0u;j<8u;j++){
+   let q=vec2<i32>(id.xy)+directions[j]*step;
+   let key=uv_seed_key(q);
+   if key!=u64(0u){m=key;source=q;break;}
+  }
+  if m!=u64(0u){break;}
+ }
+ if m==u64(0u){return;}
+ let d=u32((m>>24u)&u64(65535u));
+ if d<256u||d>=palette[255u]||(d-256u)%24u!=0u||palette[d+12u]!=4u{return;}
+ if alpha_masks[1u+palette[d+13u]]!=0xffffffffu{return;}
+ if !uv_repair_reserve(){return;}
+ // Use the same packed-job rewrite path as the normal fused shader.
+ let ji=p.flags.x;
+ let job=jobs[ji];
+ let c=tube_curve(d);
+ let code=u32(m)&0xffffffu;
+ let initial=vec2<f32>(f32(code&4095u),f32(code>>12u))/4095.0;
+ let seed=diff_eval(c,d,initial,job);
+ if !uv_repair_safe(seed){return;}
+ let zbits=(~uv_meta_rank(m)&0xffffff00u)|128u;
+ let seed_depth=bitcast<f32>(zbits);
+ // A separate metadata reduction may tie a different surface at the
+ // same quantized depth. Require the stored UV to project back to its
+ // actual source pixel and depth before extending the surface.
+ if distance(seed.xy,vec2<f32>(source)+0.5)>1.5||
+    abs(seed.z-seed_depth)>max(0.0001,seed_depth*0.003){return;}
+ let pixel_center=vec2<f32>(id.xy)+0.5;
+ var uv=initial+diff_inverse(seed,pixel_center-seed.xy);
+ let reach=vec2<f32>(0.12,0.15);
+ if any(abs(uv-initial)>reach)||uv.x<0.0||uv.x>1.0{return;}
+ var e=diff_eval(c,d,vec2<f32>(uv.x,fract(uv.y+1.0)),job);
+ for(var i=0u;i<2u;i++){
+  if !uv_repair_safe(e){return;}
+  let error=pixel_center-e.xy;
+  if dot(error,error)<=0.01{break;}
+  uv+=diff_inverse(e,error);
+  if any(abs(uv-initial)>reach)||uv.x<0.0||uv.x>1.0{return;}
+  e=diff_eval(c,d,vec2<f32>(uv.x,fract(uv.y+1.0)),job);
+ }
+ if !uv_repair_safe(e)||dot(e.xy-pixel_center,e.xy-pixel_center)>0.0225||
+    diff_cross(seed.du,seed.dv)*diff_cross(e.du,e.dv)<=0.0{return;}
+ // Do not approximate the smooth union or reintroduce interior walls:
+ // reject if the continuation approaches any existing fork link.
+ if fork_ring_near(d,seed.pos,length(e.pos-seed.pos)+0.0001,c.margin){return;}
+ let hit=fused_project_xy(pixel_center,e.z);
+ if !hit.valid{return;}
+ let s=LocalSample(vec3<f32>(0.0),0u,vec3<f32>(0.0),true,
+    d|(oct_encode(e.normal)<<16u),vec2<f32>(uv.x,fract(uv.y+1.0)));
+ fused_write(s,job,hit);
 }
