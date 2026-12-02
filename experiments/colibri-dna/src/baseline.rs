@@ -212,7 +212,13 @@ pub(crate) fn configure() {
             std::env::set_var(name, value);
         }
     }
-    // Source-independent planning. Both sources use the original tree/block planner.
+    if std::env::var("IGOR_DNA_NATIVE").as_deref()==Ok("1") {
+        // Both comparison sources use strict one-pixel rasterization.
+        for name in ["IGOR_SPLAT_RADIUS","IGOR_POINT_SMOOTH","IGOR_SHELL_REACH","IGOR_FOREST_FAR_SMOOTH"] {
+            std::env::set_var(name,"0");
+        }
+    }
+    // Source-independent placement and visibility setup.
     std::env::set_var("IGOR_FOREST_SPATIAL_LOD", "0");
     std::env::set_var("IGOR_SUPERSORTED_BLOCKS", "0");
 }

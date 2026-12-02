@@ -31,10 +31,95 @@ fn live_small_occlusion(b:Block)->u32{
  }}
  return 2u;
 }
+// Shared, unchanged single-pixel depth/owner reduction.
+fn fused_sample(s:LocalSample,job:Job){
+  if !s.valid{return;}
+  let relative=deform_wind(world_point(s.pos,job),s.word,job);
+  let z=dot(relative,p.forward.xyz);
+  if z<=p.eye_near.w{return;}
+  let xy=projected_pixel(relative,z);
+  if any(xy<vec2<f32>(0.0))||any(xy>=vec2<f32>(padded())){return;}
+  let at=index(vec2<u32>(xy));
+  let depth=bitcast<u32>(z);
+  // A strictly closer existing winner can never be replaced by this point.
+  // Equal depths must still participate in the original RGB/ID tie break.
+  let previous=atomicLoad(&fused_keys[at]);
+  if u32(previous>>32u)>~depth{return;}
+  if !mask_coverage(s.descriptor,s.bary){return;}
+  // Tree ID dominates color in the tie break. Avoid a texture lookup if
+  // a same-depth point from a smaller tree ID already owns the pixel.
+  let tree=job.pad&65535u;
+  if u32(previous>>32u)==~depth&&((~u32(previous))>>16u)<tree{return;}
+  let c=vec3<u32>(round(detailed_rgb(s.descriptor,s.bary)*vec3<f32>(31.0,63.0,31.0)));
+  let owner_id=(tree<<16u)|c.x|(c.y<<5u)|(c.z<<11u);
+  atomicMax(&fused_keys[at],fused_key(depth,owner_id));
+  if stable_normals(){
+   // Separate lexicographic reduction over the same depth and tree ID.
+   // If two samples of the same tree tie at exactly the same depth, the
+   // normal tie is resolved by oct16 rather than by RGB565.
+   let normal_id=(tree<<16u)|recipe_normal(s.descriptor,job);
+   atomicMax(&fused_keys[count()+at],fused_key(depth,normal_id));
+  }
+}
+fn native_domain_visible(b:Block,job:Job)->bool{
+ if !visible(b){return false;}
+ if hierarchy_on()&&atomicLoad(&pixels[marks_base()+job._pad1])==0u{return false;}
+ if p.up.w>0.5&&p.flags.y!=0u&&covered(b){return false;}
+ return true;
+}
+var<workgroup> native_parts:vec2<u32>;
+var<workgroup> native_grid:vec2<u32>;
+fn native_near_paint(g:vec3<u32>,lane:u32,job:Job){
+ if lane==0u{
+  local_block=blocks[job_block_index(job,g.x)];
+  active_block=select(0u,1u,native_domain_visible(native_swept(local_block,job),job));
+  if active_block!=0u{
+   native_parts=native_split(local_block,job);
+   atomicAdd(&pixels[count()*2u],1u);
+  }
+ }
+ if workgroupUniformLoad(&active_block)==0u{return;}
+ let parts=workgroupUniformLoad(&native_parts);
+ for(var a=0u;a<parts.x;a++){
+  for(var b=0u;b<parts.y;b++){
+   let uv0=vec2<f32>(f32(a),f32(b))/vec2<f32>(parts);
+   let uv1=vec2<f32>(f32(a+1u),f32(b+1u))/vec2<f32>(parts);
+   if lane==0u{
+    native_grid=native_camera_grid(local_block,job,uv0,uv1);
+    atomicAdd(&pixels[count()*2u+1u],native_grid.x*native_grid.y);
+   }
+   let grid=workgroupUniformLoad(&native_grid);
+   for(var i=lane;i<grid.x*grid.y;i+=128u){
+    let uv=native_grid_uv(i,grid,uv0,uv1);
+    fused_sample(cylinder_at(local_block.start,uv.x,uv.y,false,false),job);
+   }
+   workgroupBarrier();
+  }
+ }
+}
+// One GPU lane per far domain, instead of an entire group per tiny branch.
+@compute @workgroup_size(128)
+fn fused_native_far(@builtin(workgroup_id) g:vec3<u32>,@builtin(local_invocation_index) lane:u32){
+ let job=jobs[p.flags.x+g.y];
+ let i=g.x*128u+lane;
+ if i>=job.n{return;}
+ let b=blocks[job_block_index(job,i)];
+ if !native_domain_visible(native_swept(b,job),job){return;}
+ let uv0=vec2<f32>(0.0);let uv1=vec2<f32>(1.0);
+ let grid=native_camera_grid(b,job,uv0,uv1);
+ if grid.x==0u||grid.y==0u{return;}
+ atomicAdd(&pixels[count()*2u],1u);
+ atomicAdd(&pixels[count()*2u+1u],grid.x*grid.y);
+ for(var j=0u;j<grid.x*grid.y;j++){
+  let uv=native_grid_uv(j,grid,uv0,uv1);
+  fused_sample(cylinder_at(b.start,uv.x,uv.y,false,false),job);
+ }
+}
 @compute @workgroup_size(128)
 fn fused_paint(@builtin(workgroup_id) g:vec3<u32>,@builtin(local_invocation_index) lane:u32){
  let job=jobs[p.flags.x+g.y];
  if g.x>=job.n{return;}
+ if NATIVE_CYLINDERS{native_near_paint(g,lane,job);return;}
  if lane==0u{
   var b=blocks[job_block_index(job,g.x)];local_block=b;b.count=b.count&0x7fffffffu;
   chosen=world_bounds(b,job);
@@ -68,33 +153,7 @@ fn fused_paint(@builtin(workgroup_id) g:vec3<u32>,@builtin(local_invocation_inde
   var j=i;var layer=0u;
   if i>=chosen.count{j=i%chosen.count;layer=i/chosen.count;}
   let s=local_sample(local_block,j,false,layer);
-  if !s.valid{continue;}
-  let relative=deform_wind(world_point(s.pos,job),s.word,job);
-  let z=dot(relative,p.forward.xyz);
-  if z<=p.eye_near.w{continue;}
-  let xy=projected_pixel(relative,z);
-  if any(xy<vec2<f32>(0.0))||any(xy>=vec2<f32>(padded())){continue;}
-  let at=index(vec2<u32>(xy));
-  let depth=bitcast<u32>(z);
-  // A strictly closer existing winner can never be replaced by this point.
-  // Equal depths must still participate in the original RGB/ID tie break.
-  let previous=atomicLoad(&fused_keys[at]);
-  if u32(previous>>32u)>~depth{continue;}
-  if !mask_coverage(s.descriptor,s.bary){continue;}
-  // Tree ID dominates color in the tie break. Avoid a texture lookup if
-  // a same-depth point from a smaller tree ID already owns the pixel.
-  let tree=job.pad&65535u;
-  if u32(previous>>32u)==~depth&&((~u32(previous))>>16u)<tree{continue;}
-  let c=vec3<u32>(round(detailed_rgb(s.descriptor,s.bary)*vec3<f32>(31.0,63.0,31.0)));
-  let owner_id=(tree<<16u)|c.x|(c.y<<5u)|(c.z<<11u);
-  atomicMax(&fused_keys[at],fused_key(depth,owner_id));
-  if stable_normals(){
-   // Separate lexicographic reduction over the same depth and tree ID.
-   // If two samples of the same tree tie at exactly the same depth, the
-   // normal tie is resolved by oct16 rather than by RGB565.
-   let normal_id=(tree<<16u)|recipe_normal(s.descriptor,job);
-   atomicMax(&fused_keys[count()+at],fused_key(depth,normal_id));
-  }
+  fused_sample(s,job);
  }
 }
 // This runs after all writers in a completed band, not concurrently with

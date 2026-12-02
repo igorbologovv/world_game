@@ -3,6 +3,7 @@ use std::sync::mpsc::{self, Receiver};
 
 const TIMES: u32 = 3;
 const TICKS_BYTES: u64 = TIMES as u64 * 8;
+const SLOT_BYTES: u64 = TICKS_BYTES + 8;
 const COUNT: usize = 4;
 
 #[derive(Clone, Copy, Default)]
@@ -14,6 +15,7 @@ pub(crate) struct GpuTimes {
 #[derive(Clone, Copy)]
 pub(crate) struct Sample {
     pub mode: Mode,
+    pub native: bool,
     pub count: usize,
     pub cpu_ms: f64,
     pub setup_ms: f64,
@@ -79,7 +81,7 @@ impl Readback {
                 gpu: buffer(
                     device,
                     "Asynchronous stats",
-                    TICKS_BYTES,
+                    SLOT_BYTES,
                     wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                 ),
                 result: None,
@@ -93,7 +95,7 @@ impl Readback {
         }
     }
 
-    pub fn encode(&mut self, encoder: &mut wgpu::CommandEncoder) -> Option<usize> {
+    pub fn encode(&mut self, encoder: &mut wgpu::CommandEncoder, renderer: &igor_renderer::PointRenderer) -> Option<usize> {
         let i = self.next;
         if self.slots[i].result.is_some() {
             return None;
@@ -102,6 +104,9 @@ impl Readback {
         if let Some((queries, storage)) = &self.queries {
             encoder.resolve_query_set(queries, 0..TIMES, storage, 0);
             encoder.copy_buffer_to_buffer(storage, 0, output, 0, TICKS_BYTES);
+        }
+        if renderer.native_cylinders() {
+            renderer.copy_camera_counters(encoder, output, TICKS_BYTES);
         }
         self.next = (self.next + 1) % COUNT;
         Some(i)
@@ -144,6 +149,11 @@ impl Readback {
                         composite: ms(1, 2),
                     });
                 }
+                if sample.native {
+                    let at = TICKS_BYTES as usize;
+                    sample.blocks = u32::from_ne_bytes(data[at..at+4].try_into().unwrap()) as u64;
+                    sample.points = u32::from_ne_bytes(data[at+4..at+8].try_into().unwrap()) as u64;
+                }
                 latest = Some(*sample);
                 drop(data);
             }
@@ -154,6 +164,6 @@ impl Readback {
     }
 
     pub fn bytes(&self) -> u64 {
-        COUNT as u64 * (TICKS_BYTES) + u64::from(self.queries.is_some()) * TICKS_BYTES
+        COUNT as u64 * SLOT_BYTES + u64::from(self.queries.is_some()) * TICKS_BYTES
     }
 }

@@ -161,6 +161,9 @@ pub(crate) fn source(
     if area <= 0.0 || count == 0 {
         return Err("empty cylinder point source".into());
     }
+    if crate::env("IGOR_DNA_NATIVE", 0u32) != 0 {
+        return Ok(native_source(domains, recipes, area));
+    }
     // PROC4 uses Morton ordering so adjacent domains share blocks.
     domains.sort_unstable_by_key(|domain| {
         let q = (((domain.lo + domain.hi) * 0.5) * 4.0)
@@ -231,4 +234,41 @@ pub(crate) fn source(
         recipes,
         cylinders: true,
     })
+}
+
+// One compatibility binding, one record per analytic domain. No virtual
+// sampling ranges or density-dependent pages and no stored sample positions.
+fn native_source(domains: Vec<Domain>, recipes: Vec<u32>, area: f64) -> Source {
+    let count = domains.len();
+    let mut page = Page::empty(0);
+    page.points.push(0); // dummy binding, never read by native sampling
+    page.blocks = domains.into_iter().map(|d| Block {
+        lo: d.lo.to_array(), hi: d.hi.to_array(), start: d.offset, count: 1,
+    }).collect();
+    Source::Memory {
+        spacing: (area / count as f64).sqrt() as f32,
+        counts: vec![count], pages: vec![page], recipes, cylinders: true,
+    }
+}
+
+#[cfg(test)]
+mod native_tests {
+    use super::*;
+    #[test]
+    fn native_domain_table_has_no_sample_ranges_or_lod_copies() {
+        let d = Domain { offset: 256, area: 1.0, lo: Vec3::ZERO, hi: Vec3::ONE };
+        let source = native_source(vec![d], vec![0; 280], 1.0);
+        let mut uploads = 0;
+        let (_, counts) = source.upload(|level, words, bounds, _| {
+            uploads += 1;
+            assert_eq!(level, 0);
+            assert_eq!(words, &[0]);
+            assert_eq!(bounds.len(), 1);
+            assert_eq!(bounds[0].start, 256);
+            assert_eq!(bounds[0].count, 1);
+            Ok(())
+        }).unwrap();
+        assert_eq!(uploads, 1);
+        assert_eq!(counts, vec![1]);
+    }
 }

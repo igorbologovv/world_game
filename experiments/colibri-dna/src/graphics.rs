@@ -323,6 +323,7 @@ impl Graphics {
         let work = forest.renderer.work();
         let sample = Sample {
             mode: settings.mode,
+            native: forest.renderer.native_cylinders(),
             count: settings.count,
             cpu_ms: started.elapsed().as_secs_f64() * 1000.0,
             setup_ms: self.setup_ms,
@@ -396,7 +397,7 @@ impl Graphics {
             });
             overlay.draw(&mut pass);
         }
-        let slot = self.readback.encode(&mut encoder);
+        let slot = self.readback.encode(&mut encoder, &forest.renderer);
         self.queue.submit([encoder.finish()]);
         if let Some(i) = slot {
             self.readback.map(i, sample);

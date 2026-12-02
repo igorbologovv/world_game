@@ -373,11 +373,22 @@ fn shadow_paint(@builtin(workgroup_id) g:vec3<u32>,@builtin(local_invocation_ind
  }
  workgroupBarrier();
  if active_block==0u{return;}
- if p.lighting.w>0.5{load_recipe_segments(local_block,lane);workgroupBarrier();}
- let n=local_block.count&0x7fffffffu;
+ if p.lighting.w>0.5&&!NATIVE_CYLINDERS{load_recipe_segments(local_block,lane);workgroupBarrier();}
+ var n=local_block.count&0x7fffffffu;
+ var grid=vec2<u32>(1u);
+ if NATIVE_CYLINDERS{
+  grid=native_grid_dims(native_lengths(local_block.start)*job.origin_scale.w,
+                        f32(SHADOW_RES)/sun_region(job.band).w,0.85);
+  n=grid.x*grid.y;
+ }
  let early_z=p.viewport.w>0.5&&p.lighting.w>2.5;
  for(var j=lane;j<n;j+=128u){
-  let sample_point=local_sample(local_block,j,!early_z,0u);if !sample_point.valid{continue;}let pt=sample_point.word;
+  var sample_point:LocalSample;
+  if NATIVE_CYLINDERS{
+   let uv=native_grid_uv(j,grid,vec2<f32>(0.0),vec2<f32>(1.0));
+   sample_point=cylinder_at(local_block.start,uv.x,uv.y,!early_z,false);
+  }else{sample_point=local_sample(local_block,j,!early_z,0u);}
+  if !sample_point.valid{continue;}let pt=sample_point.word;
   let rest=world_point(sample_point.pos,job);
   let world=deform_wind(rest,pt,job);
   var s:vec3<f32>;

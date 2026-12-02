@@ -158,6 +158,7 @@ impl Demo {
         let cpu = self
             .sample
             .filter(|t| t.mode == s.mode && t.count == s.count);
+        let native = cpu.is_some_and(|sample| sample.native);
         let times = cpu.and_then(|sample| sample.gpu);
         let ms = |value: Option<f64>| value.map_or_else(|| "--".into(), |v| format!("{v:.2}"));
         let val = |value: Option<u64>| value.map_or_else(|| "--".into(), |v| v.to_string());
@@ -165,7 +166,7 @@ impl Demo {
             .mode_bytes()
             .map_or_else(|| "--".into(), |bytes| format!("{:.1}", mib(bytes)));
         vec![
-            format!("COLIBRI / {} source / {} trees", s.mode.label(), s.count),
+            format!("COLIBRI / {} source / {} trees", if native { "DNA native" } else { s.mode.label() }, s.count),
             format!(
                 "{:5.1} FPS  {:5.2} ms  CPU prep {} ms",
                 1000.0 / self.average_frame_ms,
@@ -178,14 +179,16 @@ impl Demo {
                 ms(times.map(|t| t.composite))
             ),
             format!(
-                "Visible trees {}   selected blocks {}",
+                "Visible trees {}   {} {}",
                 val(cpu.map(|t| t.visible_trees as u64)),
+                if native { "visible domains" } else { "selected blocks" },
                 val(cpu.map(|t| t.blocks))
             ),
             format!(
-                "Selected samples {}   budget {}",
+                "{} {}   {}",
+                if native { "GPU generated sites" } else { "Selected samples" },
                 val(cpu.map(|t| t.points)),
-                s.point_budget()
+                if native { "adaptive (uncapped)".to_owned() } else { format!("budget {}",s.point_budget()) }
             ),
             format!(
                 "GPU {} MiB   descriptors {} KiB",

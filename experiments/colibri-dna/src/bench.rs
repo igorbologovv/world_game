@@ -65,6 +65,9 @@ fn capture(graphics: &Graphics, target: &wgpu::Texture, size: [u32; 2], path: &P
 }
 
 pub(crate) fn run(options: Options) -> Result<()> {
+    if std::env::var("IGOR_DNA_NATIVE").as_deref()==Ok("1") {
+        return Err(failure("native DNA uses adaptive counts; use interactive mode, or unset IGOR_DNA_NATIVE for matched-count benchmarks"));
+    }
     let descriptor = wgpu::InstanceDescriptor {
         backends: wgpu::Backends::VULKAN,
         ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
