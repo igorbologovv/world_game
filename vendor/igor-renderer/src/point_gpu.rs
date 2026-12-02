@@ -778,6 +778,20 @@ impl PointRenderer{
     }
    }
   }
+  // Reuse scratch after the compact hierarchy, bounded to 2 MiB.
+  // Jobs which do not fit retain the reference grid recomputation path.
+  if self.compact&&env("IGOR_DNA_FAST",0u32)!=0&&env("IGOR_DNA_FAIR_BUDGET",1u32)!=0{
+   const GRID_WORDS:u32=2*1024*1024/4;
+   for b in &batches{
+    for j in &mut jobs[b.start as usize..(b.start+b.len) as usize]{
+     let words=j.n.saturating_mul(if b.band>=2{1}else{129});
+     j._pad1=u32::MAX;
+     if words<=GRID_WORDS.saturating_sub(mark_count){
+      j._pad1=mark_count;mark_count+=words;
+     }
+    }
+   }
+  }
   let mark_bytes=u64::from(mark_count)*4;
   work.merge_ms=merge_start.elapsed().as_secs_f32()*1000.0;
   work.plan_ms=plan_start.elapsed().as_secs_f32()*1000.0;
@@ -868,7 +882,7 @@ impl PointRenderer{
    });
   };
   if let Some(keys)=&target.fused_keys{encoder.clear_buffer(keys,0,None);}
-  if mark_bytes>0{
+  if mark_bytes>0&&!self.compact{
    let normal_bytes=if self.stable_normals{u64::from(w+2*self.radius)*u64::from(h+2*self.radius)*4}else{0};
    encoder.clear_buffer(&target.pixels,pixel_bytes(w,h,self.radius)+normal_bytes,Some(mark_bytes));
   }

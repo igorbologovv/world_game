@@ -255,3 +255,26 @@ instance ID. The native geometry, sample density and host compositor
 are otherwise retained. Not enabled for PROC4 or straight inverse.
 Set IGOR_DNA_COMPACT=0 to restore the prior pipeline including shadows.
 No compilation or GPU validation has been performed.
+
+### Fast compact DNA (opt-in)
+
+```bash
+IGOR_DNA_NATIVE=1 IGOR_DNA_COMPACT=1 IGOR_DNA_FAST=1 IGOR_DNA_FORKS=1 IGOR_DNA_BAKED_FORKS=1 IGOR_DNA_FAIR_BUDGET=1 IGOR_DNA_PIXEL_STEP=0.8 CARGO_TARGET_DIR=target/colibri-dna cargo run --release --locked --manifest-path experiments/colibri-dna/Cargo.toml
+```
+
+* Precompute power-basis center and radius coefficients (48 bytes per
+  domain, including unused zero records). Ring and camera probes evaluate
+  them with Horner. Normalized quaternion frame and fork solver unchanged.
+* Restrict angular sampling with a differential-based facing interval
+  and silhouette slack. Fail open on linked rings, masked/moving surfaces,
+  interior camera and near-plane intersections.
+* Walk retained angular sites with a complex rotation recurrence,
+  re-anchored every 16 lane steps. Small near grids and other primitives
+  keep the original sampling path.
+* Cache demanded grids and split dimensions in existing scratch
+  (up to 2 MiB, fallback per job). Keep coarse Hi-Z and patch bounds,
+  avoid the second set of projected probes. No stored points.
+
+The overlay reports reserved lattice sites, not actual angular evaluations.
+The freed angular budget is not redistributed yet. Set IGOR_DNA_FAST=0
+for the previous compact path. No GPU validation or benchmarks performed.
