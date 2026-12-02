@@ -163,8 +163,8 @@ fn fork_surface(d:u32,own:TubeCurve,t:f32,pos:vec3<f32>,normal:vec3<f32>)->ForkS
   x=source+shift;
  }
  // Multiple adjacent forks must still respect the expanded domain bound.
- let move=x-pos;let l=length(move);
- if l>own.margin{x=pos+move*(own.margin/l);}
+ let displacement=x-pos;let l=length(displacement);
+ if l>own.margin{x=pos+displacement*(own.margin/l);}
  return ForkSurface(x,n,true);
 }
 fn cylinder_sample(d: u32, id: u32, check_mask: bool) -> LocalSample {
