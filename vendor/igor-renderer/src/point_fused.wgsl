@@ -82,12 +82,22 @@ fn fused_write(s:LocalSample,job:Job,hit:FusedProjection){
 }
 fn native_prepare_ring(d:u32,t:f32,at:u32,surface:NativeSurface,view:NativeCamera,job:Job)->NativeRing{
  var r=native_ring(d,t,at,surface);
- if NATIVE_SURFACE&&r.linked==0u&&native_rigid(job){
+ if NATIVE_SURFACE&&native_rigid(job){
+  // A baked identity cell uses the base surface even inside a fork ring.
+  // Align its eight angular bits with the low bit of each nibble.
+  var mask=0xffffffffu;
+  if r.linked!=0u{
+   let table=palette[253u];
+   if table==0u{return r;}
+   let row=table+3u*((d-256u)/24u);
+   mask=(palette[row+2u]>>min(u32(t*4.0),3u))&0x11111111u;
+   if mask==0u{return r;}
+  }
   let q=native_camera_coefficients(view,r.center,r.radius.x,mat2x3<f32>(r.ex,r.ey));
   r.screen_center=q[0];
   r.screen_x=q[1];
   r.screen_y=q[2];
-  r.screen_valid=1u;
+  r.screen_mask=mask;
  }
  return r;
 }
@@ -98,7 +108,7 @@ fn native_paint_ring_site(d:u32,r:NativeRing,f:f32,job:Job){
 fn native_paint_ring_radial(d:u32,r:NativeRing,f:f32,cs:vec2<f32>,job:Job){
  // The projected function yields (x*z,y*z,z) directly. Perspective
  // division, visibility and winner reduction are still necessary.
- if NATIVE_SURFACE&&r.screen_valid!=0u{
+ if NATIVE_SURFACE&&(r.screen_mask==0xffffffffu||(r.screen_mask&(1u<<(4u*min(u32(f*8.0),7u))))!=0u){
   let q=r.screen_center+r.screen_x*cs.x+r.screen_y*cs.y;
   if q.z<=p.eye_near.w{return;}
   let xy=p.screen.xy*0.5+p.atmosphere.zw+f32(p.flags.z)+q.xy/q.z;
@@ -143,10 +153,13 @@ fn native_paint_ring_radial(d:u32,r:NativeRing,f:f32,cs:vec2<f32>,job:Job){
    d|(oct_encode(joined.normal)<<16u),vec2<f32>(r.t,f)),job);
 }
 fn native_domain_visible(b:Block,job:Job)->bool{
- if !visible(b){return false;}
  if hierarchy_on()&&atomicLoad(&pixels[marks_base()+job._pad1])==0u{return false;}
- if p.up.w>0.5&&p.flags.y!=0u&&covered(b){return false;}
- return true;
+ // A nonempty cached grid already passed this frame's frustum test.
+ let occlusion=p.up.w>0.5&&p.flags.y!=0u;
+ if native_grid_cached(job)&&!occlusion{return true;}
+ let swept=native_swept(b,job);
+ if !native_grid_cached(job)&&!visible(swept){return false;}
+ return !occlusion||!covered(swept);
 }
 // Measure potentially visible patch demand before painting. Native-only
 // statistics slots 2 and 3 hold total desired sites and positive patch count.
@@ -180,12 +193,18 @@ fn native_measure_patch(b:Block,job:Job,uv0:vec2<f32>,uv1:vec2<f32>)->vec2<u32>{
 }
 @compute @workgroup_size(128)
 fn fused_native_demand(@builtin(workgroup_id) g:vec3<u32>,@builtin(local_invocation_index) lane:u32){
+ let job=jobs[p.flags.x+g.y];
  if lane==0u{
   atomicStore(&native_demand_sites,0u);
   atomicStore(&native_demand_patches,0u);
+  if job.band<2u&&g.x<job.n{
+   local_block=blocks[job_block_index(job,g.x)];
+   native_parts=vec2<u32>(0u);
+   if visible(native_swept(local_block,job)){native_parts=native_split(local_block,job);}
+   if native_grid_cached(job){atomicStore(&pixels[native_grid_address(job,g.x)],native_grid_pack(native_parts));}
+  }
  }
  workgroupBarrier();
- let job=jobs[p.flags.x+g.y];
  if job.band>=2u{
   let i=g.x*128u+lane;
   if i<job.n{
@@ -195,18 +214,12 @@ fn fused_native_demand(@builtin(workgroup_id) g:vec3<u32>,@builtin(local_invocat
    if native_grid_cached(job){atomicStore(&pixels[native_grid_address(job,i)],native_grid_pack(grid));}
   }
  }else if g.x<job.n{
-  let b=blocks[job_block_index(job,g.x)];
-  if visible(native_swept(b,job)){
-   let parts=native_split(b,job);
-   if lane==0u&&native_grid_cached(job){atomicStore(&pixels[native_grid_address(job,g.x)],native_grid_pack(parts));}
-   for(var i=lane;i<parts.x*parts.y;i+=128u){
-    let a=i%parts.x;let j=i/parts.x;
-    let grid=native_measure_patch(b,job,vec2<f32>(f32(a),f32(j))/vec2<f32>(parts),
-      vec2<f32>(f32(a+1u),f32(j+1u))/vec2<f32>(parts));
-    if native_grid_cached(job){atomicStore(&pixels[native_grid_address(job,g.x)+1u+i],native_grid_pack(grid));}
-   }
-  }else if lane==0u&&native_grid_cached(job){
-   atomicStore(&pixels[native_grid_address(job,g.x)],0u);
+  let parts=native_parts;
+  for(var i=lane;i<parts.x*parts.y;i+=128u){
+   let a=i%parts.x;let j=i/parts.x;
+   let grid=native_measure_patch(local_block,job,vec2<f32>(f32(a),f32(j))/vec2<f32>(parts),
+     vec2<f32>(f32(a+1u),f32(j+1u))/vec2<f32>(parts));
+   if native_grid_cached(job){atomicStore(&pixels[native_grid_address(job,g.x)+1u+i],native_grid_pack(grid));}
   }
  }
  workgroupBarrier();
@@ -354,12 +367,15 @@ fn native_paint_tube_grid(d:u32,grid:vec2<u32>,uv0:vec2<f32>,uv1:vec2<f32>,lane:
 }
 fn native_near_paint(g:vec3<u32>,lane:u32,job:Job){
  if lane==0u{
-  local_block=blocks[job_block_index(job,g.x)];
-  active_block=select(0u,1u,native_domain_visible(native_swept(local_block,job),job));
+  let cached=native_grid_cached(job);
+  if cached{native_parts=native_grid_unpack(atomicLoad(&pixels[native_grid_address(job,g.x)]));}
+  active_block=0u;
+  if !cached||native_parts.x!=0u{
+   local_block=blocks[job_block_index(job,g.x)];
+   active_block=u32(native_domain_visible(local_block,job));
+  }
   if active_block!=0u{
-   if native_grid_cached(job){
-     native_parts=native_grid_unpack(atomicLoad(&pixels[native_grid_address(job,g.x)]));
-    }else{native_parts=native_split(local_block,job);}
+   if !cached{native_parts=native_split(local_block,job);}
    native_kind=palette[local_block.start+12u];
    atomicAdd(&pixels[counter_base()],1u);
   }
@@ -415,13 +431,17 @@ fn fused_native_far(@builtin(workgroup_id) g:vec3<u32>,@builtin(local_invocation
  let job=jobs[p.flags.x+g.y];
  let i=g.x*128u+lane;
  if i>=job.n{return;}
- let b=blocks[job_block_index(job,i)];
- if !native_domain_visible(native_swept(b,job),job){return;}
- let uv0=vec2<f32>(0.0);let uv1=vec2<f32>(1.0);
  if atomicLoad(&pixels[counter_base()+1u])>=u32(p.screen.w){return;}
+ let cached=native_grid_cached(job);
  var requested=vec2<u32>(0u);
- if native_grid_cached(job){requested=native_grid_unpack(atomicLoad(&pixels[native_grid_address(job,i)]));}
- else{requested=native_camera_grid(b,job,uv0,uv1,true);}
+ if cached{
+  requested=native_grid_unpack(atomicLoad(&pixels[native_grid_address(job,i)]));
+  if requested.x==0u{return;}
+ }
+ let b=blocks[job_block_index(job,i)];
+ if !native_domain_visible(b,job){return;}
+ let uv0=vec2<f32>(0.0);let uv1=vec2<f32>(1.0);
+ if !cached{requested=native_camera_grid(b,job,uv0,uv1,true);}
  let grid=native_reserve_grid(requested);
  if grid.x==0u||grid.y==0u{return;}
  atomicAdd(&pixels[counter_base()],1u);

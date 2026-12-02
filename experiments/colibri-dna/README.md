@@ -226,8 +226,7 @@ IGOR_DNA_NATIVE=1 IGOR_DNA_COMPACT=1 IGOR_DNA_FAST=1 IGOR_DNA_FORKS=1 IGOR_DNA_B
 ```
 
 * Precompute power-basis center and radius coefficients (48 bytes per
-  domain, including unused zero records). Ring and camera probes evaluate
-  them with Horner. Normalized quaternion frame and fork solver unchanged.
+  spline span). Ring and camera probes evaluate them with Horner.
 * Restrict angular sampling with a differential-based facing interval
   and silhouette slack. Fail open on linked rings, masked/moving surfaces,
   interior camera and near-plane intersections.
@@ -268,4 +267,12 @@ view transform to the ring coefficients and projects the angular samples
 from those camera-space coefficients. The length bounds add 8 bytes per
 domain. Angular velocity uses the existing frame coefficient padding.
 
-Temporal motion periodically regenerates geometry.
+The model stores power coefficients only for spline spans and orientation
+coefficients only for accepted frames. Each span addresses its records
+through the cylinder descriptor. The CPU fork baker and live GPU fallback
+locate the adjoining ring plane with bounded, bracketed interpolation. They
+project the smooth union of its tangent planes along their bisector, with
+the existing displacement and trim limits.
+
+The compact path builds Hi-Z between occupied depth bands. Temporal saves
+a full frame to history on its first moving reuse.

@@ -80,20 +80,37 @@ fn tube_radius_bound(c:TubeCurve)->f32{
 // then use its tapered circular cross section as a signed-distance proxy.
 // End planes limit the field to the span; they are not rendered as geometry.
 struct ForkDistance { value:f32, normal:vec3<f32>, t:f32, cap:bool }
+fn fork_plane(curve:Cubic,q0:vec4<f32>,dq:vec4<f32>,pos:vec3<f32>,t:f32)->f32{
+ let q=q0+dq*(t*t*(3.0-2.0*t));
+ let axis=vec3<f32>(2.0*(q.x*q.z+q.w*q.y),2.0*(q.y*q.z-q.w*q.x),
+                    dot(q,q)-2.0*(q.x*q.x+q.y*q.y));
+ return dot(pos-cubic_value(curve,t),axis);
+}
+// Keep the CPU fork baker and live evaluator on the same bounded bracket.
+fn fork_parameter(c:TubeCurve,curve:Cubic,pos:vec3<f32>,seed:f32)->f32{
+ let dq=select(c.q1,-c.q1,dot(c.q0,c.q1)<0.0)-c.q0;
+ let tolerance=1e-6*max(c.span,1e-4);
+ var a=seed;
+ var fa=fork_plane(curve,c.q0,dq,pos,a);
+ if abs(fa)<=tolerance{return a;}
+ var b=select(0.0,1.0,fa>0.0);
+ var fb=fork_plane(curve,c.q0,dq,pos,b);
+ if (fa>0.0)==(fb>0.0)||abs(fb)<=tolerance{return b;}
+ for(var i=0u;i<12u;i++){
+  let t=mix(a,b,fa/(fa-fb));
+  let h=fork_plane(curve,c.q0,dq,pos,t);
+  if abs(h)<=tolerance||abs(b-a)<=1e-6{return t;}
+  if (h>0.0)!=(fb>0.0){a=b;fa=fb;}else{fa*=0.5;}
+  b=t;fb=h;
+ }
+ return mix(a,b,fa/(fa-fb));
+}
 fn fork_distance(c:TubeCurve,pos:vec3<f32>,seed:f32)->ForkDistance{
  let curve=tube_center(c);
  // Chord projection supplies a second seed for long, almost straight spans.
  let chord=c.b.xyz-c.a.xyz;
  let guess=clamp(dot(pos-c.a.xyz,chord)/max(dot(chord,chord),1e-12),0.0,1.0);
- var t=mix(seed,guess,0.75);
- for(var i=0u;i<3u;i++){
-  let frame=tube_frame(c,t);
-  let axis=rotate_point(vec3<f32>(0.0,0.0,1.0),frame.q);
-  let delta=pos-cubic_value(curve,t);
-  let h=dot(delta,axis);
-  let dh=dot(delta,cross(frame.omega,axis))-dot(cubic_derivative(curve,t),axis);
-  if abs(dh)>1e-7 {t=clamp(t-clamp(h/dh,-0.35,0.35),0.0,1.0);}
- }
+ let t=fork_parameter(c,curve,pos,mix(seed,guess,0.75));
  let frame=tube_frame(c,t);
  let axis=rotate_point(vec3<f32>(0.0,0.0,1.0),frame.q);
  let delta=pos-cubic_value(curve,t);
@@ -134,8 +151,7 @@ fn fork_ring_near(d:u32,center:vec3<f32>,radius:f32,margin:f32)->bool{
  return false;
 }
 // Project the two exposed source patches onto the same local smooth-min
-// envelope. Interior source samples are discarded. The short Newton solve
-// uses tangent-plane distances: no ray marching, triangles or point buffer.
+// envelope. Interior source samples are discarded.
 fn fork_surface(d:u32,own:TubeCurve,t:f32,pos:vec3<f32>,normal:vec3<f32>)->ForkSurface{
  let table=palette[254u];
  if table==0u || own.margin<=0.0 {return ForkSurface(pos,normal,true);}
@@ -159,26 +175,15 @@ fn fork_surface(d:u32,own:TubeCurve,t:f32,pos:vec3<f32>,normal:vec3<f32>)->ForkS
    return ForkSurface(x,n,false);
   }
   if hit.cap || k<1e-7 || hit.value>=k {continue;}
-  let source=x;
-  let source_n=n;
-  // Both source patches evaluate the same polynomial smooth union of
-  // their local tangent planes; discard deep overlap instead of making
-  // a hidden wall. Limit the displacement to the declared bound.
-  var shift=vec3<f32>(0.0);
-  for(var it=0u;it<2u;it++){
-   let a=dot(shift,source_n);
-   let b=hit.value+dot(shift,hit.normal);
-   let h=clamp(0.5+0.5*(b-a)/k,0.0,1.0);
-   let field=mix(b,a,h)-k*h*(1.0-h);
-   let grad=mix(hit.normal,source_n,h);
-   let g2=dot(grad,grad);
-   if g2<0.04 {break;}
-   shift-=grad*(field/g2);
-   let l=length(shift);
-   if l>k {shift*=k/l;}
-   n=normalize(grad);
-  }
-  x=source+shift;
+  let h=clamp(0.5+0.5*hit.value/k,0.0,1.0);
+  let grad=mix(hit.normal,n,h);
+  if dot(grad,grad)<0.04{continue;}
+  // Equal increments of both plane distances preserve h along the bisector.
+  let bisector=n+hit.normal;
+  let rise=k*(1.0-h)*(1.0-h);
+  let norm2=max(dot(bisector,bisector),1e-12);
+  x+=bisector*min(2.0*rise/norm2,k*inverseSqrt(norm2));
+  n=normalize(grad);
  }
  // Multiple adjacent forks must still respect the expanded domain bound.
  let displacement=x-pos;let l=length(displacement);
@@ -302,7 +307,7 @@ struct TubePower {
  a:vec4<f32>, b:vec4<f32>, c:vec4<f32>, d:vec4<f32>, end_radius:f32,
 }
 fn native_power(d:u32)->TubePower{
- let at=palette[252u]+12u*((d-256u)/24u);
+ let at=palette[d+20u];
  return TubePower(cylinder_end(d),cylinder_end(at),cylinder_end(at+4u),cylinder_end(at+8u),
                   bitcast<f32>(palette[d+7u]));
 }
@@ -318,9 +323,8 @@ struct TubeBasis {
  y0:vec4<f32>, y1:vec4<f32>, y2:vec4<f32>,
 }
 fn native_surface_at(d:u32)->u32{
- if !NATIVE_SURFACE||palette[251u]==0u{return 0u;}
- let at=palette[251u]+24u*((d-256u)/24u);
- return select(0u,at,bitcast<f32>(palette[at+3u])>0.0);
+ if !NATIVE_SURFACE{return 0u;}
+ return palette[d+23u];
 }
 fn native_basis(at:u32)->TubeBasis{
  return TubeBasis(cylinder_end(at),cylinder_end(at+4u),cylinder_end(at+8u),
@@ -341,7 +345,7 @@ fn native_surface(d:u32,at:u32)->NativeSurface{
 }
 struct NativePolynomial { value:vec4<f32>, derivative:vec4<f32> }
 fn native_polynomial(c:TubeCurve,d:u32,t:f32)->NativePolynomial{
- if (NATIVE_FAST||NATIVE_SURFACE)&&palette[252u]!=0u{
+ if (NATIVE_FAST||NATIVE_SURFACE)&&palette[d+20u]!=0u{
   let power=native_power(d);
   return NativePolynomial(native_value(power,t),native_derivative(power,t));
  }
@@ -354,7 +358,7 @@ struct NativeRing {
  omega:vec3<f32>, radius:vec2<f32>, t:f32, linked:u32,
  dx:vec3<f32>, dy:vec3<f32>,
  // Homogeneous camera-space coefficients, filled once per ring.
- screen_center:vec3<f32>, screen_x:vec3<f32>, screen_y:vec3<f32>, screen_valid:u32,
+ screen_center:vec3<f32>, screen_x:vec3<f32>, screen_y:vec3<f32>, screen_mask:u32,
 }
 fn native_ring_frame(c:TubeCurve,t:f32,poly:NativePolynomial,linked:bool)->NativeRing{
  let frame=tube_frame(c,t);
@@ -486,6 +490,8 @@ fn native_patch_bounds(b:Block,uv0:vec2<f32>,uv1:vec2<f32>)->Block{
  let d=b.start;
  let kind=palette[d+12u];
  if kind==4u{
+  // Import already bounded the complete Bezier hull, taper and fork margin.
+  if all(uv0==vec2<f32>(0.0))&&all(uv1==vec2<f32>(1.0)){return b;}
   let at=native_surface_at(d);
   var curve:TubeCurve;
   var center_bound:mat2x3<f32>;

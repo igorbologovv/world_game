@@ -9,10 +9,10 @@ fn compact_oct(code:u32)->vec3<f32>{
  if n.z<0.0{n=vec3<f32>((1.0-abs(n.yx))*compact_sign(n.xy),n.z);}
  return normalize(n);
 }
-fn compact_key(q:vec2<i32>)->u64{
+fn compact_index(q:vec2<i32>)->u32{
  let size=vec2<i32>(p.screen.xy);
- if any(q<vec2<i32>(0))||any(q>=size){return u64(0u);}
- return winners[u32(q.x)+u32(q.y)*u32(size.x)];
+ if any(q<vec2<i32>(0))||any(q>=size){return 0xffffffffu;}
+ return u32(q.x)+u32(q.y)*u32(size.x);
 }
 fn compact_ambient(q:vec2<i32>,z:f32)->f32{
  if p.lighting.y<0.5{return 1.0;}
@@ -20,18 +20,22 @@ fn compact_ambient(q:vec2<i32>,z:f32)->f32{
  let dirs=array<vec2<i32>,8>(vec2<i32>(1,0),vec2<i32>(-1,0),vec2<i32>(0,1),vec2<i32>(0,-1),vec2<i32>(1,1),vec2<i32>(-1,1),vec2<i32>(1,-1),vec2<i32>(-1,-1));
  var occ=0.0;let bias=0.025+z/p.screen.z;
  for(var i=0u;i<8u;i++){
-  let key=compact_key(q+dirs[i]*radius);
-  if key==u64(0u){continue;}
-  let dz=z-bitcast<f32>(~u32(key>>32u));
+  let at=compact_index(q+dirs[i]*radius);
+  if at==0xffffffffu{continue;}
+  let depth=winners[at].y;
+  if depth==0u{continue;}
+  let dz=z-bitcast<f32>(~depth);
   occ+=smoothstep(bias,bias+0.10,dz)*(1.0-smoothstep(0.65,1.8,dz));
  }
  return 1.0-0.50*occ/8.0;
 }
 fn compact_pixel(q:vec2<i32>)->CompactPixel{
- let key=compact_key(q);
- if key==u64(0u){return CompactPixel(vec4<f32>(0.0),0.0);}
- let z=bitcast<f32>(~u32(key>>32u));
- let data=u32(key);
+ let at=compact_index(q);
+ if at==0xffffffffu{return CompactPixel(vec4<f32>(0.0),0.0);}
+ let key=winners[at];
+ if key.y==0u{return CompactPixel(vec4<f32>(0.0),0.0);}
+ let z=bitcast<f32>(~key.y);
+ let data=key.x;
  var rgb=vec3<f32>(f32(data&31u)/31.0,f32((data>>5u)&63u)/63.0,f32((data>>11u)&31u)/31.0);
  if p.lighting.x>0.5{
   let n=compact_oct(data>>16u);

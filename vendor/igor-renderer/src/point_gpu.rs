@@ -281,7 +281,7 @@ fn composite_source(compact:bool)->String{
  if !compact{return COMPOSITE.to_owned();}
  COMPOSITE.replace(
  "@group(0) @binding(0) var rgb:texture_2d<f32>;\n@group(0) @binding(1) var depth:texture_2d<f32>;",
- "@group(0) @binding(0) var<storage,read> winners:array<u64>;")
+ "@group(0) @binding(0) var<storage,read> winners:array<vec2<u32>>;")
  .replace("let c=textureLoad(rgb,q,0);\n let z=textureLoad(depth,q,0).x;",
  "let hit=compact_pixel(q);\n let c=hit.color;\n let z=hit.depth;")
  + include_str!("point_dna_present.wgsl")
@@ -609,10 +609,10 @@ impl PointRenderer{
     let visible=center.dot(cam.forward)+expanded.dot(cam.forward.abs())>near_plane&&planes.iter().all(|p|center.dot(*p)+expanded.dot(p.abs())>=0.0);
     let shadow_candidate=shadow_on&&(0..2).any(|k|{let delta=center-centers[k];delta.dot(sun_r).abs()<=spans[k]*0.5+expanded.dot(sun_r.abs())&&delta.dot(sun_u).abs()<=spans[k]*0.5+expanded.dot(sun_u.abs())});
     if !visible&&!shadow_candidate{continue;}
-    let phase_pos=world_anchor+world_rot*DVec3::from(((tree.bounds.lo+tree.bounds.hi)*0.5).to_array().map(f64::from));
-    let along=(phase_pos.dot(DVec3::new(0.73,0.17,0.66))*0.075).rem_euclid(std::f64::consts::TAU) as f32;
-    let across=(phase_pos.dot(DVec3::new(-0.6,0.0,0.8))*0.13).rem_euclid(std::f64::consts::TAU) as f32;
     let motion=if wind_on&&near<160.0{
+     let phase_pos=world_anchor+world_rot*DVec3::from(((tree.bounds.lo+tree.bounds.hi)*0.5).to_array().map(f64::from));
+     let along=(phase_pos.dot(DVec3::new(0.73,0.17,0.66))*0.075).rem_euclid(std::f64::consts::TAU) as f32;
+     let across=(phase_pos.dot(DVec3::new(-0.6,0.0,0.8))*0.13).rem_euclid(std::f64::consts::TAU) as f32;
      let fade=1.0-((near-80.0)/80.0).clamp(0.0,1.0);
      let leaf_fade=1.0-((near-25.0)/65.0).clamp(0.0,1.0);
      let gust=1.0+gust_strength*(0.5+0.5*(0.55*time-along).sin());
@@ -949,12 +949,14 @@ impl PointRenderer{
    p.screen[3]=if repair==0.0{0.0}else{(native_budget as f32*repair).max(1.0).floor()};
    work.sample_budget=p.screen[3] as u64;
   }
-  if !job_bytes.is_empty(){q.write_buffer(&target.jobs,0,job_bytes);}
-  let mut uniforms=vec![0u8;self.stride as usize*(n+1)];
+  // Static reuse and reprojection-only frames need just the compositor parameters.
+  let geometry=!unchanged && !(moving.is_some() && p.screen[3]==0.0);
+  if geometry && !job_bytes.is_empty(){q.write_buffer(&target.jobs,0,job_bytes);}
+  let mut uniforms=vec![0u8;if geometry{self.stride as usize*(n+1)}else{size_of::<Params>()}];
   uniforms[..size_of::<Params>()].copy_from_slice(bytemuck::bytes_of(&p));
   let has_seed=work.seed_blocks>0;
   let first_depth_band=batches.iter().filter(|b|!b.seed).map(|b|b.band).min();
-  for (i,b) in batches.iter().chain(shadow_batches.iter()).enumerate(){
+  for (i,b) in batches.iter().chain(shadow_batches.iter()).take(if geometry{n}else{0}).enumerate(){
    let mut bparams=p;
    bparams.flags[0]=b.start;
    bparams.forward[3]=b.len as f32;
@@ -971,6 +973,12 @@ impl PointRenderer{
    encoder.clear_buffer(&target.pixels,0,Some(16));
    self.work=work;
    return Ok(stats);
+  }
+  // Winners retain the last full frame until its first moving reuse.
+  if moving.is_some_and(|frame|frame.age==0){
+   if let (Some(keys),Some(t))=(&target.fused_keys,&target.temporal){
+    encoder.copy_buffer_to_buffer(keys,0,&t.history,0,u64::from(w)*u64::from(h)*8);
+   }
   }
   if let Some(keys)=&target.fused_keys{encoder.clear_buffer(keys,0,None);}
   if let (Some(frame),Some(pipe),Some(t))=(moving,self.temporal.as_ref(),target.temporal.as_ref()){
@@ -1027,6 +1035,7 @@ impl PointRenderer{
   }
   let depth_names=["igor_depth_0","igor_depth_1","igor_depth_2","igor_depth_3","igor_depth_4","igor_depth_5","igor_depth_6"];
   let hiz_names=["igor_hiz_0","igor_hiz_1","igor_hiz_2","igor_hiz_3","igor_hiz_4","igor_hiz_5","igor_hiz_6"];
+  let last_band=batches.iter().map(|b|b.band).max();
   for band in 0..if moving.is_some()&&p.screen[3]==0.0{0}else if far_bands{7}else{4}{
    let commands:Vec<_>=batches.iter().enumerate().filter(|(_,b)|!b.seed&&b.band==band).map(|(i,b)|{
     let far=self.native_cylinders&&band>=2;
@@ -1037,7 +1046,7 @@ impl PointRenderer{
     if hierarchy{let c:Vec<_>=commands.iter().map(|&(_,p,s,_,y)|(12,p,s,y.div_ceil(64),1)).collect();stage(encoder,"igor_cull_jobs",&c);}
     stage(encoder,depth_names[band as usize],&commands);
     if self.fused&&!self.compact{stage(encoder,"igor_unpack_depth",&[(14,0,0,pw.div_ceil(8),ph.div_ceil(8))]);}
-    stage(encoder,hiz_names[band as usize],&hiz);
+    if !self.compact||Some(band)!=last_band{stage(encoder,hiz_names[band as usize],&hiz);}
    }
   }
   let commands:Vec<_>=batches.iter().enumerate().map(|(i,b)|(5,b.page,i+1,b.width,b.len)).collect();
@@ -1048,8 +1057,7 @@ impl PointRenderer{
   if temporal_on{
    if let Some(frame)=moving{
     self.temporal_frame=Some(TemporalFrame{last:pose,age:frame.age+1,..frame});
-   }else if let (Some(keys),Some(t))=(&target.fused_keys,&target.temporal){
-    encoder.copy_buffer_to_buffer(keys,0,&t.history,0,u64::from(w)*u64::from(h)*8);
+   }else{
     self.temporal_frame=Some(TemporalFrame{key:pose,last:pose,scene,age:0});
    }
   }else{self.temporal_frame=None;}

@@ -452,17 +452,37 @@ mod baked_forks {
         }
     }
     struct Distance {value:f32,normal:Vec3,t:f32,cap:bool}
+    // Bracket the local ring plane from the authored attachment seed.
+    // Illinois interpolation halves the retained endpoint weight on stalls.
+    fn fork_parameter(seed: f32, span: f32, plane: impl Fn(f32) -> f32) -> f32 {
+        let tolerance = 1e-6 * span.max(1e-4);
+        let mut a = seed;
+        let mut fa = plane(a);
+        if fa.abs() <= tolerance { return a; }
+        let mut b = if fa > 0.0 { 1.0 } else { 0.0 };
+        let mut fb = plane(b);
+        if (fa > 0.0) == (fb > 0.0) || fb.abs() <= tolerance { return b; }
+        for _ in 0..12 {
+            let t = a + (b-a) * (fa / (fa-fb));
+            let h = plane(t);
+            if h.abs() <= tolerance || (b-a).abs() <= 1e-6 { return t; }
+            if (h > 0.0) != (fb > 0.0) { a = b; fa = fb; } else { fa *= 0.5; }
+            b = t;
+            fb = h;
+        }
+        a + (b-a) * (fa / (fa-fb))
+    }
     fn distance(c:Tube,p:Vec3,seed:f32)->Distance {
         let chord=c.b-c.a;
         let guess=((p-c.a).dot(chord)/chord.length_squared().max(1e-12)).clamp(0.0,1.0);
-        let mut t=seed+(guess-seed)*0.75;
-        for _ in 0..3 {
-            let (q,w)=c.frame(t);let axis=rotate(q,Vec3::Z);
-            let delta=p-c.center(t);
-            let h=delta.dot(axis);
-            let dh=delta.dot(w.cross(axis))-c.velocity(t).dot(axis);
-            if dh.abs()>1e-7 {t=(t-(h/dh).clamp(-0.35,0.35)).clamp(0.0,1.0);}
-        }
+        let t = fork_parameter(seed + (guess - seed) * 0.75, c.span, |t| {
+            let q = c.q0 + (c.q1 - c.q0) * smooth(t);
+            // Numerator of the rotated Z axis. Its positive denominator
+            // has no effect on the roots of the ring-plane equation.
+            let axis = Vec3::new(2.0 * (q.x*q.z + q.w*q.y), 2.0 * (q.y*q.z - q.w*q.x),
+                                 q.dot(q) - 2.0 * (q.x*q.x + q.y*q.y));
+            (p - c.center(t)).dot(axis)
+        });
         let (q,w)=c.frame(t);let axis=rotate(q,Vec3::Z);
         let delta=p-c.center(t);let h=delta.dot(axis);
         let radial=delta-axis*h;let l=radial.length();let (r,dr)=c.radius(t);
@@ -491,19 +511,16 @@ mod baked_forks {
                 return Eval{delta:Vec3::ZERO,normal:n,base_normal,valid:false};
             }
             if hit.cap||k<1e-7||hit.value>=k {continue;}
-            let source_n=n;let mut shift=Vec3::ZERO;
-            for _ in 0..2 {
-                let a=shift.dot(source_n);let b=hit.value+shift.dot(hit.normal);
-                let h=(0.5+0.5*(b-a)/k).clamp(0.0,1.0);
-                let field=b+(a-b)*h-k*h*(1.0-h);
-                let grad=hit.normal.lerp(source_n,h);let g2=grad.length_squared();
-                if g2<0.04 {break;}
-                shift-=grad*(field/g2);
-                let l=shift.length();
-                if l>k{shift*=k/l;}
-                n=grad.normalize();
-            }
-            x+=shift;
+            let h = (0.5 + 0.5 * hit.value / k).clamp(0.0, 1.0);
+            let grad = hit.normal.lerp(n, h);
+            if grad.length_squared() < 0.04 { continue; }
+            // Along the bisector both plane distances grow equally. The
+            // blend weight is constant, so a single displacement zeros it.
+            let bisector = n + hit.normal;
+            let rise = k * (1.0-h) * (1.0-h);
+            let norm2 = bisector.length_squared().max(1e-12);
+            x += bisector * (2.0 * rise / norm2).min(k / norm2.sqrt());
+            n = grad.normalize();
         }
         let mut delta=x-p;let l=delta.length();
         if l>own.margin{delta*=own.margin/l;}
@@ -551,7 +568,10 @@ mod baked_forks {
         let mut data=Vec::with_capacity(domains*12);
         for i in 0..domains {
             let at=PALETTE+i*WORDS;
-            if words[at+12]!=4 {data.extend([0u32;12]);continue;}
+            if words[at+12]!=4 {continue;}
+            // Cylinder lighting is derived from the normal. Its descriptor slot
+            // can address the dense power table without extending the header.
+            words[at+20]=(start+data.len()) as u32;
             let c=Tube::read(words,at);
             let da=c.slope[0]*c.span;let db=c.slope[1]*c.span;
             let r2=3.0*(c.r1-c.r0)-2.0*da-db;
@@ -560,7 +580,6 @@ mod baked_forks {
                 data.extend(x.to_array().map(f32::to_bits));
             }
         }
-        words[252]=start as u32;
         eprintln!("Igor DNA power basis: {} bytes",data.len()*4);
         words.extend(data);
     }
@@ -576,7 +595,7 @@ mod baked_forks {
         let mut rejected=0usize;
         for i in 0..domains {
             let at=PALETTE+i*WORDS;
-            if words[at+12]!=4 {data.extend([0u32;24]);continue;}
+            if words[at+12]!=4 {continue;}
             let c=Tube::read(words,at);
             let q=c.q0;let d=c.q1-q;
             let a=q.truncate();let b=d.truncate();
@@ -613,12 +632,12 @@ mod baked_forks {
                     ok=false;break;
                 }
             }
-            if !ok{data.extend([0u32;24]);rejected+=1;continue;}
+            if !ok{rejected+=1;continue;}
+            words[at+23]=(start+data.len()) as u32;
             for k in 0..3{data.extend(x[k].extend(den[k]).to_array().map(f32::to_bits));}
             for k in 0..3{data.extend(y[k].extend(omega_numerator[k]).to_array().map(f32::to_bits));}
             accepted+=1;
         }
-        words[251]=start as u32;
         eprintln!("Igor DNA surface basis: {accepted} exact rational spans, {rejected} reference fallbacks, {} bytes",data.len()*4);
         words.extend(data);
     }
@@ -706,6 +725,36 @@ mod baked_forks {
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn fork_plane_parameter_handles_caps_and_curvature() {
+            for seed in [0.0, 0.3, 0.9, 1.0] {
+                assert_eq!(fork_parameter(seed, 1.0, |t| -0.3-t), 0.0);
+                assert_eq!(fork_parameter(seed, 1.0, |t| 1.3-t), 1.0);
+                for root in [0.001, 0.4, 0.999] {
+                    let t = fork_parameter(seed, 1.0, |t| (root-t)*(1.0+t*t));
+                    assert!((t-root).abs() <= 2e-6);
+                }
+            }
+        }
+        #[test]
+        fn fork_displacement_reaches_the_blended_tangent_planes() {
+            let own = Tube { a:Vec3::ZERO, b:Vec3::Z, r0:1.0, r1:1.0, q0:Vec4::W, q1:Vec4::W,
+                slope:[0.0;2], span:1.0, margin:0.1, c1:Vec3::Z, c2:Vec3::ZERO, c3:Vec3::ZERO };
+            let offset = Vec3::new(1.0, 1.0, 0.0);
+            let other = Tube { a:offset, b:offset+Vec3::Z, ..own };
+            let k = own.margin;
+            let link = Link { other, seed:0.0, child:true, k, center:offset, reach:3.0,
+                lo:Vec3::splat(-3.0), hi:Vec3::splat(3.0) };
+            let (p, normal) = own.base(0.5, 0.0);
+            let hit = distance(other, p, link.seed);
+            let result = evaluate(own, &[link], 0.5, 0.0);
+            let a = result.delta.dot(normal);
+            let b = hit.value + result.delta.dot(hit.normal);
+            let h = (0.5 + 0.5*(b-a)/k).clamp(0.0, 1.0);
+            assert!(result.valid && result.delta.length() <= k);
+            assert!((b + (a-b)*h - k*h*(1.0-h)).abs() < 1e-6);
+            assert!(result.normal.dot(hit.normal.lerp(normal,h).normalize()) > 0.99999);
+        }
         #[test]
         fn packed_coefficients_roundtrip() {
             let n=Vec3::new(0.4,-0.5,0.7).normalize();
