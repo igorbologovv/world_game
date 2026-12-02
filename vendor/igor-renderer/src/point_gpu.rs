@@ -145,7 +145,7 @@ struct TemporalPose{
  projection:[f32;4],size:[u32;2],near:f32,
 }
 #[derive(Clone,Copy)]
-struct TemporalFrame{key:TemporalPose,last:TemporalPose,scene:u64,age:u32,cursor:usize,last_motion:std::time::Instant}
+struct TemporalFrame{key:TemporalPose,last:TemporalPose,scene:u64,age:u32,cursor:usize,last_motion:std::time::Instant,key_time:std::time::Instant}
 struct TemporalPipeline{layout:wgpu::BindGroupLayout,pipe:wgpu::ComputePipeline}
 #[derive(Clone)]
 struct TemporalTargets{history:wgpu::Buffer,uniform:wgpu::Buffer,bind:wgpu::BindGroup}
@@ -855,7 +855,20 @@ impl PointRenderer{
   let recurrent=temporal_on&&env("IGOR_DNA_RECURRENT",0u32)!=0;
   let recurrent_old=self.temporal_frame.filter(|f|recurrent&&f.scene==temporal_scene_id
    &&f.last.size==pose.size&&f.last.projection==pose.projection&&f.last.near==pose.near);
-  let recurrent_move=recurrent_old.is_some_and(|f|f.last!=pose);
+  // A recurrent scatter is lossy: when several samples collide, all but
+  // the depth winner disappear from history. Never use that diminished
+  // image as the sole source of another scatter in anchored mode.
+  let anchored=recurrent&&env("IGOR_DNA_ANCHOR",1u32)!=0;
+  let near_visible=candidates.iter().filter(|t|t.visible).map(|t|t.near).fold(f32::INFINITY,f32::min);
+  let angle=env("IGOR_DNA_ANCHOR_ANGLE",10.0f32).clamp(1.0,45.0).to_radians().cos();
+  let shift_ratio=env("IGOR_DNA_ANCHOR_SHIFT",0.15f32).clamp(0.01,0.5);
+  let shift=(near_visible*shift_ratio).clamp(0.12,4.0) as f64;
+  let min_key_ms=env("IGOR_DNA_ANCHOR_MIN_MS",100u64).min(1000);
+  let refresh_anchor=anchored&&recurrent_old.is_some_and(|f|f.last!=pose
+   &&f.key_time.elapsed().as_millis()>=u128::from(min_key_ms)
+   &&(f.key.eye.distance(pose.eye)>shift||f.key.forward.dot(pose.forward)<angle
+      ||f.key.right.dot(pose.right)<angle||f.key.up.dot(pose.up)<angle));
+  let recurrent_move=!refresh_anchor&&recurrent_old.is_some_and(|f|f.last!=pose);
   let settle_ms=env("IGOR_DNA_SETTLE_MS",120u64).min(2000);
   let recurrent_idle=recurrent_old.is_some_and(|f|f.last==pose&&
    (f.age==0||f.last_motion.elapsed().as_millis()<u128::from(settle_ms)));
@@ -1004,7 +1017,6 @@ impl PointRenderer{
   // Reference mode retains a complete keyframe; recurrent mode advances history.
   let old=self.temporal_frame.filter(|f|temporal_on&&f.scene==temporal_scene_id);
   let unchanged=if recurrent{recurrent_idle}else{old.is_some_and(|f|f.age==0&&f.key==pose)};
-  let near_visible=candidates.iter().filter(|t|t.visible).map(|t|t.near).fold(f32::INFINITY,f32::min);
   let max_delta=(near_visible*0.025).clamp(0.005,0.5) as f64;
   let max_age=env("IGOR_DNA_TEMPORAL_AGE",3u32).min(8);
   let moving=if recurrent{
@@ -1052,7 +1064,7 @@ impl PointRenderer{
   }
   if let Some(keys)=&target.fused_keys{encoder.clear_buffer(keys,0,None);}
   if let (Some(frame),Some(pipe),Some(t))=(moving,self.temporal.as_ref(),target.temporal.as_ref()){
-   let u=temporal_uniform(if recurrent{frame.last}else{frame.key},pose,ref_from_world,frame.age);
+   let u=temporal_uniform(if recurrent&&!anchored{frame.last}else{frame.key},pose,ref_from_world,frame.age);
    q.write_buffer(&t.uniform,0,bytemuck::bytes_of(&u));
    profile(encoder,"igor_temporal_reproject",&mut |encoder|{
     let mut pass=encoder.begin_compute_pass(&wgpu::ComputePassDescriptor{label:Some("Igor DNA temporal reproject"),timestamp_writes:None});
@@ -1129,7 +1141,9 @@ impl PointRenderer{
   drop(stage);
   if temporal_on{
    if let Some(frame)=moving{
-    if recurrent{
+    // Keep the full anchor intact, including samples that lost the
+    // current screen-space depth competition or left the viewport.
+    if recurrent&&!anchored{
      if let (Some(keys),Some(t))=(&target.fused_keys,&target.temporal){
       encoder.copy_buffer_to_buffer(keys,0,&t.history,0,u64::from(w)*u64::from(h)*8);
      }
@@ -1138,7 +1152,7 @@ impl PointRenderer{
      cursor:repair_cursor,last_motion:std::time::Instant::now(),..frame});
    }else if let (Some(keys),Some(t))=(&target.fused_keys,&target.temporal){
     encoder.copy_buffer_to_buffer(keys,0,&t.history,0,u64::from(w)*u64::from(h)*8);
-    self.temporal_frame=Some(TemporalFrame{key:pose,last:pose,scene:temporal_scene_id,age:0,cursor:0,last_motion:std::time::Instant::now()});
+    self.temporal_frame=Some(TemporalFrame{key:pose,last:pose,scene:temporal_scene_id,age:0,cursor:0,last_motion:std::time::Instant::now(),key_time:std::time::Instant::now()});
    }
   }else{self.temporal_frame=None;}
   work.dispatches=dispatches;
