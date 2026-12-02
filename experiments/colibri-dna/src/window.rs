@@ -117,10 +117,28 @@ impl Demo {
                     .iter()
                     .position(|&k| k == key)
                     .unwrap();
-                s.count = COUNTS[i];
+                let requested=COUNTS[i];
+                let native=s.mode==Mode::Dna && std::env::var("IGOR_DNA_NATIVE").as_deref()==Ok("1");
+                let limit=std::env::var("IGOR_DNA_MAX_TREES").ok()
+                    .and_then(|v|v.parse::<usize>().ok()).unwrap_or(100);
+                if native && limit!=0 && requested>limit {
+                    eprintln!("DNA test safety guard: requested {requested} trees, limit {limit}; scene unchanged");
+                    return;
+                }
+                s.count = requested;
                 self.camera = Camera::overview(s.count);
             }
-            Tab => s.mode = s.mode.next(),
+            Tab => {
+                let next=s.mode.next();
+                let limit=std::env::var("IGOR_DNA_MAX_TREES").ok()
+                    .and_then(|v|v.parse::<usize>().ok()).unwrap_or(100);
+                if next==Mode::Dna && std::env::var("IGOR_DNA_NATIVE").as_deref()==Ok("1")
+                    && limit!=0 && s.count>limit {
+                    eprintln!("DNA test safety guard: reduce tree count before switching source");
+                    return;
+                }
+                s.mode=next;
+            }
             KeyL => s.lod = !s.lod,
             KeyH => s.shadows = !s.shadows,
             Comma => s.budget = s.budget.saturating_sub(1),

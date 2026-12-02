@@ -821,6 +821,21 @@ impl PointRenderer{
     }
    }
   }
+  // Bound scheduled traversal, not merely the number of accepted sites.
+  // Near domains can contain up to 128 parameter patches. Far dispatches
+  // launch one lane per domain, rounded to the workgroup size.
+  // Refuse the frame before any GPU submission rather than hang a desktop
+  // or silently remove branches/instances. Zero explicitly opts out.
+  if self.native_cylinders{
+   let limit=env("IGOR_DNA_MAX_TRAVERSAL",500_000u64);
+   let units=batches.iter().map(|b|{
+    let per_job=if b.band>=2{u64::from(b.width.div_ceil(128))*128}else{u64::from(b.width)*128};
+    per_job.saturating_mul(u64::from(b.len))
+   }).fold(0u64,u64::saturating_add);
+   if limit!=0&&units>limit{
+    return Err(format!("native DNA traversal safety limit: {units} scheduled lane/patch slots exceeds {limit}; reduce tree count or change camera").into());
+   }
+  }
   // Each camera job owns a disjoint range of per-block depth-winner flags.
   let hierarchy=!self.compact&&env("IGOR_FOREST_HIERARCHY",0u32)!=0;
   let shared=env("IGOR_FOREST_SHARED_RECIPES",0u32)!=0;
