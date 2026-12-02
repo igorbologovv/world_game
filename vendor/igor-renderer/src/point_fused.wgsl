@@ -97,7 +97,7 @@ fn native_paint_ring_site(d:u32,c:TubeCurve,r:NativeRing,f:f32,job:Job){
   if !visible(Block(q-e,d,q+e,1u)){return;}
  }
  let n=native_ring_normal(r,radial);
- let joined=fork_surface(d,c,r.t,pos,oct_decode(oct_encode(n)));
+ let joined=fork_surface_cached(d,c,r.t,f,pos,oct_decode(oct_encode(n)));
  if !joined.valid{return;}
  fused_sample(LocalSample(joined.pos,0u,vec3<f32>(0.0),true,
    d|(oct_encode(joined.normal)<<16u),vec2<f32>(r.t,f)),job);

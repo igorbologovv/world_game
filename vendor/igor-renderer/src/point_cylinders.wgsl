@@ -185,6 +185,35 @@ fn fork_surface(d:u32,own:TubeCurve,t:f32,pos:vec3<f32>,normal:vec3<f32>)->ForkS
  if l>own.margin{x=pos+displacement*(own.margin/l);}
  return ForkSurface(x,n,true);
 }
+// Sparse 4x8 parameter-space polynomial cells. The table contains only
+// validated correction coefficients, no final surface positions.
+fn baked_fork_corner(at:u32,margin:f32)->vec4<f32>{
+ let xy=unpack2x16snorm(palette[at]);
+ let z=unpack2x16snorm(palette[at+1u]).x;
+ return vec4<f32>(vec3<f32>(xy,z)*margin,f32(palette[at+1u]>>16u));
+}
+fn fork_surface_cached(d:u32,own:TubeCurve,t:f32,f:f32,pos:vec3<f32>,normal:vec3<f32>)->ForkSurface{
+ let table=palette[253u];
+ if table!=0u&&own.margin>0.0{
+  let row=table+3u*((d-256u)/24u);
+  let uv=vec2<f32>(clamp(t,0.0,1.0)*4.0,clamp(f,0.0,1.0)*8.0);
+  let cell=min(vec2<u32>(uv),vec2<u32>(3u,7u));
+  let local=uv-vec2<f32>(cell);
+  let bit=1u<<(cell.y*4u+cell.x);
+  if (palette[row+2u]&bit)!=0u{return ForkSurface(pos,normal,true);}
+  let mask=palette[row+1u];
+  if (mask&bit)!=0u{
+   let at=palette[row]+8u*countOneBits(mask&(bit-1u));
+   let a=baked_fork_corner(at,own.margin);let b=baked_fork_corner(at+2u,own.margin);
+   let c=baked_fork_corner(at+4u,own.margin);let e=baked_fork_corner(at+6u,own.margin);
+   let delta=mix(mix(a.xyz,b.xyz,local.x),mix(c.xyz,e.xyz,local.x),local.y);
+   let n=mix(mix(oct_decode(u32(a.w)),oct_decode(u32(b.w)),local.x),
+             mix(oct_decode(u32(c.w)),oct_decode(u32(e.w)),local.x),local.y);
+   if dot(n,n)>1e-12{return ForkSurface(pos+delta,normalize(n),true);}
+  }
+ }
+ return fork_surface(d,own,t,pos,normal);
+}
 fn cylinder_sample(d: u32, id: u32, check_mask: bool) -> LocalSample {
     let t = f32((id*0xc13fa9a9u+palette[d+21u]) >> 8u) / 16777216.0;
     let f = f32((id*0x91e10da5u+palette[d+22u]) >> 8u) / 16777216.0;
@@ -258,7 +287,7 @@ fn finish_cylinder(d:u32,s:LocalSample)->LocalSample{
  if NATIVE_CYLINDERS && s.valid && palette[d+12u]==4u{
   let c=tube_curve(d);
   if c.margin>0.0{
-   let joined=fork_surface(d,c,s.bary.x,s.pos,oct_decode(s.descriptor>>16u));
+   let joined=fork_surface_cached(d,c,s.bary.x,s.bary.y,s.pos,oct_decode(s.descriptor>>16u));
    sample_result.pos=joined.pos;sample_result.valid=joined.valid;
    sample_result.descriptor=d|(oct_encode(joined.normal)<<16u);
   }

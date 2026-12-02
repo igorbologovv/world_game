@@ -232,6 +232,10 @@ pub(crate) fn source(
             }
         }
     }
+    if crate::env("IGOR_DNA_NATIVE",0u32)!=0
+        && crate::env("IGOR_DNA_BAKED_FORKS",0u32)!=0 && recipes[254]!=0 {
+        baked_forks::build(&mut recipes,domains.len());
+    }
     let area: f64 = domains.iter().map(|d| d.area).sum();
     if area <= 0.0 || count == 0 {
         return Err("empty cylinder point source".into());
@@ -345,5 +349,247 @@ mod native_tests {
         }).unwrap();
         assert_eq!(uploads, 1);
         assert_eq!(counts, vec![1]);
+    }
+}
+
+
+// Optional bounded, camera-independent compression of the existing fork
+// evaluator. Store only local bilinear correction coefficients, not surface
+// positions, triangles, or a density-dependent point cloud. Unfit cells
+// always retain the original solver, including all sampled trim boundaries.
+mod baked_forks {
+    use super::{PALETTE, WORDS};
+    use glam::{Vec3, Vec4};
+    const AXIAL:usize=4;
+    const ANGULAR:usize=8;
+    const LIMIT_WORDS:usize=64*1024/4;
+    const TAU:f32=std::f32::consts::TAU;
+
+    #[derive(Clone,Copy)]
+    struct Tube {
+        a:Vec3,b:Vec3,r0:f32,r1:f32,q0:Vec4,q1:Vec4,
+        slope:[f32;2],span:f32,margin:f32,
+        c1:Vec3,c2:Vec3,c3:Vec3,
+    }
+    fn vec3(w:&[u32],i:usize)->Vec3 {
+        Vec3::new(f32::from_bits(w[i]),f32::from_bits(w[i+1]),f32::from_bits(w[i+2]))
+    }
+    fn frame(w:&[u32],i:usize)->Vec4 {
+        let s=|x:u32| (x as u16 as i16 as f32/32767.0).max(-1.0);
+        Vec4::new(s(w[i]),s(w[i]>>16),s(w[i+1]),s(w[i+1]>>16)).normalize()
+    }
+    fn rotate(q:Vec4,v:Vec3)->Vec3 {
+        let x=2.0*q.truncate().cross(v);
+        v+q.w*x+q.truncate().cross(x)
+    }
+    fn smooth(t:f32)->f32 {let t=t.clamp(0.0,1.0);t*t*(3.0-2.0*t)}
+    fn sign(x:f32)->f32 {if x>=0.0 {1.0}else{-1.0}}
+    fn oct(n:Vec3)->u32 {
+        let v=n/(n.x.abs()+n.y.abs()+n.z.abs()).max(1e-20);
+        let (x,y)=if v.z<0.0{((1.0-v.y.abs())*sign(v.x),(1.0-v.x.abs())*sign(v.y))}else{(v.x,v.y)};
+        let q=|x:f32| ((x*0.5+0.5).clamp(0.0,1.0)*255.0).round() as u32;
+        q(x)|(q(y)<<8)
+    }
+    fn unoct(code:u32)->Vec3 {
+        let x=(code&255) as f32*(2.0/255.0)-1.0;
+        let y=((code>>8)&255) as f32*(2.0/255.0)-1.0;
+        let z=1.0-x.abs()-y.abs();
+        if z<0.0 {Vec3::new((1.0-y.abs())*sign(x),(1.0-x.abs())*sign(y),z).normalize()}
+        else {Vec3::new(x,y,z).normalize()}
+    }
+    impl Tube {
+        fn read(w:&[u32],d:usize)->Self {
+            let a=vec3(w,d);let b=vec3(w,d+4);
+            let r0=f32::from_bits(w[d+3]);let r1=f32::from_bits(w[d+7]);
+            let q0=frame(w,d+8);let mut q1=frame(w,d+10);
+            if q0.dot(q1)<0.0 {q1=-q1;}
+            let i=w[255] as usize+4*((d-PALETTE)/WORDS);
+            let e=|j| f32::from_bits(w[i+j]);
+            let span=a.distance(b);
+            let da=rotate(q0,Vec3::Z)*(span*e(2));
+            let db=rotate(q1,Vec3::Z)*span;
+            Self{a,b,r0,r1,q0,q1,slope:[e(0),e(1)],span,margin:e(3),
+                c1:da,c2:3.0*(b-a)-2.0*da-db,c3:2.0*(a-b)+da+db}
+        }
+        fn center(self,t:f32)->Vec3 {((self.c3*t+self.c2)*t+self.c1)*t+self.a}
+        fn velocity(self,t:f32)->Vec3 {(3.0*self.c3*t+2.0*self.c2)*t+self.c1}
+        fn radius(self,t:f32)->(f32,f32) {
+            let da=self.slope[0]*self.span;let db=self.slope[1]*self.span;
+            let c=3.0*(self.r1-self.r0)-2.0*da-db;
+            let d=2.0*(self.r0-self.r1)+da+db;
+            ((((d*t+c)*t+da)*t+self.r0).clamp(self.r0.min(self.r1),self.r0.max(self.r1)),
+             (3.0*d*t+2.0*c)*t+da)
+        }
+        fn frame(self,t:f32)->(Vec4,Vec3) {
+            let delta=self.q1-self.q0;
+            let x=self.q0+delta*smooth(t);
+            let inv=1.0/x.length();
+            let q=x*inv;
+            let dq=(delta-q*q.dot(delta))*(inv*6.0*t*(1.0-t));
+            (q,2.0*(q.w*dq.truncate()-dq.w*q.truncate()+q.truncate().cross(dq.truncate())))
+        }
+        fn base(self,t:f32,f:f32)->(Vec3,Vec3) {
+            let (q,w)=self.frame(t);let (r,dr)=self.radius(t);
+            let (s,c)=(f*TAU).sin_cos();
+            let radial=rotate(q,Vec3::new(c,s,0.0));
+            let angular=rotate(q,Vec3::new(-s,c,0.0));
+            let dt=self.velocity(t)+dr*radial+r*w.cross(radial);
+            let n=angular.cross(dt);
+            let n=if n.length_squared()>1e-14{n.normalize()}else{radial};
+            (self.center(t)+r*radial,unoct(oct(n)))
+        }
+    }
+    struct Distance {value:f32,normal:Vec3,t:f32,cap:bool}
+    fn distance(c:Tube,p:Vec3,seed:f32)->Distance {
+        let chord=c.b-c.a;
+        let guess=((p-c.a).dot(chord)/chord.length_squared().max(1e-12)).clamp(0.0,1.0);
+        let mut t=seed+(guess-seed)*0.75;
+        for _ in 0..3 {
+            let (q,w)=c.frame(t);let axis=rotate(q,Vec3::Z);
+            let delta=p-c.center(t);
+            let h=delta.dot(axis);
+            let dh=delta.dot(w.cross(axis))-c.velocity(t).dot(axis);
+            if dh.abs()>1e-7 {t=(t-(h/dh).clamp(-0.35,0.35)).clamp(0.0,1.0);}
+        }
+        let (q,w)=c.frame(t);let axis=rotate(q,Vec3::Z);
+        let delta=p-c.center(t);let h=delta.dot(axis);
+        let radial=delta-axis*h;let l=radial.length();let (r,dr)=c.radius(t);
+        let mut n=if l>1e-7{radial/l}else{rotate(q,Vec3::X)};
+        let dt=c.velocity(t)+dr*n+r*w.cross(n);
+        let sn=axis.cross(n).cross(dt);
+        if sn.length_squared()>1e-12{n=sn.normalize();}
+        let side=l-r;
+        if t<0.00001 && -h>side {return Distance{value:-h,normal:-axis,t,cap:true};}
+        if t>0.99999 && h>side {return Distance{value:h,normal:axis,t,cap:true};}
+        Distance{value:side,normal:n,t,cap:false}
+    }
+    struct Link {other:Tube,seed:f32,child:bool,k:f32,center:Vec3,reach:f32,lo:Vec3,hi:Vec3}
+    #[derive(Clone,Copy)]
+    struct Eval {delta:Vec3,normal:Vec3,base_normal:Vec3,valid:bool}
+    fn evaluate(own:Tube,links:&[Link],t:f32,f:f32)->Eval {
+        let (p,base_normal)=own.base(t,f);
+        let mut n=base_normal;let mut x=p;
+        for link in links {
+            if x.distance_squared(link.center)>link.reach*link.reach ||
+                x.cmplt(link.lo).any() || x.cmpgt(link.hi).any() {continue;}
+            let hit=distance(link.other,x,link.seed);
+            let (ct,span)=if link.child {(t,own.span)}else{(hit.t,link.other.span)};
+            let k=link.k*smooth(ct*span/(2.0*link.k))*smooth((1.0-ct)*span/(2.0*link.k));
+            if hit.value< -(k*0.12).max(0.000001) {
+                return Eval{delta:Vec3::ZERO,normal:n,base_normal,valid:false};
+            }
+            if hit.cap||k<1e-7||hit.value>=k {continue;}
+            let source_n=n;let mut shift=Vec3::ZERO;
+            for _ in 0..2 {
+                let a=shift.dot(source_n);let b=hit.value+shift.dot(hit.normal);
+                let h=(0.5+0.5*(b-a)/k).clamp(0.0,1.0);
+                let field=b+(a-b)*h-k*h*(1.0-h);
+                let grad=hit.normal.lerp(source_n,h);let g2=grad.length_squared();
+                if g2<0.04 {break;}
+                shift-=grad*(field/g2);
+                let l=shift.length();
+                if l>k{shift*=k/l;}
+                n=grad.normalize();
+            }
+            x+=shift;
+        }
+        let mut delta=x-p;let l=delta.length();
+        if l>own.margin{delta*=own.margin/l;}
+        Eval{delta,normal:n,base_normal,valid:true}
+    }
+    fn encode(e:Eval,margin:f32)->[u32;2] {
+        let q=|x:f32| ((x/margin).clamp(-1.0,1.0)*32767.0).round() as i16 as u16 as u32;
+        [q(e.delta.x)|(q(e.delta.y)<<16),q(e.delta.z)|(oct(e.normal)<<16)]
+    }
+    fn decode(w:[u32;2],margin:f32)->(Vec3,Vec3) {
+        let q=|x:u32| (x as u16 as i16 as f32/32767.0).max(-1.0)*margin;
+        (Vec3::new(q(w[0]),q(w[0]>>16),q(w[1])),unoct(w[1]>>16))
+    }
+    fn interp(a:[(Vec3,Vec3);4],u:f32,v:f32)->(Vec3,Vec3) {
+        let d=a[0].0.lerp(a[1].0,u).lerp(a[2].0.lerp(a[3].0,u),v);
+        let n=a[0].1.lerp(a[1].1,u).lerp(a[2].1.lerp(a[3].1,u),v).normalize_or_zero();
+        (d,n)
+    }
+    // A cell is accepted only if all 49 validation samples are exposed
+    // and satisfy the error thresholds after coefficient quantization.
+    // Trim contours remain evaluated by the reference solver.
+    enum Cell {Unfit,Identity,Fit([u32;8])}
+    fn fit(own:Tube,links:&[Link],a:usize,b:usize)->Cell {
+        let eval=|u:f32,v:f32|evaluate(own,links,(a as f32+u)/AXIAL as f32,(b as f32+v)/ANGULAR as f32);
+        let corners=[eval(0.0,0.0),eval(1.0,0.0),eval(0.0,1.0),eval(1.0,1.0)];
+        if corners.iter().any(|e|!e.valid||!e.delta.is_finite()||!e.normal.is_finite()){return Cell::Unfit;}
+        let packed=corners.map(|e|encode(e,own.margin));
+        let coeff=packed.map(|w|decode(w,own.margin));
+        let tolerance=(own.r0.max(own.r1)*0.001).max(1e-6);
+        let mut identity=true;let mut accurate=true;
+        for y in 0..=6 {for x in 0..=6 {
+            let u=x as f32/6.0;let v=y as f32/6.0;let e=eval(u,v);
+            if !e.valid||!e.normal.is_finite()||!e.delta.is_finite(){return Cell::Unfit;}
+            identity &= e.delta.length_squared()<=1e-16 && e.normal.dot(e.base_normal)>0.999999;
+            let (d,n)=interp(coeff,u,v);
+            accurate &= d.distance(e.delta)<=tolerance && n.dot(e.normal)>=0.999;
+        }}
+        if identity{return Cell::Identity;}
+        if !accurate{return Cell::Unfit;}
+        Cell::Fit(std::array::from_fn(|i|packed[i/2][i%2]))
+    }
+    pub(super) fn build(words:&mut Vec<u32>,domains:usize) {
+        let table_words=domains*3;
+        if table_words>=LIMIT_WORDS{return;}
+        let links_base=words[254] as usize;
+        let mut table=vec![0u32;table_words];let mut payload=Vec::<u32>::new();
+        let mut fit_count=0;let mut identity_count=0;let mut unfit=0;
+        for i in 0..domains {
+            let d=PALETTE+i*WORDS;
+            if words[d+12]!=4{continue;}
+            let own=Tube::read(words,d);
+            if own.margin<=1e-7{continue;}
+            let row=links_base+2*i;
+            let first=words[row] as usize;let count=words[row+1] as usize;
+            if count==0{continue;}
+            let links:Vec<_>=(0..count).map(|j|{
+                let a=first+14*j;
+                Link{other:Tube::read(words,words[a] as usize),
+                     seed:f32::from_bits(words[a+1]),child:words[a+2]==1,
+                     k:f32::from_bits(words[a+3]),center:vec3(words,a+4),
+                     reach:f32::from_bits(words[a+7]),lo:vec3(words,a+8),hi:vec3(words,a+11)}
+            }).collect();
+            table[3*i]=payload.len() as u32;
+            for b in 0..ANGULAR {for a in 0..AXIAL {
+                let bit=1u32<<(b*AXIAL+a);
+                match fit(own,&links,a,b) {
+                    Cell::Identity=>{table[3*i+2]|=bit;identity_count+=1;}
+                    Cell::Fit(data) if table_words+payload.len()+8<=LIMIT_WORDS=>{
+                        table[3*i+1]|=bit;payload.extend(data);fit_count+=1;
+                    }
+                    _=>{unfit+=1;}
+                }
+            }}
+        }
+        if fit_count+identity_count==0{return;}
+        let start=words.len();let data_base=start+table_words;
+        for i in 0..domains {table[3*i]+=data_base as u32;}
+        words[253]=start as u32;
+        words.extend(table);words.extend(payload);
+        eprintln!("Igor baked DNA forks: {} polynomial cells, {} identity cells, {} reference cells, {} bytes",
+                  fit_count,identity_count,unfit,(table_words+payload.len())*4);
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn packed_coefficients_roundtrip() {
+            let n=Vec3::new(0.4,-0.5,0.7).normalize();
+            let e=Eval{delta:Vec3::new(-0.12,0.03,0.18),normal:n,base_normal:n,valid:true};
+            let (d,q)=decode(encode(e,0.2),0.2);
+            assert!(d.distance(e.delta)<0.00002);
+            assert!(q.dot(n)>0.999);
+        }
+        #[test]
+        fn identity_without_links() {
+            let c=Tube{a:Vec3::ZERO,b:Vec3::Z,r0:1.0,r1:0.5,q0:Vec4::W,q1:Vec4::W,
+                slope:[-0.5,-0.5],span:1.0,margin:0.1,c1:Vec3::Z,c2:Vec3::ZERO,c3:Vec3::ZERO};
+            assert!(matches!(fit(c,&[],0,0),Cell::Identity));
+        }
     }
 }

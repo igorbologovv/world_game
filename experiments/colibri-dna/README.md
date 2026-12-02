@@ -190,3 +190,29 @@ Restore the smooth forward renderer explicitly:
 ```bash
 IGOR_DNA_NATIVE=1 IGOR_DNA_STRAIGHT=0 IGOR_DNA_INVERSE=0 IGOR_DNA_SMOOTH_TUBES=1 IGOR_DNA_FORKS=1 IGOR_DNA_PIXEL_STEP=0.8 CARGO_TARGET_DIR=target/colibri-dna cargo run --release --locked --manifest-path experiments/colibri-dna/Cargo.toml
 ```
+
+### Baked fork coefficients (opt-in)
+
+```bash
+IGOR_DNA_NATIVE=1 IGOR_DNA_FORKS=1 IGOR_DNA_BAKED_FORKS=1 IGOR_DNA_PIXEL_STEP=0.8 CARGO_TARGET_DIR=target/colibri-dna cargo run --release --locked --manifest-path experiments/colibri-dna/Cargo.toml
+```
+
+At source creation, the existing smooth fork evaluator is reproduced on the
+CPU. Each linked tube is divided into 4x8 parameter cells. Exposed cells
+are fitted to a compact bilinear displacement and normal correction:
+eight words per fitted cell, with quantized displacement and oct16 normals.
+Identity cells use a bit only. Forty-nine validation samples per cell test
+the quantized fit against a relative position tolerance of 0.1% of the
+largest span radius and normal dot >= 0.999. Invalid, poorly fitted and
+over-budget cells retain the original iterative solver; no sampled interior
+cell is blindly removed. A 64 KiB per-model ceiling includes the index and
+coefficients. The source log reports the number of fitted, identity and
+reference cells and exact extra descriptor bytes. No point cloud or mesh is
+stored. The ordinary smooth tube, UVs and single-pixel rasterizer are unchanged.
+
+This is a bounded precomputation experiment, not yet a compression of the
+entire model or a proof of global geometric error. Finite validation samples
+can miss a narrow trim contour; cell boundaries may have small approximation
+errors. Dynamic world transforms and wind still apply after local geometry
+evaluation. Unset the flag (or set it to 0) to retain the exact previous
+reference path. The CPU port and GPU path have not been compiled or timed.
