@@ -157,8 +157,12 @@ ring-plane solver. This change has not been GPU-validated or timed.
 ### Inverse projection prototype (straight frusta)
 
 ```bash
-IGOR_DNA_NATIVE=1 IGOR_DNA_INVERSE=1 CARGO_TARGET_DIR=target/colibri-dna cargo run --release --locked --manifest-path experiments/colibri-dna/Cargo.toml
+IGOR_DNA_NATIVE=1 IGOR_DNA_INVERSE=1 IGOR_DNA_STRAIGHT=1 CARGO_TARGET_DIR=target/colibri-dna cargo run --release --locked --manifest-path experiments/colibri-dna/Cargo.toml
 ```
+
+Smooth native DNA remains the default, with inherited branch bends and fork envelopes.
+The inverse prototype is enabled only with both INVERSE and STRAIGHT explicitly set;
+INVERSE alone does not alter the smooth tree or its forward renderer.
 
 The inverse experiment deliberately uses right circular tapered cylinders,
 not spline tubes or smooth fork fields. The demo converts endpoint ring
@@ -180,3 +184,9 @@ not a claim of one test per final visible pixel. Wood is opaque. Wind or
 unsupported domain kinds fall back to forward sampling; shadows remain
 forward sampled. Smooth fork inverse solving is not implemented. No GPU
 validation or timings have been performed for this change.
+
+Restore the smooth forward renderer explicitly:
+
+```bash
+IGOR_DNA_NATIVE=1 IGOR_DNA_STRAIGHT=0 IGOR_DNA_INVERSE=0 IGOR_DNA_SMOOTH_TUBES=1 IGOR_DNA_FORKS=1 IGOR_DNA_PIXEL_STEP=0.8 CARGO_TARGET_DIR=target/colibri-dna cargo run --release --locked --manifest-path experiments/colibri-dna/Cargo.toml
+```

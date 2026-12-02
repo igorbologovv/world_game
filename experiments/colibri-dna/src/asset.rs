@@ -148,8 +148,9 @@ fn taper_branches(segments: &mut [Segment], next: &[Option<usize>],
 impl Asset {
     pub fn load(directory: &Path) -> Result<Self> {
         let native=std::env::var("IGOR_DNA_NATIVE").as_deref()==Ok("1");
-        let straight=native && (std::env::var("IGOR_DNA_INVERSE").as_deref()==Ok("1")
-            || std::env::var("IGOR_DNA_STRAIGHT").as_deref()==Ok("1"));
+        // Inverse projection must never silently replace the smooth tree.
+        // Straight geometry is available only as an explicit experiment.
+        let straight=native && std::env::var("IGOR_DNA_STRAIGHT").as_deref()==Ok("1");
         let smooth = !straight && std::env::var("IGOR_DNA_SMOOTH_TUBES")
             .map_or(native, |v| v!="0");
         let forks=smooth && native && std::env::var("IGOR_DNA_FORKS").as_deref()!=Ok("0");

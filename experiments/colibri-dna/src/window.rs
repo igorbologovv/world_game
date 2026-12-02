@@ -186,7 +186,7 @@ impl Demo {
             ),
             format!(
                 "{} {}   {}",
-                if native && std::env::var("IGOR_DNA_INVERSE").as_deref()==Ok("1") { "GPU pixel tests" } else if native { "GPU generated sites" } else { "Selected samples" },
+                if native && std::env::var("IGOR_DNA_INVERSE").as_deref()==Ok("1") && std::env::var("IGOR_DNA_STRAIGHT").as_deref()==Ok("1") { "GPU pixel tests" } else if native { "GPU generated sites" } else { "Selected samples" },
                 val(cpu.map(|t| t.points)),
                 if native { format!("hard cap {}", if s.point_budget()==0 {4_000_000} else {s.point_budget().min(16_000_000)}) } else { format!("budget {}",s.point_budget()) }
             ),
