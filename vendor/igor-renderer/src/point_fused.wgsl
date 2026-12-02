@@ -1023,18 +1023,21 @@ fn compact_repair_mask(@builtin(workgroup_id) g:vec3<u32>,
 // UV continuation uses the reprojected, immutable metadata plane.
 // One invocation owns one missing screen pixel. No cascading propagation
 // through fabricated UVs, no interpolation of color or depth.
-fn uv_repair_reserve()->bool{
+// One reservation per workgroup, not one contended CAS per candidate.
+// Each attempted root costs four sites, conservatively including the
+// optional refinements. Leave at least 3/4 of repair sites for DNA.
+fn uv_repair_reserve_group(n:u32)->u32{
  let at=counter_base()+1u;
- // Reserve at most half the frame repair budget; each accepted candidate
- // pays for four evaluations (seed + initial solve + two refinements).
- let cap=u32(p.screen.w)/2u;
- loop{
+ let cap=u32(p.screen.w)/4u;
+ for(var retry=0u;retry<16u;retry++){
   let used=atomicLoad(&pixels[at]);
-  if used>=cap||cap-used<4u{return false;}
-  let r=atomicCompareExchangeWeak(&pixels[at],used,used+4u);
-  if r.exchanged{return true;}
+  if used>=cap{return 0u;}
+  let take=min(n,(cap-used)/4u);
+  if take==0u{return 0u;}
+  let r=atomicCompareExchangeWeak(&pixels[at],used,used+4u*take);
+  if r.exchanged{return take;}
  }
- return false;
+ return 0u;
 }
 fn uv_seed_key(q:vec2<i32>)->u64{
  if any(q<vec2<i32>(0))||any(q>=vec2<i32>(padded())){return u64(0u);}
@@ -1045,86 +1048,114 @@ fn uv_seed_key(q:vec2<i32>)->u64{
  if color==u64(0u)||uv_meta_rank(m)!=winner_previous_rank(color){return u64(0u);}
  return m;
 }
+fn uv_seed_descriptor(m:u64)->u32{return u32((m>>24u)&u64(65535u));}
+fn uv_seed_params(m:u64)->vec2<f32>{
+ let code=u32(m)&0xffffffu;
+ return vec2<f32>(f32(code&4095u),f32(code>>12u))/4095.0;
+}
+fn uv_seed_depth(m:u64)->f32{
+ return bitcast<f32>((~uv_meta_rank(m)&0xffffff00u)|128u);
+}
 fn uv_repair_safe(e:DiffEval)->bool{
  if !e.valid||e.facing<=0.10{return false;}
  let a=length(e.du);let b=length(e.dv);
  return a>1e-4&&b>1e-4&&abs(diff_cross(e.du,e.dv))>max(1e-5,0.12*a*b);
 }
+struct UVPair{a:u64,b:u64,weight:f32};
+fn uv_find_pair(q:vec2<i32>)->UVPair{
+ // A true gap has support on opposite sides. Do not spend the
+ // mathematical budget extrapolating every silhouette into the sky.
+ let directions=array<vec2<i32>,4>(vec2<i32>(1,0),vec2<i32>(0,1),
+   vec2<i32>(1,1),vec2<i32>(1,-1));
+ for(var j=0u;j<4u;j++){
+  var a=u64(0u);var b=u64(0u);var sa=0;var sb=0;
+  // Sparse bounded search, including larger disocclusion stripes.
+  for(var k=0u;k<5u;k++){
+   let step=i32(1u<<k);
+   if a==u64(0u){a=uv_seed_key(q-directions[j]*step);if a!=u64(0u){sa=step;}}
+   if b==u64(0u){b=uv_seed_key(q+directions[j]*step);if b!=u64(0u){sb=step;}}
+   if a!=u64(0u)&&b!=u64(0u){break;}
+  }
+  if a==u64(0u)||b==u64(0u)||uv_seed_descriptor(a)!=uv_seed_descriptor(b){continue;}
+  let za=uv_seed_depth(a);let zb=uv_seed_depth(b);
+  if abs(za-zb)>max(0.0005,min(za,zb)*0.08){continue;}
+  let x=uv_seed_params(a);let y=uv_seed_params(b);
+  let dy=fract(y.y-x.y+0.5)-0.5;
+  if abs(x.x-y.x)>0.20||abs(dy)>0.20{continue;}
+  return UVPair(a,b,f32(sa)/f32(sa+sb));
+ }
+ return UVPair(u64(0u),u64(0u),0.0);
+}
 var<workgroup> uv_tile_active:u32;
+var<workgroup> uv_attempts:atomic<u32>;
+var<workgroup> uv_granted:u32;
 @compute @workgroup_size(8,8)
 fn compact_uv_repair(@builtin(workgroup_id) g:vec3<u32>,
  @builtin(global_invocation_id) id:vec3<u32>,@builtin(local_invocation_index) lane:u32){
  if !NATIVE_UV_REPAIR{return;}
  if lane==0u{
-  uv_tile_active=0u;
-  // A 2-cell halo admits seeds up to eight pixels away, but entire
-  // sky workgroups bypass all per-pixel search and evaluation.
+  uv_tile_active=0u;atomicStore(&uv_attempts,0u);
+  // A pair spanning a 32-pixel crack has a seed on each side.
+  // Search only workgroups within a bounded halo of existing coverage.
   let center=vec2<i32>(g.xy*2u);
-  let lo=max(center-2,vec2<i32>(0));
-  let hi=min(center+3,vec2<i32>(fine_dims())-1);
-  for(var y=lo.y;y<=hi.y;y++){for(var x=lo.x;x<=hi.x;x++){
-   let word=atomicLoad(&pixels[fine_base()+u32(x)+u32(y)*fine_dims().x]);
-   if (word&65536u)!=0u{uv_tile_active=1u;break;}
-  }}
+  let lo=max(center-4,vec2<i32>(0));
+  let hi=min(center+5,vec2<i32>(fine_dims())-1);
+  for(var y=lo.y;y<=hi.y;y++){
+   for(var x=lo.x;x<=hi.x;x++){
+    let word=atomicLoad(&pixels[fine_base()+u32(x)+u32(y)*fine_dims().x]);
+    if (word&65536u)!=0u{uv_tile_active=1u;break;}
+   }
+   if uv_tile_active!=0u{break;}
+  }
  }
  if workgroupUniformLoad(&uv_tile_active)==0u{return;}
- if any(id.xy>=padded())||!uv_state_on(){return;}
- let at=index(id.xy);
- if atomicLoad(&fused_keys[at])!=u64(0u)||!repair_dirty(id.xy){return;}
- // Search nearest-to-farthest in eight directions, bounded to 8 px.
- let directions=array<vec2<i32>,8>(vec2<i32>(1,0),vec2<i32>(-1,0),
-  vec2<i32>(0,1),vec2<i32>(0,-1),vec2<i32>(1,1),vec2<i32>(-1,1),
-  vec2<i32>(1,-1),vec2<i32>(-1,-1));
- var m=u64(0u);var source=vec2<i32>(id.xy);
- for(var step=1;step<=8;step*=2){
-  for(var j=0u;j<8u;j++){
-   let q=vec2<i32>(id.xy)+directions[j]*step;
-   let key=uv_seed_key(q);
-   if key!=u64(0u){m=key;source=q;break;}
+ var pair=UVPair(u64(0u),u64(0u),0.0);
+ var ticket=0xffffffffu;
+ if all(id.xy<padded())&&uv_state_on(){
+  let at=index(id.xy);
+  if atomicLoad(&fused_keys[at])==u64(0u)&&repair_dirty(id.xy){
+   pair=uv_find_pair(vec2<i32>(id.xy));
+   if pair.a!=u64(0u){
+    let d=uv_seed_descriptor(pair.a);
+    if d>=256u&&d<palette[255u]&&(d-256u)%24u==0u{
+     if palette[d+12u]==4u&&alpha_masks[1u+palette[d+13u]]==0xffffffffu{
+      ticket=atomicAdd(&uv_attempts,1u);
+     }
+    }
+   }
   }
-  if m!=u64(0u){break;}
  }
- if m==u64(0u){return;}
- let d=u32((m>>24u)&u64(65535u));
- if d<256u||d>=palette[255u]||(d-256u)%24u!=0u||palette[d+12u]!=4u{return;}
- if alpha_masks[1u+palette[d+13u]]!=0xffffffffu{return;}
- if !uv_repair_reserve(){return;}
- // Use the same packed-job rewrite path as the normal fused shader.
+ workgroupBarrier();
+ if lane==0u{uv_granted=uv_repair_reserve_group(atomicLoad(&uv_attempts));}
+ let granted=workgroupUniformLoad(&uv_granted);
+ if ticket>=granted{return;}
+ let d=uv_seed_descriptor(pair.a);
  let ji=p.flags.x;
  let job=jobs[ji];
  let c=tube_curve(d);
- let code=u32(m)&0xffffffu;
- let initial=vec2<f32>(f32(code&4095u),f32(code>>12u))/4095.0;
- let seed=diff_eval(c,d,initial,job);
- if !uv_repair_safe(seed){return;}
- let zbits=(~uv_meta_rank(m)&0xffffff00u)|128u;
- let seed_depth=bitcast<f32>(zbits);
- // A separate metadata reduction may tie a different surface at the
- // same quantized depth. Require the stored UV to project back to its
- // actual source pixel and depth before extending the surface.
- if distance(seed.xy,vec2<f32>(source)+0.5)>1.5||
-    abs(seed.z-seed_depth)>max(0.0001,seed_depth*0.003){return;}
+ let a=uv_seed_params(pair.a);let b=uv_seed_params(pair.b);
+ let delta=vec2<f32>(b.x-a.x,fract(b.y-a.y+0.5)-0.5);
+ let initial=a+delta*pair.weight;
  let pixel_center=vec2<f32>(id.xy)+0.5;
- var uv=initial+diff_inverse(seed,pixel_center-seed.xy);
- let reach=vec2<f32>(0.12,0.15);
- if any(abs(uv-initial)>reach)||uv.x<0.0||uv.x>1.0{return;}
+ var uv=initial;
  var e=diff_eval(c,d,vec2<f32>(uv.x,fract(uv.y+1.0)),job);
  for(var i=0u;i<2u;i++){
   if !uv_repair_safe(e){return;}
   let error=pixel_center-e.xy;
   if dot(error,error)<=0.01{break;}
   uv+=diff_inverse(e,error);
-  if any(abs(uv-initial)>reach)||uv.x<0.0||uv.x>1.0{return;}
+  if any(abs(uv-initial)>vec2<f32>(0.035))||uv.x<0.0||uv.x>1.0{return;}
   e=diff_eval(c,d,vec2<f32>(uv.x,fract(uv.y+1.0)),job);
  }
- if !uv_repair_safe(e)||dot(e.xy-pixel_center,e.xy-pixel_center)>0.0225||
-    diff_cross(seed.du,seed.dv)*diff_cross(e.du,e.dv)<=0.0{return;}
- // Do not approximate the smooth union or reintroduce interior walls:
- // reject if the continuation approaches any existing fork link.
- if fork_ring_near(d,seed.pos,length(e.pos-seed.pos)+0.0001,c.margin){return;}
+ if !uv_repair_safe(e)||dot(e.xy-pixel_center,e.xy-pixel_center)>0.0225{return;}
+ let za=uv_seed_depth(pair.a);let zb=uv_seed_depth(pair.b);
+ let margin=max(0.0005,min(za,zb)*0.02);
+ if e.z<min(za,zb)-margin||e.z>max(za,zb)+margin{return;}
+ // Never replace the actual smooth-union calculation with a base tube.
+ if fork_ring_near(d,e.pos,0.0001,c.margin){return;}
  let hit=fused_project_xy(pixel_center,e.z);
  if !hit.valid{return;}
- let s=LocalSample(vec3<f32>(0.0),0u,vec3<f32>(0.0),true,
+ let sample=LocalSample(vec3<f32>(0.0),0u,vec3<f32>(0.0),true,
     d|(oct_encode(e.normal)<<16u),vec2<f32>(uv.x,fract(uv.y+1.0)));
- fused_write(s,job,hit);
+ fused_write(sample,job,hit);
 }
