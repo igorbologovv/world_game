@@ -69,7 +69,7 @@ fn reproject(@builtin(global_invocation_id) id:vec3<u32>){
    let count=p.size.x*p.size.y;
    let m=history[count+at];
    if m!=u64(0u)&&(u32(m>>32u)&0xffffff00u)==(high&0xffffff00u){
-    let moved=(u64(new_high&0xffffff00u)<<32u)|(m&u64(0xffffffffffu));
+    let moved=(u64(new_high&0xffffff00u)<<32u)|(m&((u64(1u)<<40u)-u64(1u)));
     atomicMax(&winners[count+dest],moved);
    }
   }
