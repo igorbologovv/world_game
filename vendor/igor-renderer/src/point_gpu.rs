@@ -146,7 +146,7 @@ struct TemporalPose{
 }
 #[derive(Clone,Copy)]
 struct TemporalFrame{key:TemporalPose,last:TemporalPose,scene:u64,age:u32,cursor:usize,last_motion:std::time::Instant,key_time:std::time::Instant}
-struct TemporalPipeline{layout:wgpu::BindGroupLayout,pipe:wgpu::ComputePipeline}
+struct TemporalPipeline{layout:wgpu::BindGroupLayout,pipe:wgpu::ComputePipeline,gather:Option<wgpu::ComputePipeline>}
 #[derive(Clone)]
 struct TemporalTargets{history:wgpu::Buffer,uniform:wgpu::Buffer,bind:wgpu::BindGroup}
 #[repr(C)]
@@ -167,7 +167,8 @@ impl TemporalPipeline{
   let pl=d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor{label:None,bind_group_layouts:&[Some(&layout)],immediate_size:0});
   let module=d.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("Igor DNA keyframe reprojection"),source:wgpu::ShaderSource::Wgsl((format!("const NATIVE_SUBPIXEL: bool = {};\nconst NATIVE_MASKED_REPAIR: bool = {};\n",temporal_subpixel(),env("IGOR_DNA_MASK_REPAIR",1u32)!=0&&env("IGOR_DNA_RECURRENT",0u32)!=0)+include_str!("point_dna_temporal.wgsl")).into())});
   let pipe=d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor{label:Some("Igor DNA keyframe reprojection"),layout:Some(&pl),module:&module,entry_point:Some("reproject"),compilation_options:Default::default(),cache:None});
-  Self{layout,pipe}
+  let gather=temporal_layers().then(||env("IGOR_DNA_IMAGE_WARP",0u32)!=0).unwrap_or(false).then(||d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor{label:Some("Igor DNA inverse image warp"),layout:Some(&pl),module:&module,entry_point:Some("gather_image"),compilation_options:Default::default(),cache:None}));
+  Self{layout,pipe,gather}
  }
  fn targets(&self,d:&wgpu::Device,keys:&wgpu::Buffer,bytes:u64)->TemporalTargets{
   let history=buf(d,"Igor DNA keyframe",bytes,wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_DST);
@@ -1107,15 +1108,24 @@ impl PointRenderer{
   if let Some(keys)=&target.fused_keys{encoder.clear_buffer(keys,0,None);}
   if let (Some(frame),Some(pipe),Some(t))=(moving,self.temporal.as_ref(),target.temporal.as_ref()){
    let mut u=temporal_uniform(if recurrent&&!anchored{frame.last}else{frame.key},pose,ref_from_world,frame.age);
-   u.size[3]=u32::from(uv_active)|(u32::from(layers_active)<<1);
+   let image_warp=layers_active&&pipe.gather.is_some();
+   let image_stride=if image_warp{env("IGOR_DNA_IMAGE_STRIDE",1u32).clamp(1,2)}else{1};
+   u.size[3]=u32::from(uv_active)|(u32::from(layers_active)<<1)|(u32::from(image_warp)<<2)|(u32::from(image_stride==2)<<3);
    q.write_buffer(&t.uniform,0,bytemuck::bytes_of(&u));
    profile(encoder,"igor_temporal_reproject",&mut |encoder|{
     let mut pass=encoder.begin_compute_pass(&wgpu::ComputePassDescriptor{label:Some("Igor DNA temporal reproject"),timestamp_writes:None});
     pass.set_pipeline(&pipe.pipe);pass.set_bind_group(0,&t.bind,&[]);
-    pass.dispatch_workgroups((w+2*self.radius).div_ceil(8),(h+2*self.radius).div_ceil(8),1);
+    pass.dispatch_workgroups((w+2*self.radius).div_ceil(8*image_stride),(h+2*self.radius).div_ceil(8*image_stride),1);
    });
+   if image_warp{
+    profile(encoder,"igor_temporal_image_gather",&mut |encoder|{
+     let mut pass=encoder.begin_compute_pass(&wgpu::ComputePassDescriptor{label:Some("Igor DNA inverse image warp"),timestamp_writes:None});
+     pass.set_pipeline(pipe.gather.as_ref().unwrap());pass.set_bind_group(0,&t.bind,&[]);
+     pass.dispatch_workgroups((w+2*self.radius).div_ceil(8),(h+2*self.radius).div_ceil(8),1);
+    });
+   }
   }
-  let mut dispatches=usize::from(moving.is_some());
+  let mut dispatches=usize::from(moving.is_some())+usize::from(moving.is_some()&&layers_active&&self.temporal.as_ref().is_some_and(|t|t.gather.is_some()));
   // Encode one compute pass per stage (not per model page). The host measures
   // stage boundaries with its asynchronous GPU diagnostics recorder.
   let mut stage=|encoder:&mut wgpu::CommandEncoder,name:&'static str,commands:&[(usize,usize,usize,u32,u32)]|{
