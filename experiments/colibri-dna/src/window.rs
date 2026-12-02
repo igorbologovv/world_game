@@ -188,7 +188,7 @@ impl Demo {
                 "{} {}   {}",
                 if native { "GPU generated sites" } else { "Selected samples" },
                 val(cpu.map(|t| t.points)),
-                if native { "adaptive (uncapped)".to_owned() } else { format!("budget {}",s.point_budget()) }
+                if native { format!("hard cap {}", if s.point_budget()==0 {4_000_000} else {s.point_budget().min(16_000_000)}) } else { format!("budget {}",s.point_budget()) }
             ),
             format!(
                 "GPU {} MiB   descriptors {} KiB",

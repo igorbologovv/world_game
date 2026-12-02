@@ -535,6 +535,8 @@ impl PointRenderer{
   let lod=std::env::var("IGOR_FOREST_LOD").as_deref()!=Ok("0");
   let step=env("IGOR_FOREST_PIXEL_STEP",0.8f32).clamp(0.1,4.0);
   let budget=env("IGOR_POINT_BUDGET",20_000_000u64);
+   // Exact integer representation in the existing native-only uniform.
+   let native_budget=if budget==0{4_000_000}else{budget.min(16_000_000)};
   let shadow_step=env("IGOR_SHADOW_PIXEL_STEP",0.9f32).clamp(0.5,3.0);
   // Experimental camera-only thinning beyond the existing Depth 3 boundary.
   let far_stride=env("IGOR_FOREST_FAR_STRIDE",1u32).clamp(1,32);
@@ -545,7 +547,7 @@ impl PointRenderer{
   let far_bands=self.fused&&env("IGOR_FOREST_FAR_BANDS",0u32)!=0;
   let mut visible_ids:Vec<_>=candidates.iter().enumerate().filter_map(|(id,t)|t.visible.then_some(id)).collect();
   visible_ids.sort_unstable_by(|&a,&b|candidates[a].near.total_cmp(&candidates[b].near));
-  let mut work=PointWork{index_mode:self.index_mode,workers:planner_workers(),cull_ms,sample_budget:if self.native_cylinders{0}else{budget},radius:self.radius,smooth,..Default::default()};
+  let mut work=PointWork{index_mode:self.index_mode,workers:planner_workers(),cull_ms,sample_budget:if self.native_cylinders{native_budget}else{budget},radius:self.radius,smooth,..Default::default()};
   let mut plans=vec![None;candidates.len()];
   let mut spatial_plans:Vec<Option<Vec<(usize,RangeSet)>>>=vec![None;candidates.len()];
   let mut load=0u64;
@@ -615,7 +617,7 @@ impl PointRenderer{
   let seed_on=env("IGOR_SEED_ON_BLOCKS",500_000u64).max(1);
   let seed_off=env("IGOR_SEED_OFF_BLOCKS",350_000u64).min(seed_on);
   self.adaptive=self.index_mode==4&&if self.adaptive{load>=seed_off}else{load>=seed_on};
-  let seed_mode=self.index_mode==3||self.adaptive;
+  let seed_mode=!self.native_cylinders&&(self.index_mode==3||self.adaptive);
   let shadow_index=env("IGOR_SHADOW_INDEX",1u32)!=0&&self.index_mode!=0;
   let pages=&self.pages;let templates=&self.templates;let dirs=&self.dirs;
   let parts=parallel_chunks(&candidates,128,|offset,part|{
@@ -787,7 +789,7 @@ impl PointRenderer{
   let p=Params{
    eye_near:eye_in_chunk.extend(near_plane).to_array(),
    forward:cam.forward.extend(0.0).to_array(),right:cam.right.extend(focal_x).to_array(),up:cam.up.extend(1.0).to_array(),
-   screen:[w as f32,h as f32,focal,env("IGOR_SMOOTH_STRENGTH",0.85f32).clamp(0.0,1.0)],
+   screen:[w as f32,h as f32,focal,if self.native_cylinders{native_budget as f32}else{env("IGOR_SMOOTH_STRENGTH",0.85f32).clamp(0.0,1.0)}],
    flags:[0,0,self.radius,if self.native_cylinders{0}else{env("IGOR_SHELL_REACH",0u32).min(16)}],
    wind:[wind_dir.x,wind_dir.z,if native_view(){ref_anchor.length() as f32}else{0.0},env("IGOR_FOG_DENSITY",0.0018f32).clamp(0.0,0.03)],
    sun:map_sun.extend(shadow_on as u32 as f32).to_array(),shadow0:map_centers[0].extend(spans[0]).to_array(),shadow1:map_centers[1].extend(spans[1]).to_array(),

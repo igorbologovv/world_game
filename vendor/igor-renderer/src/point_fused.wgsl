@@ -67,6 +67,22 @@ fn native_domain_visible(b:Block,job:Job)->bool{
  if p.up.w>0.5&&p.flags.y!=0u&&covered(b){return false;}
  return true;
 }
+// Reserve the actual number of generated sites before evaluating them.
+fn native_reserve_grid(requested_grid:vec2<u32>)->vec2<u32>{
+ if any(requested_grid==vec2<u32>(0u)){return vec2<u32>(0u);}
+ let at=count()*2u+1u;
+ let budget=u32(p.screen.w);
+ loop{
+  let used=atomicLoad(&pixels[at]);
+  if used>=budget{return vec2<u32>(0u);}
+  let g=native_limit_grid(requested_grid,budget-used);
+  let n=g.x*g.y;
+  if n==0u{return vec2<u32>(0u);}
+  let reservation=atomicCompareExchangeWeak(&pixels[at],used,used+n);
+  if reservation.exchanged{return g;}
+ }
+ return vec2<u32>(0u);
+}
 var<workgroup> native_parts:vec2<u32>;
 var<workgroup> native_grid:vec2<u32>;
 fn native_near_paint(g:vec3<u32>,lane:u32,job:Job){
@@ -85,13 +101,15 @@ fn native_near_paint(g:vec3<u32>,lane:u32,job:Job){
    let uv0=vec2<f32>(f32(a),f32(b))/vec2<f32>(parts);
    let uv1=vec2<f32>(f32(a+1u),f32(b+1u))/vec2<f32>(parts);
    if lane==0u{
-    native_grid=native_camera_grid(local_block,job,uv0,uv1);
-    atomicAdd(&pixels[count()*2u+1u],native_grid.x*native_grid.y);
+    native_grid=vec2<u32>(0u);
+    if atomicLoad(&pixels[count()*2u+1u])<u32(p.screen.w){
+     native_grid=native_reserve_grid(native_camera_grid(local_block,job,uv0,uv1));
+    }
    }
    let grid=workgroupUniformLoad(&native_grid);
    for(var i=lane;i<grid.x*grid.y;i+=128u){
     let uv=native_grid_uv(i,grid,uv0,uv1);
-    fused_sample(cylinder_at(local_block.start,uv.x,uv.y,false,false),job);
+    fused_sample(native_camera_sample(local_block.start,uv,job),job);
    }
    workgroupBarrier();
   }
@@ -106,13 +124,13 @@ fn fused_native_far(@builtin(workgroup_id) g:vec3<u32>,@builtin(local_invocation
  let b=blocks[job_block_index(job,i)];
  if !native_domain_visible(native_swept(b,job),job){return;}
  let uv0=vec2<f32>(0.0);let uv1=vec2<f32>(1.0);
- let grid=native_camera_grid(b,job,uv0,uv1);
+ if atomicLoad(&pixels[count()*2u+1u])>=u32(p.screen.w){return;}
+ let grid=native_reserve_grid(native_camera_grid(b,job,uv0,uv1));
  if grid.x==0u||grid.y==0u{return;}
  atomicAdd(&pixels[count()*2u],1u);
- atomicAdd(&pixels[count()*2u+1u],grid.x*grid.y);
  for(var j=0u;j<grid.x*grid.y;j++){
   let uv=native_grid_uv(j,grid,uv0,uv1);
-  fused_sample(cylinder_at(b.start,uv.x,uv.y,false,false),job);
+  fused_sample(native_camera_sample(b.start,uv,job),job);
  }
 }
 @compute @workgroup_size(128)

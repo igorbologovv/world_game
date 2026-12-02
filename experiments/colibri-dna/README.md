@@ -129,3 +129,9 @@ tangent-plane distances, and the influence is limited to the connected
 parent and first child span. Very sharp or crowded forks and attachment
 near a span boundary can still have holes or creases. The extra computation
 is limited to spans with nearby fork links, but has not been timed.
+
+### Bounded camera-adaptive sampling
+
+Native camera density uses projected surface probes clipped against the near plane and viewport, rather than only the closest AABB depth. A clipped footprint bounds each grid (maximum 65,536 sites). Tiny domains retain a cheap estimate. Existing Hi-Z can reject complete patches. Base samples whose entire fork displacement sphere is outside the frustum skip the fork solve; wind fails open. The common single-pixel reduction is unchanged.
+
+The camera pass reserves actual generated sites with a GPU atomic compare/exchange against the interactive budget. Zero selects 4 million; the hard safety ceiling is 16 million. Shadows are separate. The native seed pass is disabled to prioritize closer bands. Comma/period change the budget. Allocation within a band is opportunistic, not a fair screen-error allocator; exhausted budgets can omit surfaces. Probe density is approximate and can undersample. Aggressive backface rejection is not enabled because open ends and fork geometry can make it incorrect. No GPU validation or performance measurement has been done for this change.

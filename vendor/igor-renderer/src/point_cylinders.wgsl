@@ -175,7 +175,7 @@ fn cylinder_sample(d: u32, id: u32, check_mask: bool) -> LocalSample {
 
 // Explicit surface coordinates for native sampling; legacy area sampling
 // uses the exact same sequence and parameter remapping as before.
-fn cylinder_at(d:u32, axial:f32, f:f32, check_mask:bool, area_sampling:bool)->LocalSample{
+fn cylinder_base_at(d:u32, axial:f32, f:f32, check_mask:bool, area_sampling:bool)->LocalSample{
     let a = cylinder_end(d);
     let b = cylinder_end(d+4u);
     let kind = palette[d+12u];
@@ -185,7 +185,6 @@ fn cylinder_at(d:u32, axial:f32, f:f32, check_mask:bool, area_sampling:bool)->Lo
     let cross_section = vec3(-ring.y, ring.x, 0.);
     var pos: vec3<f32>;
     var normal: vec3<f32>;
-    var surface_valid=true;
     if kind == 3u {
         if !area_sampling { t = 0.5 + 0.5*sin((t-0.5)*3.14159265359); }
         let z_axis = t * 2.0 - 1.0;
@@ -210,10 +209,6 @@ fn cylinder_at(d:u32, axial:f32, f:f32, check_mask:bool, area_sampling:bool)->Lo
         let n=cross(angular,dt);
         normal=radial;
         if dot(n,n)>1e-14{normal=normalize(n);}
-        if NATIVE_CYLINDERS && c.margin>0.0 {
-            let joined=fork_surface(d,c,t,pos,normal);
-            pos=joined.pos;normal=joined.normal;surface_valid=joined.valid;
-        }
     } else {
         let dr = b.w - a.w;
         // Sample equal lateral area along a linearly tapered radius.
@@ -234,11 +229,63 @@ fn cylinder_at(d:u32, axial:f32, f:f32, check_mask:bool, area_sampling:bool)->Lo
     }
     let params = vec2(t, f);
     let owner = d | (oct_encode(normal) << 16u);
-    var valid = surface_valid;
+    var valid = true;
     if check_mask { valid = valid && mask_coverage(owner, params); }
     return LocalSample(pos, 0u, vec3(0.), valid, owner, params);
 }
 
+// Camera-only early rejection before the expensive fork solve.
+fn finish_cylinder(d:u32,s:LocalSample)->LocalSample{
+ var sample_result=s;
+ if NATIVE_CYLINDERS && s.valid && palette[d+12u]==4u{
+  let c=tube_curve(d);
+  if c.margin>0.0{
+   let joined=fork_surface(d,c,s.bary.x,s.pos,oct_decode(s.descriptor>>16u));
+   sample_result.pos=joined.pos;sample_result.valid=joined.valid;
+   sample_result.descriptor=d|(oct_encode(joined.normal)<<16u);
+  }
+ }
+ return sample_result;
+}
+fn cylinder_at(d:u32,axial:f32,f:f32,check_mask:bool,area_sampling:bool)->LocalSample{
+ return finish_cylinder(d,cylinder_base_at(d,axial,f,check_mask,area_sampling));
+}
+fn native_camera_sample(d:u32,uv:vec2<f32>,job:Job)->LocalSample{
+ var s=cylinder_base_at(d,uv.x,uv.y,false,false);
+ // A fork can move the base sample by at most its stored margin.
+ // Wind uses a nonlinear deformation; fail open in that case.
+ if palette[d+12u]==4u{
+  let c=tube_curve(d);
+  if c.margin>0.0&&all(job.wind.xy==vec2<f32>(0.0))&&job.wind.w==0.0{
+   let q=world_point(s.pos,job);
+   let e=vec3<f32>(c.margin*job.origin_scale.w+0.00001);
+   if !visible(Block(q-e,d,q+e,1u)){s.valid=false;return s;}
+  }
+ }
+ return finish_cylinder(d,s);
+}
+// Position-only probes: no fork solve, normal encoding or texture read.
+fn native_probe(d:u32,uv:vec2<f32>)->vec3<f32>{
+ let a=cylinder_end(d);let b=cylinder_end(d+4u);
+ let kind=palette[d+12u];
+ let t=uv.x;let theta=uv.y*6.28318530718;
+ let ring=vec3<f32>(cos(theta),sin(theta),0.0);
+ if kind==4u{
+  let c=tube_curve(d);
+  return cubic_value(tube_center(c),t)+tube_radius(c,t).x*rotate_point(ring,tube_frame(c,t).q);
+ }
+ if kind==3u{
+  let z=sin((t-0.5)*3.14159265359);
+  return a.xyz+a.w*vec3<f32>(ring.xy*sqrt(max(1.0-z*z,0.0)),z);
+ }
+ if kind==1u||kind==2u{
+  let start=kind==1u;
+  let end_ring=select(b,a,start);
+  return end_ring.xyz+rotate_point(ring,cylinder_frame(select(d+10u,d+8u,start)))*(end_ring.w*t);
+ }
+ return mix(a.xyz+a.w*rotate_point(ring,cylinder_frame(d+8u)),
+            b.xyz+b.w*rotate_point(ring,cylinder_frame(d+10u)),t);
+}
 fn native_lengths(d:u32)->vec2<f32>{
  let a=cylinder_end(d);let b=cylinder_end(d+4u);let kind=palette[d+12u];
  if kind==3u{return vec2<f32>(3.14159265*a.w,6.28318531*a.w);}
@@ -325,11 +372,80 @@ fn native_grid_dims(lengths:vec2<f32>,pixels_per_unit:f32,step:f32)->vec2<u32>{
  n=max(floor(n*factor),vec2<f32>(1.0));
  return vec2<u32>(n);
 }
+// Clip in homogeneous camera space before division by depth.
+fn native_clip_edge(a:vec3<f32>,b:vec3<f32>)->f32{
+ let mid=p.screen.xy*0.5+p.atmosphere.zw+f32(p.flags.z);
+ let limit=vec2<f32>(padded());
+ let a0=array<f32,5>(a.z-p.eye_near.w,a.x+mid.x*a.z,(limit.x-mid.x)*a.z-a.x,
+                    a.y+mid.y*a.z,(limit.y-mid.y)*a.z-a.y);
+ let b0=array<f32,5>(b.z-p.eye_near.w,b.x+mid.x*b.z,(limit.x-mid.x)*b.z-b.x,
+                    b.y+mid.y*b.z,(limit.y-mid.y)*b.z-b.y);
+ var lo=0.0;var hi=1.0;
+ for(var k=0u;k<5u;k++){
+  let x=a0[k];let y=b0[k];
+  if x<0.0&&y<0.0{return 0.0;}
+  if x<0.0{lo=max(lo,x/(x-y));}
+  if y<0.0{hi=min(hi,x/(x-y));}
+ }
+ if lo>=hi{return 0.0;}
+ let u=mix(a,b,lo);let w=mix(a,b,hi);
+ return length(w.xy/max(w.z,p.eye_near.w)-u.xy/max(u.z,p.eye_near.w));
+}
+fn native_probe_camera(d:u32,uv:vec2<f32>,job:Job)->vec3<f32>{
+ let q=deform_wind(world_point(native_probe(d,uv),job),0u,job);
+ return vec3<f32>(dot(q,p.right.xyz)*p.right.w,-dot(q,p.up.xyz)*p.screen.z,dot(q,p.forward.xyz));
+}
+fn native_rect(b:Block)->vec2<f32>{
+ if near_depth(b)<=p.eye_near.w{return vec2<f32>(padded());}
+ var lo=vec2<f32>(1e20);var hi=vec2<f32>(-1e20);
+ for(var i=0u;i<8u;i++){
+  let q=vec3<f32>(select(b.lo.x,b.hi.x,(i&1u)!=0u),select(b.lo.y,b.hi.y,(i&2u)!=0u),select(b.lo.z,b.hi.z,(i&4u)!=0u));
+  let xy=projected_pixel(q,dot(q,p.forward.xyz));
+  lo=min(lo,xy);hi=max(hi,xy);
+ }
+ let limit=vec2<f32>(padded());
+ return max(clamp(hi+1.0,vec2<f32>(0.0),limit)-clamp(lo-1.0,vec2<f32>(0.0),limit),vec2<f32>(1.0));
+}
+fn native_limit_grid(n:vec2<u32>,limit:u32)->vec2<u32>{
+ if limit==0u||any(n==vec2<u32>(0u)){return vec2<u32>(0u);}
+ if n.x*n.y<=limit{return n;}
+ let factor=sqrt(f32(limit)/f32(n.x*n.y));
+ var g=max(vec2<u32>(floor(vec2<f32>(n)*factor)),vec2<u32>(1u));
+ if g.x*g.y>limit{
+  if g.x>=g.y{g.x=max(1u,limit/g.y);}else{g.y=max(1u,limit/g.x);}
+ }
+ return g;
+}
 fn native_camera_grid(b:Block,job:Job,uv0:vec2<f32>,uv1:vec2<f32>)->vec2<u32>{
  let bound=native_swept(native_patch_bounds(b,uv0,uv1),job);
  if !visible(bound){return vec2<u32>(0u);}
+ if p.up.w>0.5&&p.flags.y!=0u&&covered(bound){return vec2<u32>(0u);}
+ let rect=native_rect(bound);
+ let step=max(p.lighting.z,0.15);
+ let cap=u32(clamp(ceil(4.0*rect.x*rect.y/(step*step)),4.0,65536.0));
  let lengths=native_lengths(b.start)*(uv1-uv0)*job.origin_scale.w;
- return native_grid_dims(lengths,native_pixel_scale(bound),p.lighting.z);
+ if max(rect.x,rect.y)<=12.0&&near_depth(bound)>p.eye_near.w{
+  return native_limit_grid(native_grid_dims(lengths,native_pixel_scale(bound),step),cap);
+ }
+ var q:array<vec3<f32>,9>;
+ for(var y=0u;y<3u;y++){
+  for(var x=0u;x<3u;x++){
+   let uv=mix(uv0,uv1,vec2<f32>(f32(x),f32(y))*0.5);
+   q[y*3u+x]=native_probe_camera(b.start,uv,job);
+  }
+ }
+ var extent=vec2<f32>(0.0);
+ for(var i=0u;i<3u;i++){
+  extent.x=max(extent.x,native_clip_edge(q[i*3u],q[i*3u+1u])+native_clip_edge(q[i*3u+1u],q[i*3u+2u]));
+  extent.y=max(extent.y,native_clip_edge(q[i],q[i+3u])+native_clip_edge(q[i+3u],q[i+6u]));
+ }
+ // Curved interiors may intersect the view even when probe edges miss.
+ if max(extent.x,extent.y)<0.001{
+  return native_limit_grid(native_grid_dims(lengths,native_pixel_scale(bound),step),min(cap,256u));
+ }
+ let diagonal=length(rect);
+ let n=vec2<u32>(clamp(ceil(min(extent*1.35+vec2<f32>(2.0),vec2<f32>(2.0*diagonal))/step),vec2<f32>(1.0),vec2<f32>(2048.0)));
+ return native_limit_grid(n,cap);
 }
 fn native_split(b:Block,job:Job)->vec2<u32>{
  let kind=palette[b.start+12u];
