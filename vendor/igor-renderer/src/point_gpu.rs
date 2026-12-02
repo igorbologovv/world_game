@@ -5,6 +5,7 @@ use crate::directional_index::{self,DirectionalIndex,RangeSet,MIN_INDEX_BLOCKS};
 #[path="spatial_lod.rs"] mod spatial_lod;
 #[path="bit_packed.rs"] mod bit_packed;
 #[path="recipe_normals.rs"] mod recipe_normals;
+#[path="point_screen.rs"] mod point_screen;
 use bytemuck::{Pod,Zeroable};
 use bevy_tasks::ComputeTaskPool;
 use std::{collections::{BTreeMap,HashMap},mem::size_of};
@@ -136,6 +137,7 @@ pub struct PointRenderer{
  stable_normals:bool,
  native_cylinders:bool,
  compact:bool,
+ screen:Option<point_screen::ScreenRenderer>,
  temporal:Option<TemporalPipeline>,
  temporal_frame:Option<TemporalFrame>,
 }
@@ -396,6 +398,10 @@ impl PointRenderer{
   let cylinders=models.point_sources.iter().any(packed_cache::Source::cylinders);
   let native_cylinders=cylinders&&env("IGOR_DNA_NATIVE",0u32)!=0;
   let compact=compact_dna(native_cylinders);
+  let screen_on=env("IGOR_DNA_SCREEN",0u32)!=0;
+  if screen_on&&(!compact||env("IGOR_WIND",1u32)!=0||env("IGOR_DNA_TEMPORAL",0u32)!=0){
+   return Err("DNA_SCREEN requires NATIVE=1 COMPACT=1 WIND=0 TEMPORAL=0".into());
+  }
   let shadow_bytes=if compact{4}else{SHADOW_BYTES};
   if model_bytes.saturating_add(shadow_bytes)>budget{return Err("packed models exceed GPU budget; lower IGOR_DENSE_POINTS or IGOR_LIBRARY_DENSE_POINTS".into());}
   if cylinders&&(!procedural||spatial||models.point_sources.iter().any(|source|!source.cylinders())){
@@ -535,10 +541,16 @@ impl PointRenderer{
   let composite_pl=d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor{label:None,bind_group_layouts:&[Some(&composite_layout)],immediate_size:0});
   let composite_shader=d.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("Igor point depth composite"),source:wgpu::ShaderSource::Wgsl(composite_source(compact).into())});
   let stride=(size_of::<Params>() as u64).div_ceil(u64::from(limits.min_uniform_buffer_offset_alignment).max(1))*u64::from(limits.min_uniform_buffer_offset_alignment).max(1);
-  let radius=if native_cylinders{
+  let screen=if screen_on{
+   let renderer=point_screen::ScreenRenderer::new(d,models)?;
+   static_bytes+=renderer.static_bytes();
+   if static_bytes>budget{return Err("DNA screen static buffers exceed GPU budget".into());}
+   Some(renderer)
+  }else{None};
+  let radius=if screen_on{0}else if native_cylinders{
    if compact&&temporal_layers(){env("IGOR_DNA_GUARD_PX",16u32).min(32)}else{0}
   }else{env("IGOR_SPLAT_RADIUS",2u32).min(12)};
-  Ok(Self{pages,templates,palettes,sun_depth,materials,atlas,atlas_sampler,alpha_masks,procedural,submitted:[0;128],dirs,index_mode,adaptive:false,work:PointWork::default(),receiver:crate::shadow_receiver::Receiver::new(d),shadow_cache:None,fused,packed_jobs,stable_normals,native_cylinders,compact,temporal:(compact&&env("IGOR_DNA_TEMPORAL",0u32)!=0).then(||TemporalPipeline::new(d)),temporal_frame:None,layout,composite_layout,composite_pl,composite_shader,pipelines:HashMap::new(),compute,targets:None,stride,static_bytes,budget,radius})
+  Ok(Self{pages,templates,palettes,sun_depth,materials,atlas,atlas_sampler,alpha_masks,procedural,submitted:[0;128],dirs,index_mode,adaptive:false,work:PointWork::default(),receiver:crate::shadow_receiver::Receiver::new(d),shadow_cache:None,fused,packed_jobs,stable_normals,native_cylinders,compact,screen,temporal:(compact&&env("IGOR_DNA_TEMPORAL",0u32)!=0).then(||TemporalPipeline::new(d)),temporal_frame:None,layout,composite_layout,composite_pl,composite_shader,pipelines:HashMap::new(),compute,targets:None,stride,static_bytes,budget,radius})
  }
  fn ensure_targets(&mut self,d:&wgpu::Device,w:u32,h:u32,jobs:u64,uniforms:u64,mark_bytes:u64)->Result<(),Error>{
   let r=self.radius;
@@ -736,9 +748,10 @@ impl PointRenderer{
   let templates=&self.templates;
   // Split large regions as well as small ones; keep conservative bounds.
   let mut chunks=Vec::new();
+  let chunk_size=if self.screen.is_some(){8}else{256};
   for (region_id,source) in regions.iter().enumerate(){
-   for start in (0..source.region.placed.len()).step_by(256){
-    chunks.push((region_id,start,(start+256).min(source.region.placed.len())));
+   for start in (0..source.region.placed.len()).step_by(chunk_size){
+    chunks.push((region_id,start,(start+chunk_size).min(source.region.placed.len())));
    }
   }
   let mut candidates:Vec<Candidate>=parallel_chunks(&chunks,1,|_,chunks|{
@@ -797,6 +810,35 @@ impl PointRenderer{
    candidates.truncate(65535);
   }
   let cull_ms=cull_start.elapsed().as_secs_f32()*1000.0;
+  if self.screen.is_some(){
+   let p=Params{
+    eye_near:eye_in_chunk.extend(near_plane).to_array(),forward:cam.forward.extend(0.0).to_array(),
+    right:cam.right.extend(focal_x).to_array(),up:cam.up.extend(1.0).to_array(),
+    screen:[w as f32,h as f32,focal,0.0],flags:[0;4],
+    wind:[wind_dir.x,wind_dir.z,if native_view(){ref_anchor.length() as f32}else{0.0},env("IGOR_FOG_DENSITY",0.0018f32).clamp(0.0,0.03)],
+    sun:sun.extend(0.0).to_array(),shadow0:[0.0;4],shadow1:[0.0;4],
+    lighting:[lighting as u32 as f32,ao as u32 as f32,0.0,4.0],
+    atmosphere:[cam.exposure_scale,0.0,pixel_offset[0],pixel_offset[1]],
+    viewport:[view.viewport_origin[0] as f32,view.viewport_origin[1] as f32,0.0,0.0],
+   };
+   let plan=self.screen.as_ref().unwrap().plan(&candidates,&p)?;
+   self.ensure_targets(d,w,h,0,self.stride,0)?;
+   self.pipeline(d,key);
+   let target=self.targets.as_ref().unwrap();
+   let extra_budget=self.budget.saturating_sub(self.static_bytes)
+    .saturating_sub(target.pixels.size()+target.jobs.size()+target.uniform.size()+target.fused_keys.as_ref().unwrap().size()+8);
+   self.screen.as_mut().unwrap().encode(d,q,encoder,target,&self.materials,&self.atlas,&self.atlas_sampler,&self.alpha_masks,&p,&plan,extra_budget,&mut profile)?;
+   let mut stats=Stats::default();
+   for instance in &plan.instances{
+    let model=instance.info[1] as usize;
+    self.submitted[model]+=1;
+    stats.levels[0]+=1;
+   }
+   self.work=PointWork{index_mode:self.index_mode,workers:planner_workers(),cull_ms,
+    baseline:plan.refs,kept:plan.refs,scheduled:plan.node_upper,dispatches:1,
+    plan_ms:plan_start.elapsed().as_secs_f32()*1000.0,..Default::default()};
+   return Ok(stats);
+  }
   let index_start=std::time::Instant::now();
   let mut stats=Stats::default();
   let lod=std::env::var("IGOR_FOREST_LOD").as_deref()!=Ok("0");

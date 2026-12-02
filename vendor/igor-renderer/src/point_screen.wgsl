@@ -1,0 +1,190 @@
+// One invocation owns one pixel for the entire frame. No atomic operations.
+const MISS:f32=1e30;
+const TAU:f32=6.28318530718;
+struct Ray{origin:vec3<f32>,dir:vec3<f32>,ex:vec3<f32>,ey:vec3<f32>}
+struct Hit{z:f32,descriptor:u32,uv:vec2<f32>,normal:vec3<f32>}
+fn empty_hit()->Hit{return Hit(MISS,0u,vec2<f32>(0.0),vec3<f32>(0.0,1.0,0.0));}
+fn box_interval(n:Node,r:Ray,limit:f32)->vec2<f32>{
+ var lo=p.eye_near.w;var hi=limit;
+ for(var i=0u;i<3u;i++){
+  if abs(r.dir[i])<1e-12{
+   if r.origin[i]<n.lo[i]||r.origin[i]>n.hi[i]{return vec2<f32>(MISS,-MISS);}
+  }else{
+   let a=(n.lo[i]-r.origin[i])/r.dir[i];let b=(n.hi[i]-r.origin[i])/r.dir[i];
+   lo=max(lo,min(a,b));hi=min(hi,max(a,b));
+  }
+ }
+ return vec2<f32>(lo,hi);
+}
+fn roots(a:f32,b:f32,c:f32)->vec2<f32>{
+ // a*z*z + 2*b*z + c
+ if abs(a)<1e-12{
+  if abs(b)<1e-12{return vec2<f32>(MISS);}
+  return vec2<f32>(-c/(2.0*b),MISS);
+ }
+ let disc=b*b-a*c;if disc<0.0{return vec2<f32>(MISS);}
+ let q=-b-select(-sqrt(disc),sqrt(disc),b>=0.0);
+ if abs(q)<1e-12{return vec2<f32>(-b/a);}
+ let x=q/a;let y=c/q;return vec2<f32>(min(x,y),max(x,y));
+}
+fn angle(v:vec3<f32>,q:vec4<f32>)->f32{
+ let local=rotate_point(v,vec4<f32>(-q.xyz,q.w));
+ return fract(atan2(local.y,local.x)/TAU+1.0);
+}
+struct Surface{sample_result:LocalSample,dt:vec3<f32>,df:vec3<f32>}
+fn surface_eval(d:u32,uv:vec2<f32>)->Surface{
+ let t=uv.x;let f=fract(uv.y);
+ let a=cylinder_end(d);let b=cylinder_end(d+4u);
+ let sn=sin(f*TAU);let cs=cos(f*TAU);
+ let ring=vec3<f32>(cs,sn,0.0);let angular=vec3<f32>(-sn,cs,0.0);
+ var dt=vec3<f32>(0.0);var df=vec3<f32>(0.0);
+ var s=cylinder_base_at(d,t,f,false,false);
+ if palette[recipe_base+d+12u]==4u{
+  let c=tube_curve(d);let frame=tube_frame(c,t);
+  let radial=rotate_point(ring,frame.q);let r=tube_radius(c,t);
+  dt=cubic_derivative(tube_center(c),t)+r.y*radial+r.x*cross(frame.omega,radial);
+  df=rotate_point(angular,frame.q)*(r.x*TAU);
+  if fork_ring_near(d,cubic_value(tube_center(c),t),r.x,c.margin){
+   // Use the same joined surface as native DNA. Finite differences
+   // only in the fork neighbourhood, not on ordinary bark.
+   s=finish_cylinder(d,s);
+   let a_t=max(0.0,t-0.001);let b_t=min(1.0,t+0.001);
+   let x=cylinder_at(d,a_t,f,false,false);let y=cylinder_at(d,b_t,f,false,false);
+   dt=(y.pos-x.pos)/max(b_t-a_t,1e-5);
+   let u=cylinder_at(d,t,fract(f-0.001),false,false);let v=cylinder_at(d,t,fract(f+0.001),false,false);
+   df=(v.pos-u.pos)*500.0;
+  }
+ }else{
+  let q0=cylinder_frame(d+8u);let q1=cylinder_frame(d+10u);
+  dt=b.xyz+rotate_point(ring,q1)*b.w-a.xyz-rotate_point(ring,q0)*a.w;
+  df=mix(rotate_point(angular,q0)*a.w,rotate_point(angular,q1)*b.w,t)*TAU;
+ }
+ return Surface(s,dt,df);
+}
+fn accept(d:u32,r:Ray,s:LocalSample,limit:f32)->Hit{
+ let z=dot(s.pos-r.origin,r.dir)/dot(r.dir,r.dir);
+ // z is camera forward depth, even after the uniform local scale.
+ if !s.valid||!(z>=p.eye_near.w&&z<limit){return empty_hit();}
+ let v=s.pos-r.origin-r.dir*z;
+ // Subpixel residual in model space. Do not invent coverage by splatting.
+ let tolerance=max(0.000001,0.10*z*length(r.dir)/max(p.right.w,p.screen.z));
+ if dot(v,v)>tolerance*tolerance||!mask_coverage(s.descriptor,s.bary){return empty_hit();}
+ return Hit(z,d,s.bary,oct_decode(s.descriptor>>16u));
+}
+fn refine(d:u32,r:Ray,uv0:vec2<f32>,limit:f32)->Hit{
+ var uv=uv0;
+ for(var i=0u;i<5u;i++){
+  let s=surface_eval(d,uv);
+  let v=s.sample_result.pos-r.origin;
+  let residual=vec2<f32>(dot(v,r.ex),dot(v,r.ey));
+  let a=vec2<f32>(dot(s.dt,r.ex),dot(s.dt,r.ey));
+  let b=vec2<f32>(dot(s.df,r.ex),dot(s.df,r.ey));
+  let det=a.x*b.y-a.y*b.x;
+  if abs(det)<1e-14{break;}
+  let delta=vec2<f32>(b.y*residual.x-b.x*residual.y,a.x*residual.y-a.y*residual.x)/det;
+  if dot(delta,delta)<1e-12{break;}
+  uv=vec2<f32>(clamp(uv.x-clamp(delta.x,-0.4,0.4),0.0,1.0),fract(uv.y-clamp(delta.y,-0.20,0.20)));
+ }
+ return accept(d,r,cylinder_at(d,uv.x,uv.y,false,false),limit);
+}
+// Chord-frustum roots seed the bounded inverse solve on the original
+// Hermite surface. Split the chord on curved spans if the coarse seed
+// misses. This is a numerical intersection, not a proof of all roots.
+fn chord_hits(d:u32,r:Ray,a:vec4<f32>,b:vec4<f32>,t0:f32,t1:f32,limit:f32)->Hit{
+ var best=empty_hit();
+ let v=b.xyz-a.xyz;let l2=dot(v,v);if l2<1e-14{return best;}
+ let o=r.origin-a.xyz;let u=dot(o,v)/l2;let du=dot(r.dir,v)/l2;
+ let ro=o-v*u;let rd=r.dir-v*du;let dr=b.w-a.w;
+ let radius=a.w+dr*u;let slope=dr*du;
+ let zroots=roots(dot(rd,rd)-slope*slope,dot(ro,rd)-radius*slope,dot(ro,ro)-radius*radius);
+ for(var i=0u;i<2u;i++){
+  let z=zroots[i];let s=u+du*z;
+  if !(z>=p.eye_near.w&&z<min(limit,best.z)&&s>=-0.3&&s<=1.3){continue;}
+  let t=mix(t0,t1,clamp(s,0.0,1.0));
+  let pos=r.origin+r.dir*z;
+  var center=mix(cylinder_end(d).xyz,cylinder_end(d+4u).xyz,t);
+  var q=normalize(mix(cylinder_frame(d+8u),cylinder_frame(d+10u),t));
+  if palette[recipe_base+d+12u]==4u{let c=tube_curve(d);center=cubic_value(tube_center(c),t);q=tube_frame(c,t).q;}
+  let hit=refine(d,r,vec2<f32>(t,angle(pos-center,q)),min(limit,best.z));
+  if hit.z<best.z{best=hit;}
+ }
+ return best;
+}
+fn intersect(d:u32,r:Ray,interval:vec2<f32>,limit:f32)->Hit{
+ let a=cylinder_end(d);let b=cylinder_end(d+4u);let kind=palette[recipe_base+d+12u];
+ var best=empty_hit();
+ if kind==3u{
+  let o=r.origin-a.xyz;
+  let zr=roots(dot(r.dir,r.dir),dot(o,r.dir),dot(o,o)-a.w*a.w);
+  for(var i=0u;i<2u;i++){
+   let z=zr[i];if !(z>=p.eye_near.w&&z<min(limit,best.z)){continue;}
+   let n=normalize(o+r.dir*z);
+   let uv=vec2<f32>((n.z+1.0)*0.5,fract(atan2(n.y,n.x)/TAU+1.0));
+   let h=accept(d,r,cylinder_at(d,uv.x,uv.y,false,true),min(limit,best.z));
+   if h.z<best.z{best=h;}
+  }
+  return best;
+ }
+ if kind==1u||kind==2u{
+  let start=kind==1u;let e=select(b,a,start);
+  let q=cylinder_frame(select(d+10u,d+8u,start));let n=rotate_point(vec3<f32>(0.0,0.0,1.0),q);
+  let denom=dot(r.dir,n);if abs(denom)<1e-10{return best;}
+  let z=dot(e.xyz-r.origin,n)/denom;if !(z>=p.eye_near.w&&z<limit){return best;}
+  let v=r.origin+r.dir*z-e.xyz;let rad=dot(v,v)/max(e.w*e.w,1e-14);
+  if rad>1.0{return best;}
+  return accept(d,r,cylinder_at(d,rad,angle(v,q),false,true),limit);
+ }
+ best=chord_hits(d,r,a,b,0.0,1.0,limit);
+ if kind==4u&&best.z==MISS{
+  let c=tube_curve(d);let center=tube_center(c);
+  let mid=vec4<f32>(cubic_value(center,0.5),tube_radius(c,0.5).x);
+  best=chord_hits(d,r,a,mid,0.0,0.5,limit);
+  let other=chord_hits(d,r,mid,b,0.5,1.0,min(limit,best.z));if other.z<best.z{best=other;}
+  // Near tangent/fork bulges can have no chord root. Try a local seed
+  // from the middle of the conservative ray interval.
+  if best.z==MISS{
+   let pos=r.origin+r.dir*((interval.x+interval.y)*0.5);
+   let chord=b.xyz-a.xyz;let t=clamp(dot(pos-a.xyz,chord)/max(dot(chord,chord),1e-14),0.0,1.0);
+   best=refine(d,r,vec2<f32>(t,angle(pos-cubic_value(center,t),tube_frame(c,t).q)),limit);
+  }
+ }
+ return best;
+}
+@compute @workgroup_size(8,8,1)
+fn screen_render(@builtin(global_invocation_id) id:vec3<u32>,@builtin(workgroup_id) group:vec3<u32>){
+ let size=vec2<u32>(p.screen.xy);
+ if any(id.xy>=size){return;}
+ let xy=(vec2<f32>(id.xy)+0.5-p.screen.xy*0.5-p.atmosphere.zw)/vec2<f32>(p.right.w,p.screen.z);
+ let ray=p.forward.xyz+p.right.xyz*xy.x-p.up.xyz*xy.y;
+ let ex=normalize(cross(ray,p.up.xyz));let ey=normalize(cross(ray,ex));
+ let tile=group.x+group.y*((size.x+7u)/8u);
+ let first=lists[2u*tile];let count=lists[2u*tile+1u];
+ var best=empty_hit();var winner=0u;
+ for(var j=0u;j<count;j++){
+  let at=first+j*3u;let lower=bitcast<f32>(lists[at+2u]);
+  // Sorted by conservative lower depth, not object center. A filled
+  // pixel stops only when no remaining subtree can be nearer.
+  if lower>=best.z{break;}
+  let instance_id=lists[at];let instance=instances[instance_id];recipe_base=instance.info.x;
+  let r=Ray(instance.origin_scale.xyz,rotate_point(ray,instance.inverse)*instance.origin_scale.w,rotate_point(ex,instance.inverse),rotate_point(ey,instance.inverse));
+  var i=lists[at+1u];let end=nodes[i].escape;
+  while i<end{
+   let n=nodes[i];let interval=box_interval(n,r,best.z);
+   if interval.x>interval.y||interval.x>=best.z{i=n.escape;continue;}
+   if n.descriptor!=0xffffffffu{
+    let h=intersect(n.descriptor,r,interval,best.z);
+    if h.z<best.z{best=h;winner=instance_id;}
+   }
+   i+=1u;
+  }
+ }
+ var packed=u64(0u);
+ if best.z<MISS{
+  let instance=instances[winner];recipe_base=instance.info.x;
+  let local_normal=oct_encode(best.normal);
+  let rgb=vec3<u32>(round(detailed_rgb(best.descriptor|(local_normal<<16u),best.uv)*vec3<f32>(31.0,63.0,31.0)));
+  let normal=oct_encode(rotate_point(best.normal,vec4<f32>(-instance.inverse.xyz,instance.inverse.w)));
+  packed=(u64(~bitcast<u32>(best.z))<<32u)|u64((normal<<16u)|rgb.x|(rgb.y<<5u)|(rgb.z<<11u));
+ }
+ output_keys[id.x+id.y*size.x]=packed;
+}
