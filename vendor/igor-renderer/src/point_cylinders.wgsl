@@ -112,6 +112,27 @@ fn fork_distance(c:TubeCurve,pos:vec3<f32>,seed:f32)->ForkDistance{
  return ForkDistance(side,n,t,false);
 }
 struct ForkSurface { pos:vec3<f32>, normal:vec3<f32>, valid:bool }
+fn fork_vec(at:u32)->vec3<f32>{
+ return bitcast<vec3<f32>>(vec3<u32>(palette[at],palette[at+1u],palette[at+2u]));
+}
+fn fork_link_near(at:u32,pos:vec3<f32>,radius:f32)->bool{
+ let reach=bitcast<f32>(palette[at+7u])+radius;
+ let delta=pos-fork_vec(at+4u);
+ if dot(delta,delta)>reach*reach{return false;}
+ let lo=fork_vec(at+8u);let hi=fork_vec(at+11u);
+ let gap=max(max(lo-pos,pos-hi),vec3<f32>(0.0));
+ return dot(gap,gap)<=radius*radius;
+}
+fn fork_ring_near(d:u32,center:vec3<f32>,radius:f32,margin:f32)->bool{
+ let table=palette[254u];
+ if table==0u||margin<=0.0{return false;}
+ let row=table+2u*((d-256u)/24u);
+ let first=palette[row];let links=palette[row+1u];
+ for(var j=0u;j<links;j++){
+  if fork_link_near(first+14u*j,center,radius+margin){return true;}
+ }
+ return false;
+}
 // Project the two exposed source patches onto the same local smooth-min
 // envelope. Interior source samples are discarded. The short Newton solve
 // uses tangent-plane distances: no ray marching, triangles or point buffer.
@@ -122,12 +143,9 @@ fn fork_surface(d:u32,own:TubeCurve,t:f32,pos:vec3<f32>,normal:vec3<f32>)->ForkS
  let first=palette[row];let count_links=palette[row+1u];
  var x=pos;var n=normal;
  for(var j=0u;j<count_links;j++){
-  let at=first+8u*j;
+  let at=first+14u*j;
   let k0=bitcast<f32>(palette[at+3u]);
-  let center=bitcast<vec3<f32>>(vec3<u32>(palette[at+4u],palette[at+5u],palette[at+6u]));
-  let reach=bitcast<f32>(palette[at+7u]);
-  let delta=x-center;
-  if dot(delta,delta)>reach*reach {continue;}
+  if !fork_link_near(at,x,0.0){continue;}
   let other=tube_curve(palette[at]);
   let hit=fork_distance(other,x,bitcast<f32>(palette[at+1u]));
   let child_t=select(hit.t,t,palette[at+2u]==1u);
@@ -249,6 +267,39 @@ fn finish_cylinder(d:u32,s:LocalSample)->LocalSample{
 }
 fn cylinder_at(d:u32,axial:f32,f:f32,check_mask:bool,area_sampling:bool)->LocalSample{
  return finish_cylinder(d,cylinder_base_at(d,axial,f,check_mask,area_sampling));
+}
+// Center, frame and differential are shared by angular sites.
+struct NativeRing {
+ center:vec3<f32>, velocity:vec3<f32>, ex:vec3<f32>, ey:vec3<f32>,
+ omega:vec3<f32>, radius:vec2<f32>, t:f32, linked:u32,
+}
+fn native_ring(c:TubeCurve,d:u32,t:f32)->NativeRing{
+ let axis=tube_center(c);
+ let frame=tube_frame(c,t);
+ let center=cubic_value(axis,t);
+ let r=tube_radius(c,t);
+ return NativeRing(center,cubic_derivative(axis,t),
+   rotate_point(vec3<f32>(1.0,0.0,0.0),frame.q),
+   rotate_point(vec3<f32>(0.0,1.0,0.0),frame.q),
+   frame.omega,r,t,u32(fork_ring_near(d,center,r.x,c.margin)));
+}
+fn native_ring_radial(r:NativeRing,f:f32)->vec3<f32>{
+ let theta=f*6.28318530718;
+ return r.ex*cos(theta)+r.ey*sin(theta);
+}
+fn native_ring_normal(r:NativeRing,radial:vec3<f32>)->vec3<f32>{
+ let angular=cross(cross(r.ex,r.ey),radial);
+ let dt=r.velocity+r.radius.y*radial+r.radius.x*cross(r.omega,radial);
+ let n=cross(angular,dt);
+ if dot(n,n)>1e-14{return normalize(n);}
+ return radial;
+}
+fn native_ring_t(i:u32,n:u32,uv0:vec2<f32>,uv1:vec2<f32>)->f32{
+ return mix(uv0.x,uv1.x,(f32(i)+0.5)/f32(n));
+}
+fn native_ring_f(i:u32,n:u32,row:u32,uv0:vec2<f32>,uv1:vec2<f32>)->f32{
+ let phase=select(0.25,0.75,(row&1u)!=0u);
+ return mix(uv0.y,uv1.y,(f32(i)+phase)/f32(n));
 }
 fn native_camera_sample(d:u32,uv:vec2<f32>,job:Job)->LocalSample{
  var s=cylinder_base_at(d,uv.x,uv.y,false,false);

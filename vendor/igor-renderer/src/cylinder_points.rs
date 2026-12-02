@@ -195,7 +195,7 @@ pub(crate) fn source(
         // A compact per-domain adjacency table. Each link stores the other
         // descriptor, the attachment parameters, blend width and local
         // influence sphere. No per-point junction data is allocated.
-        let mut links=vec![Vec::<[u32;8]>::new();domains.len()];
+        let mut links=vec![Vec::<[u32;14]>::new();domains.len()];
         for (i,c) in cylinders.iter().enumerate() {
             if c.fork_parent==u32::MAX {continue;}
             let p=c.fork_parent as usize;
@@ -209,10 +209,15 @@ pub(crate) fn source(
             if k<=1e-7 {continue;}
             let span=Vec3::from_slice(&c.start).distance(Vec3::from_slice(&c.end))*scale;
             let reach=(span+r*3.0).max(4.0*r);
-            let record=|other:u32,seed:f32,role:u32| [
-                other,seed.to_bits(),role,k.to_bits(),center.x.to_bits(),
-                center.y.to_bits(),center.z.to_bits(),reach.to_bits()
-            ];
+            let record=|other:u32,seed:f32,role:u32| {
+                let bound=&domains[(other as usize-PALETTE)/WORDS];
+                let lo=bound.lo-Vec3::splat(k+0.0001);
+                let hi=bound.hi+Vec3::splat(k+0.0001);
+                [other,seed.to_bits(),role,k.to_bits(),center.x.to_bits(),
+                 center.y.to_bits(),center.z.to_bits(),reach.to_bits(),
+                 lo.x.to_bits(),lo.y.to_bits(),lo.z.to_bits(),
+                 hi.x.to_bits(),hi.y.to_bits(),hi.z.to_bits()]
+            };
             links[((a as usize)-PALETTE)/WORDS].push(record(b,0.0,0));
             links[((b as usize)-PALETTE)/WORDS].push(record(a,c.fork_t,1));
         }

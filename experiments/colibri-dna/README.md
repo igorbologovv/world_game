@@ -135,3 +135,21 @@ is limited to spans with nearby fork links, but has not been timed.
 Native camera density uses projected surface probes clipped against the near plane and viewport, rather than only the closest AABB depth. A clipped footprint bounds each grid (maximum 65,536 sites). Tiny domains retain a cheap estimate. Existing Hi-Z can reject complete patches. Base samples whose entire fork displacement sphere is outside the frustum skip the fork solve; wind fails open. The common single-pixel reduction is unchanged.
 
 The camera pass reserves actual generated sites with a GPU atomic compare/exchange against the interactive budget. Zero selects 4 million; the hard safety ceiling is 16 million. Shadows are separate. The native seed pass is disabled to prioritize closer bands. Comma/period change the budget. Allocation within a band is opportunistic, not a fair screen-error allocator; exhausted budgets can omit surfaces. Probe density is approximate and can undersample. Aggressive backface rejection is not enabled because open ends and fork geometry can make it incorrect. No GPU validation or performance measurement has been done for this change.
+
+### Ring-coherent native evaluation
+
+Native smooth tubes share center, radius, frame, and derivatives across angular
+samples. Near workgroups use up to 16 shared ring records; far lanes reuse a
+ring in their inner loop. Angular samples are staggered. Expanded AABBs in
+fork links reject unrelated spans before the nonlinear distance solve; whole
+rings can skip junction evaluation. Unmoved samples use the existing exact
+live pixel depth test before computing normals, rather than dropping all
+back-facing geometry. Moved junction samples retain the conservative path.
+No triangle, enlarged pixel, or intermediate point buffer is introduced.
+
+`IGOR_DNA_RING_CACHE=0` selects the preceding camera sampling order and
+per-site evaluator (tightened fork bounds still apply). Try
+`IGOR_DNA_PIXEL_STEP=1.0` for denser coverage. The hard frame budget remains.
+Neither the staggered grid nor depth rejection guarantees hole-free coverage.
+The fork bounds exclude spurious long-distance influences of the approximate
+ring-plane solver. This change has not been GPU-validated or timed.

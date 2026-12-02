@@ -208,7 +208,8 @@ fn native_scene(pixel:vec2<f32>,tree:vec4<f32>,tree_z:f32)->FragmentOut{
 "#;
 // The two geometry sources specialize only the shared input decoder.
 fn point_shader(source: &str, packed_jobs: bool, packed_segments: bool, cylinders: bool, native_cylinders: bool) -> String {
- format!("const CYLINDER_POINTS: bool = {cylinders};\nconst NATIVE_CYLINDERS: bool = {native_cylinders};\n{}\n{}",
+ let ring_cache=native_cylinders&&env("IGOR_DNA_RING_CACHE",1u32)!=0;
+ format!("const CYLINDER_POINTS: bool = {cylinders};\nconst NATIVE_CYLINDERS: bool = {native_cylinders};\nconst NATIVE_RING_CACHE: bool = {ring_cache};\n{}\n{}",
     bit_packed::shader(source,packed_jobs,packed_segments),include_str!("point_cylinders.wgsl"))
 }
 
