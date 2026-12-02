@@ -145,8 +145,9 @@ struct TemporalPose{
  projection:[f32;4],size:[u32;2],near:f32,
 }
 #[derive(Clone,Copy)]
-struct TemporalFrame{key:TemporalPose,last:TemporalPose,scene:u64,age:u32}
+struct TemporalFrame{key:TemporalPose,last:TemporalPose,scene:u64,age:u32,cursor:usize,last_motion:std::time::Instant}
 struct TemporalPipeline{layout:wgpu::BindGroupLayout,pipe:wgpu::ComputePipeline}
+#[derive(Clone)]
 struct TemporalTargets{history:wgpu::Buffer,uniform:wgpu::Buffer,bind:wgpu::BindGroup}
 #[repr(C)]
 #[derive(Clone,Copy,Pod,Zeroable)]
@@ -203,6 +204,43 @@ fn temporal_scene(regions:&[PointRegion<'_>],budget:u64,step:f32,lod:bool)->u64{
   }
  }
  h.finish()
+}
+// Rotate through small domain chunks, charging worst-case padded dispatch width.
+fn repair_groups(groups:&mut BTreeMap<(usize,u32,bool),Vec<Job>>,cursor:usize,limit:u64)->usize{
+ let mut chunks=Vec::new();
+ for (&key,group) in groups.iter(){
+  let width=if key.1>=2{128u32}else{8u32};
+  let charge=if key.1>=2{128u64}else{1024u64};
+  for job in group{
+   for begin in (0..job.n).step_by(width as usize){
+    let end=(begin+width).min(job.n);
+    let mut ranges=Vec::with_capacity(4);
+    let mut previous=0u32;
+    for k in 0..4{
+     let last=job.range_ends[k];
+     let a=begin.max(previous);let b=end.min(last);
+     if a<b{ranges.push((job.range_starts[k]+a-previous,job.range_starts[k]+b-previous));}
+     previous=last;
+    }
+    let (starts,ends,n)=RangeSet::exact(&ranges).packed();
+    if n==0{continue;}
+    let mut part=*job;
+    part.range_starts=starts;part.range_ends=ends;part.n=n;
+    chunks.push((key,part,charge));
+   }
+  }
+ }
+ groups.clear();
+ if chunks.is_empty(){return 0;}
+ let start=cursor%chunks.len();
+ let mut spent=0u64;let mut taken=0usize;
+ while taken<chunks.len(){
+  let (key,job,charge)=chunks[(start+taken)%chunks.len()];
+  if spent+charge>limit{break;}
+  groups.entry(key).or_default().push(job);
+  spent+=charge;taken+=1;
+ }
+ (start+taken.max(1))%chunks.len()
 }
 fn native_view()->bool{std::env::var("IGOR_NATIVE_VIEW").as_deref()==Ok("1")&&env("IGOR_POINT_FOREST",1u32)!=0}
 const COMPOSITE:&str=r#"
@@ -475,8 +513,15 @@ impl PointRenderer{
   let jobs=buf(d,"Igor frame point jobs",jb,wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_DST);
   let uniform=buf(d,"Igor point parameters",ub,wgpu::BufferUsages::UNIFORM|wgpu::BufferUsages::COPY_DST);
   let pixels=buf(d,"Igor point depth owner Hi-Z",pb,wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_DST|wgpu::BufferUsages::COPY_SRC);
-  let fused_keys=self.fused.then(||buf(d,"Igor packed 64-bit winners",fused_bytes,wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_DST|wgpu::BufferUsages::COPY_SRC));
-  let temporal=self.temporal.as_ref().map(|t|t.targets(d,fused_keys.as_ref().expect("temporal winner buffer"),fused_bytes));
+  // Preserve same-size temporal resources across scratch capacity changes.
+  let previous=self.targets.as_ref().filter(|t|self.temporal.is_some()&&t.temporal.is_some()&&t.width==w&&t.height==h&&t.radius==r);
+  let preserved=previous.is_some();
+  let fused_keys=if let Some(t)=previous{t.fused_keys.clone()}else{
+   self.fused.then(||buf(d,"Igor packed 64-bit winners",fused_bytes,wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_DST|wgpu::BufferUsages::COPY_SRC))
+  };
+  let temporal=if let Some(t)=previous{t.temporal.clone()}else{
+   self.temporal.as_ref().map(|t|t.targets(d,fused_keys.as_ref().expect("temporal winner buffer"),fused_bytes))
+  };
   let (tw,th)=if self.compact{(1,1)}else{(w,h)};
   let image=tex(d,tw,th,wgpu::TextureFormat::Rgba8Unorm);
   let depth=tex(d,tw,th,wgpu::TextureFormat::R32Float);
@@ -510,7 +555,7 @@ impl PointRenderer{
    wgpu::BindGroupEntry{binding:2,resource:uniform_binding()},
   ]})};
   if self.compact{eprintln!("Igor compact DNA: {} winner bytes, {} hierarchy/counter bytes, no full-screen resolve textures or shadow maps",fused_bytes,pb);}
-  self.temporal_frame=None;
+  if !preserved{self.temporal_frame=None;}
   self.targets=Some(Targets{temporal,width:w,height:h,radius:r,job_capacity:jb,uniform_capacity:ub,mark_capacity,pixels,jobs,uniform,binds,fused_keys,fused_binds,present});
   Ok(())
  }
@@ -799,6 +844,28 @@ impl PointRenderer{
    work.shadow_baseline+=counters.shadow_baseline;work.shadow_kept+=counters.shadow_kept;
    work.seed_blocks+=counters.seed_blocks;work.shadow_samples+=counters.shadow_samples;
   }
+  let pose=TemporalPose{eye,forward:cam.forward,right:cam.right,up:cam.up,
+   projection:[focal_x,focal,pixel_offset[0],pixel_offset[1]],size:[w,h],near:near_plane};
+  let temporal_on=self.temporal.is_some()&&!wind_on&&self.radius==0;
+  let temporal_scene_id=if temporal_on{temporal_scene(regions,native_budget,env("IGOR_DNA_PIXEL_STEP",0.8f32).clamp(0.15,4.0),lod)}else{0};
+  let recurrent=temporal_on&&env("IGOR_DNA_RECURRENT",0u32)!=0;
+  let recurrent_old=self.temporal_frame.filter(|f|recurrent&&f.scene==temporal_scene_id
+   &&f.last.size==pose.size&&f.last.projection==pose.projection&&f.last.near==pose.near);
+  let recurrent_move=recurrent_old.is_some_and(|f|f.last!=pose);
+  let settle_ms=env("IGOR_DNA_SETTLE_MS",120u64).min(2000);
+  let recurrent_idle=recurrent_old.is_some_and(|f|f.last==pose&&
+   (f.age==0||f.last_motion.elapsed().as_millis()<u128::from(settle_ms)));
+  let mut repair_cursor=0usize;
+  if recurrent_move{
+   let safety=env("IGOR_DNA_MAX_TRAVERSAL",500_000u64);
+   let limit=env("IGOR_DNA_REPAIR_TRAVERSAL",8192u64).clamp(128,65536);
+   let limit=if safety==0{limit}else{limit.min(safety)};
+   repair_cursor=repair_groups(&mut groups,recurrent_old.unwrap().cursor,limit);
+   work.kept=groups.values().flatten().map(|j|u64::from(j.n)).sum();
+   work.seed_blocks=0;
+  }else if recurrent_idle{
+   groups.clear();work.kept=0;work.seed_blocks=0;
+  }
   let mut jobs=Vec::new();let mut batches=Vec::new();let mut shadow_batches=Vec::new();
   for (map,out) in [(groups,&mut batches),(shadows,&mut shadow_batches)]{
    for ((page,band,seed),mut group) in map{
@@ -930,24 +997,25 @@ impl PointRenderer{
    atmosphere:[cam.exposure_scale,(u32::from(hierarchy)| (u32::from(shared)<<1) | (near_density<<2) | (far_smooth<<6) | (small_headers<<7) | (live_z<<8) | (shadow_basis<<9) | (u32::from(self.stable_normals)<<10)) as f32,pixel_offset[0],pixel_offset[1]],
    viewport:[view.viewport_origin[0] as f32,view.viewport_origin[1] as f32,if self.compact{0.0}else{env("IGOR_FOREST_HIZ_REFINE",1u32).min(1) as f32},env("IGOR_FOREST_EARLY_Z",1u32).min(1) as f32],
   };
-  // A keyframe is never overwritten by a reprojected frame. Reuse is
-  // restricted to a static scene, fixed projection and a short camera delta.
-  let pose=TemporalPose{eye,forward:cam.forward,right:cam.right,up:cam.up,
-   projection:[focal_x,focal,pixel_offset[0],pixel_offset[1]],size:[w,h],near:near_plane};
-  let temporal_on=self.temporal.is_some()&&!wind_on&&self.radius==0;
-  let scene=if temporal_on{temporal_scene(regions,native_budget,p.lighting[2],lod)}else{0};
-  let old=self.temporal_frame.filter(|f|temporal_on&&f.scene==scene);
-  let unchanged=old.is_some_and(|f|f.age==0&&f.key==pose);
+  // Reference mode retains a complete keyframe; recurrent mode advances history.
+  let old=self.temporal_frame.filter(|f|temporal_on&&f.scene==temporal_scene_id);
+  let unchanged=if recurrent{recurrent_idle}else{old.is_some_and(|f|f.age==0&&f.key==pose)};
   let near_visible=candidates.iter().filter(|t|t.visible).map(|t|t.near).fold(f32::INFINITY,f32::min);
   let max_delta=(near_visible*0.025).clamp(0.005,0.5) as f64;
   let max_age=env("IGOR_DNA_TEMPORAL_AGE",3u32).min(8);
-  let moving=old.filter(|f|f.age<max_age&&f.last!=pose&&f.key.size==pose.size
+  let moving=if recurrent{
+   old.filter(|_|recurrent_move)
+  }else{old.filter(|f|f.age<max_age&&f.last!=pose&&f.key.size==pose.size
    &&f.key.near==pose.near&&f.key.projection==pose.projection
    &&f.key.eye.distance(pose.eye)<=max_delta&&f.key.forward.dot(pose.forward)>0.9994
-   &&f.key.right.dot(pose.right)>0.9994&&f.key.up.dot(pose.up)>0.9994);
+   &&f.key.right.dot(pose.right)>0.9994&&f.key.up.dot(pose.up)>0.9994)};
+  if recurrent&&(recurrent_move||recurrent_idle)&&old.is_none(){
+   return Err("DNA recurrent history invalidated during frame preparation".into());
+  }
   if moving.is_some(){
    let repair=env("IGOR_DNA_TEMPORAL_REPAIR",0.08f32).clamp(0.0,1.0);
    p.screen[3]=if repair==0.0{0.0}else{(native_budget as f32*repair).max(1.0).floor()};
+   if recurrent{p.screen[3]=p.screen[3].min(env("IGOR_DNA_REPAIR_SITES",64_000u32).min(250_000) as f32);}
    work.sample_budget=p.screen[3] as u64;
   }
   if !job_bytes.is_empty(){q.write_buffer(&target.jobs,0,job_bytes);}
@@ -961,7 +1029,7 @@ impl PointRenderer{
    bparams.forward[3]=b.len as f32;
    // Empty earlier bands leave Hi-Z from the previous frame. The first
    // depth stage can only read it if this frame already ran a seed pass.
-   bparams.flags[1]=u32::from(!b.seed&&(has_seed||first_depth_band.is_some_and(|band|band<b.band)));
+   bparams.flags[1]=u32::from(!(recurrent&&moving.is_some())&&!b.seed&&(has_seed||first_depth_band.is_some_and(|band|band<b.band)));
    let offset=(i+1)*self.stride as usize;
    uniforms[offset..offset+size_of::<Params>()].copy_from_slice(bytemuck::bytes_of(&bparams));
   }
@@ -976,7 +1044,7 @@ impl PointRenderer{
   }
   if let Some(keys)=&target.fused_keys{encoder.clear_buffer(keys,0,None);}
   if let (Some(frame),Some(pipe),Some(t))=(moving,self.temporal.as_ref(),target.temporal.as_ref()){
-   let u=temporal_uniform(frame.key,pose,ref_from_world);
+   let u=temporal_uniform(if recurrent{frame.last}else{frame.key},pose,ref_from_world);
    q.write_buffer(&t.uniform,0,bytemuck::bytes_of(&u));
    profile(encoder,"igor_temporal_reproject",&mut |encoder|{
     let mut pass=encoder.begin_compute_pass(&wgpu::ComputePassDescriptor{label:Some("Igor DNA temporal reproject"),timestamp_writes:None});
@@ -1039,7 +1107,7 @@ impl PointRenderer{
     if hierarchy{let c:Vec<_>=commands.iter().map(|&(_,p,s,_,y)|(12,p,s,y.div_ceil(64),1)).collect();stage(encoder,"igor_cull_jobs",&c);}
     stage(encoder,depth_names[band as usize],&commands);
     if self.fused&&!self.compact{stage(encoder,"igor_unpack_depth",&[(14,0,0,pw.div_ceil(8),ph.div_ceil(8))]);}
-    stage(encoder,hiz_names[band as usize],&hiz);
+    if !(recurrent&&moving.is_some()){stage(encoder,hiz_names[band as usize],&hiz);}
    }
   }
   let commands:Vec<_>=batches.iter().enumerate().map(|(i,b)|(5,b.page,i+1,b.width,b.len)).collect();
@@ -1049,10 +1117,16 @@ impl PointRenderer{
   drop(stage);
   if temporal_on{
    if let Some(frame)=moving{
-    self.temporal_frame=Some(TemporalFrame{last:pose,age:frame.age+1,..frame});
+    if recurrent{
+     if let (Some(keys),Some(t))=(&target.fused_keys,&target.temporal){
+      encoder.copy_buffer_to_buffer(keys,0,&t.history,0,u64::from(w)*u64::from(h)*8);
+     }
+    }
+    self.temporal_frame=Some(TemporalFrame{last:pose,age:frame.age.saturating_add(1),
+     cursor:repair_cursor,last_motion:std::time::Instant::now(),..frame});
    }else if let (Some(keys),Some(t))=(&target.fused_keys,&target.temporal){
     encoder.copy_buffer_to_buffer(keys,0,&t.history,0,u64::from(w)*u64::from(h)*8);
-    self.temporal_frame=Some(TemporalFrame{key:pose,last:pose,scene,age:0});
+    self.temporal_frame=Some(TemporalFrame{key:pose,last:pose,scene:temporal_scene_id,age:0,cursor:0,last_motion:std::time::Instant::now()});
    }
   }else{self.temporal_frame=None;}
   work.dispatches=dispatches;
