@@ -84,7 +84,7 @@ Hero Oak's 922 continuation rings have identical binary UVs on both sides. At re
 - Materials are matched by original GLB ID. The UV fit uses the base-color coordinates. Materials with different channels for different texture maps or non-repeating wrap modes can need their own mapping, and the Blender preview expects distinct, named wood materials. AdTree's procedural UVs preserve material identity with approximate texture placement.
 - The secondary English oak LOD0 run produced 219 segments at 3.63 cm sampled Chamfer distance. Seven strips fell outside the attachment tolerance and remained separate roots. The Tree Part 9 fallback produced 23,169 segments at 10.29 cm with 35,000 surface samples and the source vertices. Its graph needed 39 cycle or duplicate edges removed. These runs used 50,000 samples per direction for Chamfer and show how fit and connectivity depend on the input.
 - A batch smoke test exported all 30 library `tree_0_lod0.glb` variants through the sweep path, producing 79–386 segments per tree. Six exported with a single root. The other results retain multiple roots and require checking before their parent graphs are used for gameplay or simulation.
-- The 10,000-instance PROC4 comparison, runtime lighting and shadow equivalence are follow-on measurements. All measurements here are offline asset and geometry results.
+- The [standalone Colibri DNA demo](../../experiments/colibri-dna/README.md) contains the 10,000-instance PROC4 comparison. All measurements on this page are offline asset and geometry results.
 
 ## Reproduce on Arch Linux
 
