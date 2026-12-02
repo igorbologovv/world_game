@@ -165,7 +165,7 @@ impl TemporalPipeline{
    entry(2,c,buffer_binding(wgpu::BufferBindingType::Uniform,false,size_of::<TemporalUniform>() as u64)),
   ]});
   let pl=d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor{label:None,bind_group_layouts:&[Some(&layout)],immediate_size:0});
-  let module=d.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("Igor DNA keyframe reprojection"),source:wgpu::ShaderSource::Wgsl(include_str!("point_dna_temporal.wgsl").into())});
+  let module=d.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("Igor DNA keyframe reprojection"),source:wgpu::ShaderSource::Wgsl((format!("const NATIVE_SUBPIXEL: bool = {};\n",temporal_subpixel())+include_str!("point_dna_temporal.wgsl")).into())});
   let pipe=d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor{label:Some("Igor DNA keyframe reprojection"),layout:Some(&pl),module:&module,entry_point:Some("reproject"),compilation_options:Default::default(),cache:None});
   Self{layout,pipe}
  }
@@ -180,14 +180,14 @@ impl TemporalPipeline{
   TemporalTargets{history,uniform,bind}
  }
 }
-fn temporal_uniform(old:TemporalPose,new:TemporalPose,rotation:DQuat)->TemporalUniform{
+fn temporal_uniform(old:TemporalPose,new:TemporalPose,rotation:DQuat,frame:u32)->TemporalUniform{
  let delta=(rotation*(old.eye-new.eye)).as_vec3();
  TemporalUniform{
   old_forward:old.forward.extend(0.0).to_array(),old_right:old.right.extend(old.projection[0]).to_array(),old_up:old.up.extend(old.projection[1]).to_array(),
   new_forward:new.forward.extend(0.0).to_array(),new_right:new.right.extend(new.projection[0]).to_array(),new_up:new.up.extend(new.projection[1]).to_array(),
   delta_near:delta.extend(new.near).to_array(),
   offsets:[old.projection[2],old.projection[3],new.projection[2],new.projection[3]],
-  size:[new.size[0],new.size[1],0,0],
+  size:[new.size[0],new.size[1],frame,0],
  }
 }
 fn temporal_scene(regions:&[PointRegion<'_>],budget:u64,step:f32,lod:bool)->u64{
@@ -316,9 +316,12 @@ fn compact_dna(native:bool)->bool{
  native&&env("IGOR_DNA_COMPACT",0u32)!=0
  && !(env("IGOR_DNA_INVERSE",0u32)!=0&&env("IGOR_DNA_STRAIGHT",0u32)==1)
 }
+fn temporal_subpixel()->bool{
+ env("IGOR_DNA_TEMPORAL",0u32)!=0&&env("IGOR_DNA_RECURRENT",0u32)!=0&&env("IGOR_DNA_SUBPIXEL",1u32)!=0
+}
 fn composite_source(compact:bool)->String{
  if !compact{return COMPOSITE.to_owned();}
- COMPOSITE.replace(
+ format!("const NATIVE_SUBPIXEL: bool = {};\n",temporal_subpixel())+ &COMPOSITE.replace(
  "@group(0) @binding(0) var rgb:texture_2d<f32>;\n@group(0) @binding(1) var depth:texture_2d<f32>;",
  "@group(0) @binding(0) var<storage,read> winners:array<u64>;")
  .replace("let c=textureLoad(rgb,q,0);\n let z=textureLoad(depth,q,0).x;",
@@ -332,7 +335,8 @@ fn point_shader(source: &str, packed_jobs: bool, packed_segments: bool, cylinder
  let fair_budget=native_cylinders&&!inverse&&env("IGOR_DNA_FAIR_BUDGET",1u32)!=0;
  let compact=compact_dna(native_cylinders);
  let fast=compact&&env("IGOR_DNA_FAST",0u32)!=0;
- format!("const CYLINDER_POINTS: bool = {cylinders};\nconst NATIVE_CYLINDERS: bool = {native_cylinders};\nconst NATIVE_RING_CACHE: bool = {ring_cache};\nconst NATIVE_INVERSE: bool = {inverse};\nconst NATIVE_FAIR_BUDGET: bool = {fair_budget};\nconst NATIVE_COMPACT: bool = {compact};\nconst NATIVE_FAST: bool = {fast};\n{}\n{}",
+ let subpixel=compact&&temporal_subpixel();
+ format!("const CYLINDER_POINTS: bool = {cylinders};\nconst NATIVE_CYLINDERS: bool = {native_cylinders};\nconst NATIVE_RING_CACHE: bool = {ring_cache};\nconst NATIVE_INVERSE: bool = {inverse};\nconst NATIVE_FAIR_BUDGET: bool = {fair_budget};\nconst NATIVE_COMPACT: bool = {compact};\nconst NATIVE_FAST: bool = {fast};\nconst NATIVE_SUBPIXEL: bool = {subpixel};\n{}\n{}",
     bit_packed::shader(source,packed_jobs,packed_segments),include_str!("point_cylinders.wgsl"))
 }
 
@@ -1044,7 +1048,7 @@ impl PointRenderer{
   }
   if let Some(keys)=&target.fused_keys{encoder.clear_buffer(keys,0,None);}
   if let (Some(frame),Some(pipe),Some(t))=(moving,self.temporal.as_ref(),target.temporal.as_ref()){
-   let u=temporal_uniform(if recurrent{frame.last}else{frame.key},pose,ref_from_world);
+   let u=temporal_uniform(if recurrent{frame.last}else{frame.key},pose,ref_from_world,frame.age);
    q.write_buffer(&t.uniform,0,bytemuck::bytes_of(&u));
    profile(encoder,"igor_temporal_reproject",&mut |encoder|{
     let mut pass=encoder.begin_compute_pass(&wgpu::ComputePassDescriptor{label:Some("Igor DNA temporal reproject"),timestamp_writes:None});

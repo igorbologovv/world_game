@@ -9,6 +9,15 @@ fn compact_oct(code:u32)->vec3<f32>{
  if n.z<0.0{n=vec3<f32>((1.0-abs(n.yx))*compact_sign(n.xy),n.z);}
  return normalize(n);
 }
+fn compact_depth(key:u64)->f32{
+ let bits=~u32(key>>32u);
+ return bitcast<f32>(select(bits,(bits&0xffffff00u)|128u,NATIVE_SUBPIXEL));
+}
+fn compact_normal(data:u32)->u32{
+ if !NATIVE_SUBPIXEL{return data>>16u;}
+ let oct=data>>20u;
+ return ((oct&63u)*255u/63u)|((((oct>>6u)&63u)*255u/63u)<<8u);
+}
 fn compact_key(q:vec2<i32>)->u64{
  let size=vec2<i32>(p.screen.xy);
  if any(q<vec2<i32>(0))||any(q>=size){return u64(0u);}
@@ -22,7 +31,7 @@ fn compact_ambient(q:vec2<i32>,z:f32)->f32{
  for(var i=0u;i<8u;i++){
   let key=compact_key(q+dirs[i]*radius);
   if key==u64(0u){continue;}
-  let dz=z-bitcast<f32>(~u32(key>>32u));
+  let dz=z-compact_depth(key);
   occ+=smoothstep(bias,bias+0.10,dz)*(1.0-smoothstep(0.65,1.8,dz));
  }
  return 1.0-0.50*occ/8.0;
@@ -30,11 +39,11 @@ fn compact_ambient(q:vec2<i32>,z:f32)->f32{
 fn compact_pixel(q:vec2<i32>)->CompactPixel{
  let key=compact_key(q);
  if key==u64(0u){return CompactPixel(vec4<f32>(0.0),0.0);}
- let z=bitcast<f32>(~u32(key>>32u));
+ let z=compact_depth(key);
  let data=u32(key);
  var rgb=vec3<f32>(f32(data&31u)/31.0,f32((data>>5u)&63u)/63.0,f32((data>>11u)&31u)/31.0);
  if p.lighting.x>0.5{
-  let n=compact_oct(data>>16u);
+  let n=compact_oct(compact_normal(data));
   let leaf=clamp((rgb.g-rgb.r-0.015)*7.0,0.0,1.0);
   let nd=max(dot(n,p.sun.xyz),0.0);
   let wrapped=mix(nd,0.35+0.65*abs(dot(n,p.sun.xyz)),0.65*leaf);

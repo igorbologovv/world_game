@@ -26,25 +26,39 @@ fn live_small_occlusion(b:Block)->u32{
  let e=vec2<u32>(clamp(ceil(hi+1.0),vec2<f32>(0.0),upper));
  if (e.x-a.x+1u)*(e.y-a.y+1u)>16u{return 0u;}
  for(var y=a.y;y<=e.y;y++){for(var x=a.x;x<=e.x;x++){
-  let d=~u32(atomicLoad(&fused_keys[index(vec2<u32>(x,y))])>>32u);
+  let d=winner_depth_bits(atomicLoad(&fused_keys[index(vec2<u32>(x,y))]));
   if d>=key{return 1u;}
  }}
  return 2u;
 }
 // Share the exact live-depth test and defer tube normal evaluation.
-struct FusedProjection { at:u32, depth:u32, previous:u64, valid:bool }
+// In recurrent compact mode, preserve subpixel coordinates in the same
+// 64 bits: inverted depth24 | fractional XY12 | oct12 | RGB565.
+// Depth comparisons ignore fractional bits. Other paths retain depth32.
+fn winner_depth_bits(key:u64)->u32{
+ let d=~u32(key>>32u);
+ if NATIVE_SUBPIXEL&&key!=u64(0u){return (d&0xffffff00u)|128u;}
+ return d;
+}
+fn winner_depth_rank(depth:u32)->u32{
+ return select(~depth,(~depth)&0xffffff00u,NATIVE_SUBPIXEL);
+}
+fn winner_previous_rank(key:u64)->u32{
+ return select(u32(key>>32u),u32(key>>32u)&0xffffff00u,NATIVE_SUBPIXEL);
+}
+struct FusedProjection { at:u32, depth:u32, previous:u64, valid:bool, fraction:vec2<f32> }
 fn fused_project(pos:vec3<f32>,word:u32,job:Job)->FusedProjection{
  let relative=deform_wind(world_point(pos,job),word,job);
  let z=dot(relative,p.forward.xyz);
- if z<=p.eye_near.w{return FusedProjection(0u,0u,u64(0u),false);}
+ if z<=p.eye_near.w{return FusedProjection(0u,0u,u64(0u),false,vec2<f32>(0.0));}
  let xy=projected_pixel(relative,z);
  if any(xy<vec2<f32>(0.0))||any(xy>=vec2<f32>(padded())){
-  return FusedProjection(0u,0u,u64(0u),false);
+  return FusedProjection(0u,0u,u64(0u),false,vec2<f32>(0.0));
  }
  let at=index(vec2<u32>(xy));
  let depth=bitcast<u32>(z);
  let previous=atomicLoad(&fused_keys[at]);
- return FusedProjection(at,depth,previous,u32(previous>>32u)<=~depth);
+ return FusedProjection(at,depth,previous,winner_previous_rank(previous)<=winner_depth_rank(depth),fract(xy));
 }
 fn fused_sample(s:LocalSample,job:Job){
  if !s.valid{return;}
@@ -59,7 +73,16 @@ fn fused_write(s:LocalSample,job:Job,hit:FusedProjection){
    let c=vec3<u32>(round(detailed_rgb(s.descriptor,s.bary)*vec3<f32>(31.0,63.0,31.0)));
    let rgb=c.x|(c.y<<5u)|(c.z<<11u);
    let normal=recipe_normal(s.descriptor,job);
-   atomicMax(&fused_keys[at],(u64(~depth)<<32u)|u64((normal<<16u)|rgb));
+   if NATIVE_SUBPIXEL{
+    let xy=vec2<u32>(clamp(floor(hit.fraction*64.0),vec2<f32>(0.0),vec2<f32>(63.0)));
+    let sub=xy.x|(xy.y<<6u);
+    let oct=(normal&255u)*63u/255u|((((normal>>8u)&255u)*63u/255u)<<6u);
+    let high=winner_depth_rank(depth)|(sub>>4u);
+    let low=(oct<<20u)|((sub&15u)<<16u)|rgb;
+    atomicMax(&fused_keys[at],(u64(high)<<32u)|u64(low));
+   }else{
+    atomicMax(&fused_keys[at],(u64(~depth)<<32u)|u64((normal<<16u)|rgb));
+   }
    return;
   }
   // Tree ID dominates color in the tie break. Avoid a texture lookup if
@@ -243,7 +266,7 @@ fn inverse_pixel(d:u32,c:InverseDomain,xy:vec2<u32>,job:Job){
  if u32(old>>32u)>~depth{return;}
  let s=LocalSample(h.pos,0u,vec3<f32>(0.0),true,d|(oct_encode(h.normal)<<16u),h.uv);
  // The destination pixel is known exactly; do not project again.
- fused_write(s,job,FusedProjection(at,depth,old,true));
+ fused_write(s,job,FusedProjection(at,depth,old,true,vec2<f32>(0.5)));
 }
 fn inverse_supported(d:u32,job:Job)->bool{
  return palette[d+12u]<=3u&&all(job.wind.xy==vec2<f32>(0.0))&&job.wind.w==0.0;
@@ -673,7 +696,7 @@ fn compact_hiz_fine(@builtin(global_invocation_id) id:vec3<u32>){
  var d=0u;
  for(var y=0u;y<4u;y++){for(var x=0u;x<4u;x++){
   let q=id.xy*4u+vec2<u32>(x,y);
-  if all(q<padded()){d=max(d,~u32(atomicLoad(&fused_keys[index(q)])>>32u));}
+  if all(q<padded()){d=max(d,winner_depth_bits(atomicLoad(&fused_keys[index(q)])));}
  }}
  atomicStore(&pixels[fine_base()+id.x+id.y*fine_dims().x],d);
 }
