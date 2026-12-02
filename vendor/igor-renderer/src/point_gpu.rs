@@ -145,7 +145,7 @@ struct TemporalPose{
  projection:[f32;4],size:[u32;2],near:f32,
 }
 #[derive(Clone,Copy)]
-struct TemporalFrame{key:TemporalPose,last:TemporalPose,scene:u64,age:u32,cursor:usize,last_motion:std::time::Instant,key_time:std::time::Instant}
+struct TemporalFrame{key:TemporalPose,last:TemporalPose,scene:u64,age:u32,cursor:usize,last_motion:std::time::Instant,key_time:std::time::Instant,image_scene:Option<u64>,anchor_stats:Stats}
 struct TemporalPipeline{layout:wgpu::BindGroupLayout,pipe:wgpu::ComputePipeline,gather:Option<wgpu::ComputePipeline>}
 #[derive(Clone)]
 struct TemporalTargets{history:wgpu::Buffer,uniform:wgpu::Buffer,bind:wgpu::BindGroup}
@@ -190,6 +190,25 @@ fn temporal_uniform(old:TemporalPose,new:TemporalPose,rotation:DQuat,frame:u32)-
   offsets:[old.projection[2],old.projection[3],new.projection[2],new.projection[3]],
   size:[new.size[0],new.size[1],frame,0],
  }
+}
+// Cheap anchor identity for a static scene. Deliberately do NOT visit
+// individual placements on the image-only path. Region replacement,
+// count/storage changes, rebase and camera budget changes invalidate it.
+// In-place placement mutations with the same storage/count are not detected.
+fn image_scene_signature(regions:&[PointRegion<'_>])->u64{
+ use std::hash::Hasher;
+ let mut h=std::collections::hash_map::DefaultHasher::new();
+ h.write_usize(regions.len());
+ h.write_u64(env("IGOR_POINT_BUDGET",20_000_000u64));
+ h.write_u32(env("IGOR_DNA_PIXEL_STEP",0.8f32).to_bits());
+ h.write_u8((std::env::var("IGOR_FOREST_LOD").as_deref()!=Ok("0")) as u8);
+ for r in regions{
+  h.write_usize(r.region as *const Region as usize);
+  h.write_usize(r.region.placed.as_ptr() as usize);
+  h.write_usize(r.region.placed.len());
+  for x in r.anchor.iter().chain(r.rotation.iter()){h.write_u64(x.to_bits());}
+ }
+ h.finish()
 }
 fn temporal_scene(regions:&[PointRegion<'_>],budget:u64,step:f32,lod:bool)->u64{
  use std::hash::Hasher;
@@ -320,6 +339,10 @@ fn compact_dna(native:bool)->bool{
 fn temporal_layers()->bool{
  env("IGOR_DNA_LAYERS",0u32)!=0&&temporal_subpixel()
  &&env("IGOR_DNA_ANCHOR",1u32)!=0
+}
+// Experimental benchmark: no geometry planning or dispatch on motion.
+fn temporal_image_only()->bool{
+ temporal_layers()&&env("IGOR_DNA_IMAGE_ONLY",0u32)!=0
 }
 fn temporal_uv_repair()->bool{
  !temporal_layers()&&env("IGOR_DNA_UV_REPAIR",0u32)!=0&&temporal_subpixel()
@@ -594,7 +617,6 @@ impl PointRenderer{
  pub fn prepare(&mut self,d:&wgpu::Device,q:&wgpu::Queue,encoder:&mut wgpu::CommandEncoder,key:PipelineKey,regions:&[PointRegion<'_>],view:PointView,time:f32,mut profile:impl FnMut(&mut wgpu::CommandEncoder,&'static str,&mut dyn FnMut(&mut wgpu::CommandEncoder)))->Result<Stats,Error>{
   let plan_start=std::time::Instant::now();
   self.work=PointWork{index_mode:self.index_mode,..Default::default()};
-  self.submitted.fill(0);
   self.receiver.disable();
   let Some(first)=regions.first() else{self.temporal_frame=None;return Ok(Stats::default());};
   let cam=view.camera;let w=cam.width;let h=cam.height;
@@ -624,6 +646,81 @@ impl PointRenderer{
   let ref_from_world=DQuat::from_array(first.rotation).conjugate();
   let eye=DVec3::from_array(view.eye);
   let eye_in_chunk=(ref_from_world*(eye-ref_anchor)).as_vec3();
+  // IMAGE_ONLY deliberately branches before chunks, candidates, LODs,
+  // full scene hash, repair groups, job uploads and all DNA passes.
+  // Immutable complete anchor; never refresh it because of motion.
+  let image_only=self.compact&&self.temporal.is_some()&&!wind_on&&temporal_image_only();
+  let image_scene=image_only.then(||image_scene_signature(regions));
+  if image_only{
+   let pose=TemporalPose{eye,forward:cam.forward,right:cam.right,up:cam.up,
+    projection:[focal_x,focal,pixel_offset[0],pixel_offset[1]],
+    size:[w+2*self.radius,h+2*self.radius],near:near_plane};
+   let compatible=self.targets.as_ref().is_some_and(|t|
+    t.width==w&&t.height==h&&t.radius==self.radius&&t.temporal.is_some()&&t.fused_keys.is_some());
+   let old=self.temporal_frame.filter(|f|compatible&&f.image_scene==image_scene
+    &&f.key.size==pose.size&&f.key.projection==pose.projection&&f.key.near==pose.near);
+   if let Some(frame)=old{
+    let moving=frame.last!=pose;
+    let settle=env("IGOR_DNA_SETTLE_MS",120u64).min(2000);
+    // Allow a single full geometry refresh after a genuine stop.
+    // Zero disables the delay, not the motion-only path.
+    if moving||frame.age==0||frame.last_motion.elapsed().as_millis()<u128::from(settle){
+     self.pipeline(d,key);
+     let target=self.targets.as_ref().unwrap();
+     let p=Params{
+      eye_near:eye_in_chunk.extend(near_plane).to_array(),
+      forward:cam.forward.extend(0.0).to_array(),right:cam.right.extend(focal_x).to_array(),up:cam.up.extend(1.0).to_array(),
+      screen:[w as f32,h as f32,focal,0.0],
+      flags:[0,0,self.radius,u32::from(env("IGOR_DNA_IMAGE_GAP",0u32)!=0&& (moving||frame.age>0))],
+      wind:[wind_dir.x,wind_dir.z,if native_view(){ref_anchor.length() as f32}else{0.0},env("IGOR_FOG_DENSITY",0.0018f32).clamp(0.0,0.03)],
+      sun:sun.extend(0.0).to_array(),shadow0:[0.0;4],shadow1:[0.0;4],
+      lighting:[lighting as u32 as f32,ao as u32 as f32,0.0,4.0],
+      atmosphere:[cam.exposure_scale,0.0,pixel_offset[0],pixel_offset[1]],
+      viewport:[view.viewport_origin[0] as f32,view.viewport_origin[1] as f32,0.0,0.0],
+     };
+     q.write_buffer(&target.uniform,0,bytemuck::bytes_of(&p));
+     encoder.clear_buffer(&target.pixels,0,Some(16));
+     let mut dispatches=0;
+     if moving{
+      let pipe=self.temporal.as_ref().unwrap();
+      let t=target.temporal.as_ref().unwrap();
+      let keys=target.fused_keys.as_ref().unwrap();
+      let gather=pipe.gather.is_some();
+      let stride=if gather{env("IGOR_DNA_IMAGE_STRIDE",1u32).clamp(1,2)}else{1};
+      let mut u=temporal_uniform(frame.key,pose,ref_from_world,frame.age);
+      u.size[3]=2u32|(u32::from(gather)<<2)|(u32::from(stride==2)<<3);
+      q.write_buffer(&t.uniform,0,bytemuck::bytes_of(&u));
+      encoder.clear_buffer(keys,0,None);
+      profile(encoder,"igor_temporal_reproject",&mut |encoder|{
+       let mut pass=encoder.begin_compute_pass(&wgpu::ComputePassDescriptor{label:Some("Igor IMAGE_ONLY scatter"),timestamp_writes:None});
+       pass.set_pipeline(&pipe.pipe);pass.set_bind_group(0,&t.bind,&[]);
+       pass.dispatch_workgroups(pose.size[0].div_ceil(8*stride),pose.size[1].div_ceil(8*stride),1);
+      });
+      dispatches+=1;
+      if let Some(gather)=&pipe.gather{
+       profile(encoder,"igor_temporal_image_gather",&mut |encoder|{
+        let mut pass=encoder.begin_compute_pass(&wgpu::ComputePassDescriptor{label:Some("Igor IMAGE_ONLY gather"),timestamp_writes:None});
+        pass.set_pipeline(gather);pass.set_bind_group(0,&t.bind,&[]);
+        pass.dispatch_workgroups(pose.size[0].div_ceil(8),pose.size[1].div_ceil(8),1);
+       });
+       dispatches+=1;
+      }
+      self.temporal_frame=Some(TemporalFrame{last:pose,age:frame.age.saturating_add(1),
+       last_motion:std::time::Instant::now(),..frame});
+     }
+     // Keep the anchor's submitted tree count and LODs for the HUD,
+     // but all geometry/sample/traversal counters are zero on this path.
+     self.work=PointWork{index_mode:self.index_mode,radius:self.radius,
+      dispatches,plan_ms:plan_start.elapsed().as_secs_f32()*1000.0,..Default::default()};
+     return Ok(frame.anchor_stats);
+    }
+    // Settling completed; fall through to build a fresh anchor, once.
+   }else{
+    // Do not let the hybrid path reuse an incompatible old anchor.
+    self.temporal_frame=None;
+   }
+  }
+  self.submitted.fill(0);
   let shadow_center=cam.forward*24.0;
   let chunk_shadow_center=eye_in_chunk+shadow_center;
   let centers=spans.map(|span|{let texel=span/SHADOW_RES as f32;shadow_center+sun_r*((chunk_shadow_center.dot(sun_r)/texel).round()*texel-chunk_shadow_center.dot(sun_r))+sun_u*((chunk_shadow_center.dot(sun_u)/texel).round()*texel-chunk_shadow_center.dot(sun_u))});
@@ -886,7 +983,7 @@ impl PointRenderer{
   let shift_ratio=env("IGOR_DNA_ANCHOR_SHIFT",0.15f32).clamp(0.01,0.5);
   let shift=(near_visible*shift_ratio).clamp(0.12,4.0) as f64;
   let min_key_ms=env("IGOR_DNA_ANCHOR_MIN_MS",100u64).min(1000);
-  let refresh_anchor=anchored&&recurrent_old.is_some_and(|f|f.last!=pose
+  let refresh_anchor=!image_only&&anchored&&recurrent_old.is_some_and(|f|f.last!=pose
    &&f.key_time.elapsed().as_millis()>=u128::from(min_key_ms)
    &&(f.key.eye.distance(pose.eye)>shift||f.key.forward.dot(pose.forward)<angle
       ||f.key.right.dot(pose.right)<angle||f.key.up.dot(pose.up)<angle));
@@ -1222,7 +1319,8 @@ impl PointRenderer{
      cursor:repair_cursor,last_motion:std::time::Instant::now(),..frame});
    }else if let (Some(keys),Some(t))=(&target.fused_keys,&target.temporal){
     encoder.copy_buffer_to_buffer(keys,0,&t.history,0,keys.size());
-    self.temporal_frame=Some(TemporalFrame{key:pose,last:pose,scene:temporal_scene_id,age:0,cursor:0,last_motion:std::time::Instant::now(),key_time:std::time::Instant::now()});
+    self.temporal_frame=Some(TemporalFrame{key:pose,last:pose,scene:temporal_scene_id,age:0,cursor:0,last_motion:std::time::Instant::now(),key_time:std::time::Instant::now(),image_scene,anchor_stats:stats});
+    if image_only{eprintln!("Igor IMAGE_ONLY anchor captured: {} trees, {}x{}, hidden peel={}",stats.levels.iter().sum::<usize>(),w,h,peel_capture);}
    }
   }else{self.temporal_frame=None;}
   work.dispatches=dispatches;
