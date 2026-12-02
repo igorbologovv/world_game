@@ -78,6 +78,8 @@ fn repair_needed(b:Block)->bool{
  }}
  return false;
 }
+// Second layer has an independent coherent 64-bit winner plane.
+fn hidden_peel_on()->bool{return NATIVE_LAYERS&&(u32(p.atmosphere.y)&4096u)!=0u;}
 struct FusedProjection { at:u32, depth:u32, previous:u64, valid:bool, fraction:vec2<f32> }
 fn fused_project(pos:vec3<f32>,word:u32,job:Job)->FusedProjection{
  let relative=deform_wind(world_point(pos,job),word,job);
@@ -92,7 +94,18 @@ fn fused_project_xy(xy:vec2<f32>,z:f32)->FusedProjection{
  }
  let at=index(vec2<u32>(xy));
  let depth=bitcast<u32>(z);
- let previous=atomicLoad(&fused_keys[at]);
+ let front=atomicLoad(&fused_keys[at]);
+ if hidden_peel_on(){
+  if front==u64(0u){return FusedProjection(at,depth,u64(0u),false,fract(xy));}
+  let front_z=bitcast<f32>(winner_depth_bits(front));
+  // Skip nearby competing samples on the same apparent surface.
+  // No upper limit: a distant trunk can be hidden by a near twig.
+  let separation=max(0.0001,front_z*max(0.0025,2.0/min(p.right.w,p.screen.z)));
+  let previous=atomicLoad(&fused_keys[count()+at]);
+  let accept=z>front_z+separation&&winner_previous_rank(previous)<=winner_depth_rank(depth);
+  return FusedProjection(at,depth,previous,accept,fract(xy));
+ }
+ let previous=front;
  var accept=winner_previous_rank(previous)<=winner_depth_rank(depth);
  if repair_mask_on()&&previous!=u64(0u)&&accept{
   // Preserve coherent history against nearly equal fresh samples.
@@ -124,14 +137,20 @@ fn uv_capture(s:LocalSample,hit:FusedProjection){
  atomicMax(&fused_keys[count()+hit.at],uv_meta_pack(winner_depth_rank(hit.depth),d,s.bary));
 }
 fn fused_write(s:LocalSample,job:Job,hit:FusedProjection){
-  let at=hit.at;let depth=hit.depth;let previous=hit.previous;
+  let at=hit.at+select(0u,count(),hidden_peel_on());let depth=hit.depth;let previous=hit.previous;
   if !mask_coverage(s.descriptor,s.bary){return;}
   if NATIVE_COMPACT{
    uv_capture(s,hit);
-   // One coherent winner: exact depth + RGB565 + oct16.
+   // Exclude the rear wall of the occluding tube when possible.
+   let normal=recipe_normal(s.descriptor,job);
+   if hidden_peel_on(){
+    let q=vec2<f32>(f32(hit.at%padded().x),f32(hit.at/padded().x))+hit.fraction;
+    let screen=(q-vec2<f32>(padded())*0.5-p.atmosphere.zw)/vec2<f32>(p.right.w,p.screen.z);
+    let ray=p.forward.xyz+screen.x*p.right.xyz-screen.y*p.up.xyz;
+    if dot(oct_decode(normal),ray)>=0.0{return;}
+   }
    let c=vec3<u32>(round(detailed_rgb(s.descriptor,s.bary)*vec3<f32>(31.0,63.0,31.0)));
    let rgb=c.x|(c.y<<5u)|(c.z<<11u);
-   let normal=recipe_normal(s.descriptor,job);
    if NATIVE_SUBPIXEL{
     let xy=vec2<u32>(clamp(floor(hit.fraction*64.0),vec2<f32>(0.0),vec2<f32>(63.0)));
     let sub=xy.x|(xy.y<<6u);
@@ -506,7 +525,7 @@ fn native_fair_grid(requested:vec2<u32>)->vec2<u32>{
  if !NATIVE_FAIR_BUDGET||any(requested==vec2<u32>(0u)){return requested;}
  let demand=atomicLoad(&pixels[counter_base()+2u]);
  let patches=atomicLoad(&pixels[counter_base()+3u]);
- let budget=u32(p.screen.w);
+ let budget=select(u32(p.screen.w),u32(p.viewport.z),hidden_peel_on());
  if demand<=budget{return requested;}
  let n=requested.x*requested.y;
  if patches>=budget||demand<=patches{return native_limit_grid(requested,1u);}
@@ -669,7 +688,7 @@ fn diff_fallback(d:u32,job:Job,grid:vec2<u32>,first:vec2<u32>,last:vec2<u32>,uv0
  }
 }
 fn diff_supported(b:Block,job:Job,grid:vec2<u32>)->bool{
- if !NATIVE_DIFFERENTIAL||palette[b.start+12u]!=4u||any(grid<vec2<u32>(8u)){return false;}
+ if !NATIVE_DIFFERENTIAL||hidden_peel_on()||palette[b.start+12u]!=4u||any(grid<vec2<u32>(8u)){return false;}
  if any(job.wind.xy!=vec2<f32>(0.0))||job.wind.w!=0.0{return false;}
  // Entire fork-influenced spans, cutout materials and near-plane
  // crossings retain the existing evaluator.

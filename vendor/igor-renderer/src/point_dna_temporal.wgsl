@@ -23,11 +23,7 @@ fn temporal_noise(x:u32)->f32{
  h=h^(h>>16u);
  return f32(h&65535u)/65536.0;
 }
-@compute @workgroup_size(8,8)
-fn reproject(@builtin(global_invocation_id) id:vec3<u32>){
- if any(id.xy>=p.size.xy){return;}
- let at=id.x+id.y*p.size.x;
- let key=history[at];
+fn reproject_key(id:vec2<u32>,at:u32,key:u64,carry_uv:bool){
  if key==u64(0u){return;}
  let high=u32(key>>32u);
  let low=u32(key);
@@ -36,7 +32,7 @@ fn reproject(@builtin(global_invocation_id) id:vec3<u32>){
  let sub=((high&255u)<<4u)|((low>>16u)&15u);
  let frac=select(vec2<f32>(0.5),(vec2<f32>(f32(sub&63u),f32(sub>>6u))+0.5)/64.0,NATIVE_SUBPIXEL);
  let half_screen=vec2<f32>(p.size.xy)*0.5;
- let uv=(vec2<f32>(id.xy)+frac-half_screen-p.offsets.xy)/vec2<f32>(p.old_right.w,p.old_up.w);
+ let uv=(vec2<f32>(id)+frac-half_screen-p.offsets.xy)/vec2<f32>(p.old_right.w,p.old_up.w);
  let relative=z*(p.old_forward.xyz+uv.x*p.old_right.xyz-uv.y*p.old_up.xyz)+p.delta_near.xyz;
  // Discard samples whose normal has clearly turned away since the
  // preceding frame. Keep grazing samples and originally backfacing
@@ -65,7 +61,7 @@ fn reproject(@builtin(global_invocation_id) id:vec3<u32>){
   let new_low=(low&0xfff0ffffu)|((packed&15u)<<16u);
   let dest=dst.x+dst.y*p.size.x;
   atomicMax(&winners[dest],(u64(new_high)<<32u)|u64(new_low));
-  if p.size.w!=0u{
+  if carry_uv&&(p.size.w&1u)!=0u{
    let count=p.size.x*p.size.y;
    let m=history[count+at];
    if m!=u64(0u)&&(u32(m>>32u)&0xffffff00u)==(high&0xffffff00u){
@@ -77,5 +73,17 @@ fn reproject(@builtin(global_invocation_id) id:vec3<u32>){
   let dst=vec2<u32>(xy);
   let projected=(u64(~bitcast<u32>(new_z))<<32u)|u64(low);
   atomicMax(&winners[dst.x+dst.y*p.size.x],projected);
+ }
+}
+
+@compute @workgroup_size(8,8)
+fn reproject(@builtin(global_invocation_id) id:vec3<u32>){
+ if any(id.xy>=p.size.xy){return;}
+ let at=id.x+id.y*p.size.x;
+ reproject_key(id.xy,at,history[at],true);
+ // Both real surfaces compete in the new view.
+ if (p.size.w&2u)!=0u{
+  let count=p.size.x*p.size.y;
+  reproject_key(id.xy,at,history[count+at],false);
  }
 }

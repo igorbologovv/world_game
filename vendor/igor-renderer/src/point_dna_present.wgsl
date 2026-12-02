@@ -19,9 +19,11 @@ fn compact_normal(data:u32)->u32{
  return ((oct&63u)*255u/63u)|((((oct>>6u)&63u)*255u/63u)<<8u);
 }
 fn compact_key(q:vec2<i32>)->u64{
- let size=vec2<i32>(p.screen.xy);
- if any(q<vec2<i32>(0))||any(q>=size){return u64(0u);}
- return winners[u32(q.x)+u32(q.y)*u32(size.x)];
+ let guard=i32(p.flags.z);
+ let size=vec2<i32>(p.screen.xy)+vec2<i32>(2*guard);
+ let at=q+vec2<i32>(guard);
+ if any(at<vec2<i32>(0))||any(at>=size){return u64(0u);}
+ return winners[u32(at.x)+u32(at.y)*u32(size.x)];
 }
 fn compact_ambient(q:vec2<i32>,z:f32)->f32{
  if p.lighting.y<0.5{return 1.0;}

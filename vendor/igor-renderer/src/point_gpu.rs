@@ -316,8 +316,12 @@ fn compact_dna(native:bool)->bool{
  native&&env("IGOR_DNA_COMPACT",0u32)!=0
  && !(env("IGOR_DNA_INVERSE",0u32)!=0&&env("IGOR_DNA_STRAIGHT",0u32)==1)
 }
+fn temporal_layers()->bool{
+ env("IGOR_DNA_LAYERS",0u32)!=0&&temporal_subpixel()
+ &&env("IGOR_DNA_ANCHOR",1u32)!=0
+}
 fn temporal_uv_repair()->bool{
- env("IGOR_DNA_UV_REPAIR",0u32)!=0&&temporal_subpixel()
+ !temporal_layers()&&env("IGOR_DNA_UV_REPAIR",0u32)!=0&&temporal_subpixel()
  &&env("IGOR_DNA_ANCHOR",1u32)!=0&&env("IGOR_DNA_MASK_REPAIR",1u32)!=0
  &&env("IGOR_DNA_SURFACE",0u32)!=0
 }
@@ -344,7 +348,8 @@ fn point_shader(source: &str, packed_jobs: bool, packed_segments: bool, cylinder
  let surface=compact&&env("IGOR_DNA_SURFACE",0u32)!=0;
  let differential=surface&&env("IGOR_DNA_DIFFERENTIAL",0u32)!=0;
  let uv_repair=surface&&temporal_uv_repair();
- format!("const CYLINDER_POINTS: bool = {cylinders};\nconst NATIVE_CYLINDERS: bool = {native_cylinders};\nconst NATIVE_RING_CACHE: bool = {ring_cache};\nconst NATIVE_INVERSE: bool = {inverse};\nconst NATIVE_FAIR_BUDGET: bool = {fair_budget};\nconst NATIVE_COMPACT: bool = {compact};\nconst NATIVE_FAST: bool = {fast};\nconst NATIVE_SUBPIXEL: bool = {subpixel};\nconst NATIVE_SURFACE: bool = {surface};\nconst NATIVE_DIFFERENTIAL: bool = {differential};\nconst NATIVE_UV_REPAIR: bool = {uv_repair};\n{}\n{}",
+ let layers=compact&&temporal_layers();
+ format!("const CYLINDER_POINTS: bool = {cylinders};\nconst NATIVE_CYLINDERS: bool = {native_cylinders};\nconst NATIVE_RING_CACHE: bool = {ring_cache};\nconst NATIVE_INVERSE: bool = {inverse};\nconst NATIVE_FAIR_BUDGET: bool = {fair_budget};\nconst NATIVE_COMPACT: bool = {compact};\nconst NATIVE_FAST: bool = {fast};\nconst NATIVE_SUBPIXEL: bool = {subpixel};\nconst NATIVE_SURFACE: bool = {surface};\nconst NATIVE_DIFFERENTIAL: bool = {differential};\nconst NATIVE_UV_REPAIR: bool = {uv_repair};\nconst NATIVE_LAYERS: bool = {layers};\n{}\n{}",
     bit_packed::shader(source,packed_jobs,packed_segments),include_str!("point_cylinders.wgsl"))
 }
 
@@ -506,7 +511,9 @@ impl PointRenderer{
   let composite_pl=d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor{label:None,bind_group_layouts:&[Some(&composite_layout)],immediate_size:0});
   let composite_shader=d.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("Igor point depth composite"),source:wgpu::ShaderSource::Wgsl(composite_source(compact).into())});
   let stride=(size_of::<Params>() as u64).div_ceil(u64::from(limits.min_uniform_buffer_offset_alignment).max(1))*u64::from(limits.min_uniform_buffer_offset_alignment).max(1);
-  let radius=if native_cylinders{0}else{env("IGOR_SPLAT_RADIUS",2u32).min(12)};
+  let radius=if native_cylinders{
+   if compact&&temporal_layers(){env("IGOR_DNA_GUARD_PX",16u32).min(32)}else{0}
+  }else{env("IGOR_SPLAT_RADIUS",2u32).min(12)};
   Ok(Self{pages,templates,palettes,sun_depth,materials,atlas,atlas_sampler,alpha_masks,procedural,submitted:[0;128],dirs,index_mode,adaptive:false,work:PointWork::default(),receiver:crate::shadow_receiver::Receiver::new(d),shadow_cache:None,fused,packed_jobs,stable_normals,native_cylinders,compact,temporal:(compact&&env("IGOR_DNA_TEMPORAL",0u32)!=0).then(||TemporalPipeline::new(d)),temporal_frame:None,layout,composite_layout,composite_pl,composite_shader,pipelines:HashMap::new(),compute,targets:None,stride,static_bytes,budget,radius})
  }
  fn ensure_targets(&mut self,d:&wgpu::Device,w:u32,h:u32,jobs:u64,uniforms:u64,mark_bytes:u64)->Result<(),Error>{
@@ -518,7 +525,7 @@ impl PointRenderer{
   let centers=u64::from(w+2*r)*u64::from(h+2*r);
   let normal_bytes=if self.stable_normals&&!self.compact{centers*4}else{0};
   let pb=pixel_bytes(w,h,r)-(if self.compact{centers*8}else{0})+normal_bytes+mark_capacity;
-  let uv_bytes=self.compact&&self.temporal.is_some()&&temporal_uv_repair();
+  let uv_bytes=self.compact&&self.temporal.is_some()&&(temporal_uv_repair()||temporal_layers());
   let fused_bytes=if self.fused{centers*if uv_bytes||(self.stable_normals&&!self.compact){16}else{8}}else{0};
   let output_bytes=if self.compact{8}else{u64::from(w)*u64::from(h)*8};
   let history_bytes=if self.temporal.is_some(){fused_bytes+size_of::<TemporalUniform>() as u64}else{0};
@@ -858,10 +865,11 @@ impl PointRenderer{
    work.seed_blocks+=counters.seed_blocks;work.shadow_samples+=counters.shadow_samples;
   }
   let pose=TemporalPose{eye,forward:cam.forward,right:cam.right,up:cam.up,
-   projection:[focal_x,focal,pixel_offset[0],pixel_offset[1]],size:[w,h],near:near_plane};
-  let temporal_on=self.temporal.is_some()&&!wind_on&&self.radius==0;
+   projection:[focal_x,focal,pixel_offset[0],pixel_offset[1]],size:[w+2*self.radius,h+2*self.radius],near:near_plane};
+  let temporal_on=self.temporal.is_some()&&!wind_on&&(self.radius==0||temporal_layers());
   let temporal_scene_id=if temporal_on{temporal_scene(regions,native_budget,env("IGOR_DNA_PIXEL_STEP",0.8f32).clamp(0.15,4.0),lod)}else{0};
   let recurrent=temporal_on&&env("IGOR_DNA_RECURRENT",0u32)!=0;
+  let layers_active=recurrent&&temporal_layers();
   // A descriptor is only unique within one model and instance. Restrict
   // this first experiment to a scene with exactly one placed tree.
   let uv_active=recurrent&&temporal_uv_repair()&&candidates.len()==1
@@ -923,6 +931,7 @@ impl PointRenderer{
   // launch one lane per domain, rounded to the workgroup size.
   // Refuse the frame before any GPU submission rather than hang a desktop
   // or silently remove branches/instances. Zero explicitly opts out.
+  let mut peel_capture=layers_active&&!recurrent_move&&!recurrent_idle&&!batches.is_empty();
   if self.native_cylinders{
    let limit=env("IGOR_DNA_MAX_TRAVERSAL",500_000u64);
    let units=batches.iter().map(|b|{
@@ -932,7 +941,13 @@ impl PointRenderer{
    if limit!=0&&units>limit{
     return Err(format!("native DNA traversal safety limit: {units} scheduled lane/patch slots exceeds {limit}; reduce tree count or change camera").into());
    }
+   // The extra geometry pass must fit the same traversal guard.
+   if limit!=0&&units.saturating_mul(2)>limit{peel_capture=false;}
   }
+  let peel_budget=if peel_capture{
+   (native_budget*env("IGOR_DNA_HIDDEN_PERCENT",25u64).clamp(5,40)/100).min(1_000_000)
+  }else{0};
+  peel_capture=peel_capture&&peel_budget>0;
   // Each camera job owns a disjoint range of per-block depth-winner flags.
   let hierarchy=!self.compact&&env("IGOR_FOREST_HIERARCHY",0u32)!=0;
   let shared=env("IGOR_FOREST_SHARED_RECIPES",0u32)!=0;
@@ -980,7 +995,8 @@ impl PointRenderer{
   let n=batches.len()+shadow_batches.len();
   let packed_jobs=if self.packed_jobs{Some(jobs.iter().map(bit_packed::PackedJob::from_job).collect::<Result<Vec<_>,_>>()?)}else{None};
   let job_bytes:&[u8]=if let Some(packed)=&packed_jobs{bytemuck::cast_slice(packed)}else{bytemuck::cast_slice(&jobs)};
-  self.ensure_targets(d,w,h,job_bytes.len() as u64,self.stride*(n+1) as u64,mark_bytes)?;
+  let uniform_slots=n+1+if peel_capture{batches.len()}else{0};
+  self.ensure_targets(d,w,h,job_bytes.len() as u64,self.stride*uniform_slots as u64,mark_bytes)?;
   self.pipeline(d,key);
   let target=self.targets.as_ref().unwrap();
   // A short temporal reuse window, invalidated on stream or reference-frame
@@ -1046,6 +1062,7 @@ impl PointRenderer{
   // Keep the display-only gap resolve active during the settling delay.
   if masked&&(moving.is_some()||(recurrent_idle&&old.is_some_and(|f|f.age>0))){p.flags[3]=1;}
   if uv_active{p.atmosphere[1]=(p.atmosphere[1] as u32|2048) as f32;}
+  if peel_capture{p.screen[3]=native_budget.saturating_sub(peel_budget) as f32;}
   if moving.is_some(){
    let repair=env("IGOR_DNA_TEMPORAL_REPAIR",0.08f32).clamp(0.0,1.0);
    p.screen[3]=if repair==0.0{0.0}else{(native_budget as f32*repair).max(1.0).floor()};
@@ -1053,7 +1070,7 @@ impl PointRenderer{
    work.sample_budget=p.screen[3] as u64;
   }
   if !job_bytes.is_empty(){q.write_buffer(&target.jobs,0,job_bytes);}
-  let mut uniforms=vec![0u8;self.stride as usize*(n+1)];
+  let mut uniforms=vec![0u8;self.stride as usize*uniform_slots];
   uniforms[..size_of::<Params>()].copy_from_slice(bytemuck::bytes_of(&p));
   let has_seed=work.seed_blocks>0;
   let first_depth_band=batches.iter().filter(|b|!b.seed).map(|b|b.band).min();
@@ -1066,6 +1083,17 @@ impl PointRenderer{
    bparams.flags[1]=u32::from(!(recurrent&&moving.is_some())&&!b.seed&&(has_seed||first_depth_band.is_some_and(|band|band<b.band)));
    let offset=(i+1)*self.stride as usize;
    uniforms[offset..offset+size_of::<Params>()].copy_from_slice(bytemuck::bytes_of(&bparams));
+   if peel_capture&&i<batches.len(){
+    // Keep the front winner fixed and perform a depth peel with the
+    // same jobs and camera. Total reservations remain under native_budget.
+    let mut hidden=bparams;
+    hidden.flags[1]=0;hidden.flags[3]=0;hidden.up[3]=0.0;
+    hidden.atmosphere[1]=(hidden.atmosphere[1] as u32|4096) as f32;
+    hidden.screen[3]=native_budget as f32;
+    hidden.viewport[2]=peel_budget as f32;
+    let offset=(n+1+i)*self.stride as usize;
+    uniforms[offset..offset+size_of::<Params>()].copy_from_slice(bytemuck::bytes_of(&hidden));
+   }
   }
   q.write_buffer(&target.uniform,0,&uniforms);
   let inverse=self.native_cylinders&&env("IGOR_DNA_INVERSE",0u32)!=0&&env("IGOR_DNA_STRAIGHT",0u32)==1;
@@ -1079,12 +1107,12 @@ impl PointRenderer{
   if let Some(keys)=&target.fused_keys{encoder.clear_buffer(keys,0,None);}
   if let (Some(frame),Some(pipe),Some(t))=(moving,self.temporal.as_ref(),target.temporal.as_ref()){
    let mut u=temporal_uniform(if recurrent&&!anchored{frame.last}else{frame.key},pose,ref_from_world,frame.age);
-   u.size[3]=u32::from(uv_active);
+   u.size[3]=u32::from(uv_active)|(u32::from(layers_active)<<1);
    q.write_buffer(&t.uniform,0,bytemuck::bytes_of(&u));
    profile(encoder,"igor_temporal_reproject",&mut |encoder|{
     let mut pass=encoder.begin_compute_pass(&wgpu::ComputePassDescriptor{label:Some("Igor DNA temporal reproject"),timestamp_writes:None});
     pass.set_pipeline(&pipe.pipe);pass.set_bind_group(0,&t.bind,&[]);
-    pass.dispatch_workgroups(w.div_ceil(8),h.div_ceil(8),1);
+    pass.dispatch_workgroups((w+2*self.radius).div_ceil(8),(h+2*self.radius).div_ceil(8),1);
    });
   }
   let mut dispatches=usize::from(moving.is_some());
@@ -1156,6 +1184,15 @@ impl PointRenderer{
     if self.fused&&!self.compact{stage(encoder,"igor_unpack_depth",&[(14,0,0,pw.div_ceil(8),ph.div_ceil(8))]);}
     if !(recurrent&&moving.is_some()){stage(encoder,hiz_names[band as usize],&hiz);}
    }
+  }
+  if peel_capture{
+   // Reuse the demand cache but never the front Hi-Z culling for the
+   // hidden layer. One extra stage, only on complete anchors.
+   let commands:Vec<_>=batches.iter().enumerate().map(|(i,b)|{
+    let far=b.band>=2;
+    (if far{15}else{13},b.page,n+1+i,if far{b.width.div_ceil(128)}else{b.width},b.len)
+   }).collect();
+   stage(encoder,"igor_hidden_anchor",&commands);
   }
   let commands:Vec<_>=batches.iter().enumerate().map(|(i,b)|(5,b.page,i+1,b.width,b.len)).collect();
   if !self.fused{stage(encoder,"igor_owner",&commands);}
