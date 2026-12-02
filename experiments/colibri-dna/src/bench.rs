@@ -80,14 +80,12 @@ pub(crate) fn run(options: Options) -> Result<()> {
         options.source,
         &options.bark,
         false,
+        true,
     ))?;
     let target = graphics::offscreen(&graphics.device, size);
-    let view = target.create_view(&Default::default());
-    let modes: &[Mode] = match options.mode {
-        Some(Mode::Dna) => &[Mode::Dna],
-        Some(Mode::Proc4) => &[Mode::Proc4],
-        None => &[Mode::Dna, Mode::Proc4],
-    };
+    let modes = options
+        .mode
+        .map_or_else(|| Mode::ALL.to_vec(), |mode| vec![mode]);
     let counts = options
         .count
         .map(|n| vec![n])
@@ -117,8 +115,8 @@ pub(crate) fn run(options: Options) -> Result<()> {
         None => Box::new(std::io::stdout()),
     };
     let mut csv = BufWriter::new(output);
-    writeln!(csv, "mode,trees,visible_trees,scheduled_trees,visible_segments,joint_jobs,points_or_selected,budget,setup_ms,cpu_p50_ms,gpu_schedule_p50_ms,gpu_shadow_p50_ms,gpu_raster_p50_ms,gpu_total_p50_ms,frame_p50_ms,frame_p95_ms")?;
-    for &mode in modes {
+    writeln!(csv, "mode,trees,visible_trees,scheduled_trees,visible_segments,joint_jobs,points_or_selected,budget,setup_ms,cpu_p50_ms,gpu_schedule_p50_ms,gpu_shadow_p50_ms,gpu_raster_p50_ms,gpu_resolve_p50_ms,gpu_total_p50_ms,frame_p50_ms,frame_p95_ms,gpu_mode_bytes")?;
+    for mode in modes {
         for &count in &counts {
             let mut settings = options.settings;
             settings.count = count;
@@ -131,7 +129,7 @@ pub(crate) fn run(options: Options) -> Result<()> {
             let mut results = Vec::new();
             for frame in 0..options.frames + options.warmup {
                 let now = Instant::now();
-                graphics.render(&view, camera, settings)?;
+                graphics.render(&target, camera, settings)?;
                 graphics.device.poll(wgpu::PollType::wait_indefinitely())?;
                 let wall = now.elapsed().as_secs_f64() * 1000.0;
                 let stats = graphics
@@ -155,7 +153,7 @@ pub(crate) fn run(options: Options) -> Result<()> {
                 .unwrap_or_else(|| "-".to_owned());
             writeln!(
                 csv,
-                "{},{},{},{},{},{},{},{},{:.3},{:.3},{},{},{},{},{:.3},{:.3}",
+                "{},{},{},{},{},{},{},{},{:.3},{:.3},{},{},{},{},{},{:.3},{:.3},{}",
                 mode.label(),
                 count,
                 stats.frustum_trees,
@@ -169,12 +167,16 @@ pub(crate) fn run(options: Options) -> Result<()> {
                 gpu(|s| s.gpu.unwrap().schedule),
                 gpu(|s| s.gpu.unwrap().shadow),
                 gpu(|s| s.gpu.unwrap().raster),
+                gpu(|s| s.gpu.unwrap().resolve),
                 gpu(|s| {
                     let t = s.gpu.unwrap();
-                    t.schedule + t.shadow + t.raster
+                    t.schedule + t.shadow + t.raster + t.resolve
                 }),
                 median(results.iter().map(|(_, f)| *f)),
                 percentile(results.iter().map(|(_, f)| *f), 0.95),
+                graphics
+                    .mode_bytes(mode)
+                    .map_or_else(|| "-".into(), |bytes| bytes.to_string()),
             )?;
             csv.flush()?;
             if let Some(path) = &options.capture {
@@ -185,6 +187,28 @@ pub(crate) fn run(options: Options) -> Result<()> {
                     &path.join(format!("{}-{count}.png", mode.label().to_lowercase())),
                 )?;
             }
+        }
+    }
+    if let Some(path) = options.capture.filter(|_| graphics.compute_available()) {
+        for count in counts {
+            let settings = crate::scene::Settings {
+                mode: Mode::DnaCompute,
+                count: 0,
+                shadows: false,
+                ..options.settings
+            };
+            let camera = if options.detail {
+                Camera::detail()
+            } else {
+                Camera::overview(count)
+            };
+            graphics.render(&target, camera, settings)?;
+            capture(
+                &graphics,
+                &target,
+                size,
+                &path.join(format!("ground-{count}.png")),
+            )?;
         }
     }
     Ok(())

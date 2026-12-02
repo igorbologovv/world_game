@@ -1,5 +1,6 @@
 use crate::asset::Asset;
 use crate::baseline::Baseline;
+use crate::compute::{self, ComputeBackend, Counts};
 use crate::overlay::Overlay;
 use crate::readback::{buffer, Readback, Sample};
 use crate::scene::{
@@ -29,6 +30,7 @@ struct Frame {
     viewport: [f32; 4],
     flags: [u32; 4],
     detail: [u32; 4],
+    compute: [u32; 4],
     planes: [[f32; 4]; 5],
     tiers: [Tier; TIERS],
 }
@@ -43,6 +45,8 @@ pub(crate) struct Graphics {
     depth: wgpu::Texture,
     shadow: wgpu::TextureView,
     frame: wgpu::Buffer,
+    cylinders: wgpu::Buffer,
+    bark_bytes: u64,
     places: wgpu::Buffer,
     jobs: wgpu::Buffer,
     args: wgpu::Buffer,
@@ -50,6 +54,8 @@ pub(crate) struct Graphics {
     compute: wgpu::BindGroup,
     geometry: wgpu::BindGroup,
     lights: wgpu::BindGroup,
+    compute_bark: wgpu::BindGroup,
+    compute_backend: Option<ComputeBackend>,
     ground_group: wgpu::BindGroup,
     ground: wgpu::RenderPipeline,
     splats: wgpu::RenderPipeline,
@@ -122,7 +128,7 @@ pub(crate) fn offscreen(device: &wgpu::Device, size: [u32; 2]) -> wgpu::Texture 
         size,
         1,
         COLOR,
-        TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+        TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC | TextureUsages::COPY_DST,
     )
 }
 
@@ -146,7 +152,7 @@ fn input(binding: u32, visibility: ShaderStages, ty: BindingType) -> wgpu::BindG
     }
 }
 
-fn uniform(binding: u32, visibility: ShaderStages) -> wgpu::BindGroupLayoutEntry {
+pub(super) fn uniform(binding: u32, visibility: ShaderStages) -> wgpu::BindGroupLayoutEntry {
     input(
         binding,
         visibility,
@@ -158,7 +164,11 @@ fn uniform(binding: u32, visibility: ShaderStages) -> wgpu::BindGroupLayoutEntry
     )
 }
 
-fn storage(binding: u32, visibility: ShaderStages, read_only: bool) -> wgpu::BindGroupLayoutEntry {
+pub(super) fn storage(
+    binding: u32,
+    visibility: ShaderStages,
+    read_only: bool,
+) -> wgpu::BindGroupLayoutEntry {
     input(
         binding,
         visibility,
@@ -170,7 +180,7 @@ fn storage(binding: u32, visibility: ShaderStages, read_only: bool) -> wgpu::Bin
     )
 }
 
-fn layout(
+pub(super) fn layout(
     device: &wgpu::Device,
     label: &'static str,
     entries: &[wgpu::BindGroupLayoutEntry],
@@ -181,7 +191,7 @@ fn layout(
     })
 }
 
-fn buffers(
+pub(super) fn buffers(
     device: &wgpu::Device,
     label: &'static str,
     layout: &wgpu::BindGroupLayout,
@@ -202,7 +212,7 @@ fn buffers(
     })
 }
 
-fn pipeline_layout(
+pub(super) fn pipeline_layout(
     device: &wgpu::Device,
     layouts: &[&wgpu::BindGroupLayout],
 ) -> wgpu::PipelineLayout {
@@ -214,7 +224,11 @@ fn pipeline_layout(
     })
 }
 
-fn shader(device: &wgpu::Device, name: &'static str, sections: &[&str]) -> wgpu::ShaderModule {
+pub(super) fn shader(
+    device: &wgpu::Device,
+    name: &'static str,
+    sections: &[&str],
+) -> wgpu::ShaderModule {
     device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(name),
         source: wgpu::ShaderSource::Wgsl(sections.join("\n").into()),
@@ -269,7 +283,7 @@ fn bark_map(
     queue: &wgpu::Queue,
     path: &Path,
     format: TextureFormat,
-) -> Result<wgpu::TextureView> {
+) -> Result<(wgpu::TextureView, u64)> {
     let mut image = image::open(path)?.to_rgba8();
     let size = [image.width(), image.height()];
     let levels = size[0].max(size[1]).ilog2() + 1;
@@ -281,6 +295,7 @@ fn bark_map(
         format,
         TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
     );
+    let mut bytes = 0;
     for mip in 0..levels {
         if mip != 0 {
             image = image::imageops::resize(
@@ -290,6 +305,7 @@ fn bark_map(
                 image::imageops::FilterType::Triangle,
             );
         }
+        bytes += image.as_raw().len() as u64;
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &tex,
@@ -310,7 +326,7 @@ fn bark_map(
             },
         );
     }
-    Ok(tex.create_view(&Default::default()))
+    Ok((tex.create_view(&Default::default()), bytes))
 }
 
 impl Graphics {
@@ -322,6 +338,7 @@ impl Graphics {
         source: PathBuf,
         bark: &Path,
         overlay: bool,
+        copy_output: bool,
     ) -> Result<Self> {
         let info = adapter.get_info();
         let wanted = wgpu::Features::TIMESTAMP_QUERY
@@ -411,49 +428,46 @@ impl Graphics {
             ],
         );
         let flat_layout = layout(&device, "Ground view", &[uniform(0, all_render)]);
-        let light_layout = layout(
-            &device,
-            "Bark and sun",
-            &[
-                input(
-                    0,
-                    ShaderStages::FRAGMENT,
-                    BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                ),
-                input(
-                    1,
-                    ShaderStages::FRAGMENT,
-                    BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                ),
-                input(
-                    2,
-                    ShaderStages::FRAGMENT,
-                    BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                ),
-                input(
-                    3,
-                    ShaderStages::FRAGMENT,
-                    BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                ),
-                input(
-                    4,
-                    ShaderStages::FRAGMENT,
-                    BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
-                ),
-            ],
-        );
+        let light_entries_types = [
+            input(
+                0,
+                ShaderStages::FRAGMENT,
+                BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+            ),
+            input(
+                1,
+                ShaderStages::FRAGMENT,
+                BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+            ),
+            input(
+                2,
+                ShaderStages::FRAGMENT,
+                BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            ),
+            input(
+                3,
+                ShaderStages::FRAGMENT,
+                BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Depth,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+            ),
+            input(
+                4,
+                ShaderStages::FRAGMENT,
+                BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+            ),
+        ];
+        let light_layout = layout(&device, "Bark and sun", &light_entries_types);
         let compute = buffers(
             &device,
             "Scheduling inputs and outputs",
@@ -469,13 +483,13 @@ impl Graphics {
         let ground_group = buffers(&device, "Flat ground camera", &flat_layout, &[&frame]);
         let shadow =
             depth(&device, [SHADOW; 2], "Local DNA sun map").create_view(&Default::default());
-        let albedo = bark_map(
+        let (albedo, albedo_bytes) = bark_map(
             &device,
             &queue,
             &bark.join("albedo.png"),
             TextureFormat::Rgba8UnormSrgb,
         )?;
-        let normal = bark_map(
+        let (normal, normal_bytes) = bark_map(
             &device,
             &queue,
             &bark.join("normal.png"),
@@ -515,12 +529,40 @@ impl Graphics {
             layout: &light_layout,
             entries: &light_entries,
         });
+        let overlay = overlay.then(|| Overlay::new(&device, color)).transpose()?;
+        let overlay_image = overlay.as_ref().map(Overlay::image_view);
+        let bark_entries = [0, 1, 2, 3].map(|i| wgpu::BindGroupLayoutEntry {
+            binding: i,
+            visibility: ShaderStages::COMPUTE,
+            ..light_entries_types[if i == 3 { 0 } else { i as usize }]
+        });
+        let bark_layout = layout(&device, "DNA-C bark maps and HUD", &bark_entries);
+        let compute_bark = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("DNA-C bark maps and HUD"),
+            layout: &bark_layout,
+            entries: &[
+                light_entries[0].clone(),
+                light_entries[1].clone(),
+                light_entries[2].clone(),
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: TextureView(overlay_image.as_ref().unwrap_or(&albedo)),
+                },
+            ],
+        });
+        let compute_backend =
+            (copy_output && compute::color_format(color).is_some() && compute::supported(&device))
+                .then(|| ComputeBackend::new(&device, &bark_layout));
         let common = include_str!("common.wgsl");
         let lighting = include_str!("lighting.wgsl");
         let compute_shader = shader(
             &device,
             "Segment selection",
-            &[common, include_str!("schedule.wgsl")],
+            &[
+                common,
+                include_str!("visibility.wgsl"),
+                include_str!("schedule.wgsl"),
+            ],
         );
         let schedule = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("Segment culling and work compaction"),
@@ -533,12 +575,23 @@ impl Graphics {
         let dna_shader = shader(
             &device,
             "Procedural point rasterization",
-            &[common, lighting, include_str!("dna.wgsl")],
+            &[
+                common,
+                include_str!("surface.wgsl"),
+                include_str!("bark.wgsl"),
+                lighting,
+                include_str!("dna.wgsl"),
+            ],
         );
         let ground_shader = shader(
             &device,
             "Analytic flat ground",
-            &[common, lighting, include_str!("ground.wgsl")],
+            &[
+                common,
+                lighting,
+                include_str!("flat_ground.wgsl"),
+                include_str!("ground.wgsl"),
+            ],
         );
         let splats = render_pipeline(
             &device,
@@ -567,7 +620,6 @@ impl Graphics {
             Some(color),
             wgpu::CompareFunction::Always,
         );
-        let overlay = overlay.then(|| Overlay::new(&device, color)).transpose()?;
         let readback = Readback::new(&device, &queue);
         let depth = depth(&device, size, "Scene reverse depth");
         Ok(Self {
@@ -580,6 +632,8 @@ impl Graphics {
             key,
             size,
             frame,
+            cylinders,
+            bark_bytes: albedo_bytes + normal_bytes,
             places,
             jobs,
             args,
@@ -587,6 +641,8 @@ impl Graphics {
             compute,
             geometry,
             lights,
+            compute_bark,
+            compute_backend,
             ground_group,
             ground,
             splats,
@@ -620,6 +676,41 @@ impl Graphics {
             * 4
     }
 
+    pub fn compute_available(&self) -> bool {
+        self.compute_backend.is_some()
+    }
+
+    pub fn mode_bytes(&self, mode: Mode) -> Option<u64> {
+        let dna_shared = self.asset.template_bytes()
+            + self.frame.size()
+            + self.places.size()
+            + self.bark_bytes
+            + self.readback.bytes();
+        match mode {
+            Mode::DnaHardware => {
+                Some(dna_shared + self.jobs.size() + self.args.size() + self.depth_bytes())
+            }
+            Mode::DnaCompute => self
+                .compute_backend
+                .as_ref()
+                .map(|backend| dna_shared + backend.bytes()),
+            Mode::Proc4 => {
+                let report = self.device.generate_allocator_report()?;
+                let reference: u64 = report
+                    .allocations
+                    .iter()
+                    .filter(|a| a.name.starts_with("Igor"))
+                    .map(|a| a.size)
+                    .sum();
+                (reference != 0).then_some(
+                    reference
+                        + u64::from(self.size[0]) * u64::from(self.size[1]) * 4
+                        + self.readback.bytes(),
+                )
+            }
+        }
+    }
+
     pub fn set_scene(&mut self, settings: Settings) -> Result<()> {
         let start = Instant::now();
         if self.placements.len() != settings.count {
@@ -651,7 +742,7 @@ impl Graphics {
 
     pub fn render(
         &mut self,
-        output: &wgpu::TextureView,
+        output_texture: &wgpu::Texture,
         camera: Camera,
         settings: Settings,
     ) -> Result<()> {
@@ -679,8 +770,14 @@ impl Graphics {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("Colibri DNA frame"),
             });
-        let dna = settings.mode == Mode::Dna;
-        let shadow = dna && settings.shadows;
+        let hardware = settings.mode == Mode::DnaHardware;
+        let compute = settings.mode == Mode::DnaCompute;
+        let shadow = settings.mode != Mode::Proc4 && settings.shadows;
+        if compute && self.compute_backend.is_none() {
+            return Err(failure(
+                "DNA compute requires 64-bit shader atomics and a copy-compatible target",
+            ));
+        }
         let [w, h] = self.size;
         let vp = camera.matrix(w, h);
         let mut uniform = Frame {
@@ -689,14 +786,25 @@ impl Graphics {
             light_proj: camera.light_matrix().to_cols_array_2d(),
             eye: camera.eye.extend(1.0).to_array(),
             sun: SUN.normalize().extend(1.0).to_array(),
-            viewport: [w as f32, h as f32, SHADOW as f32, 0.0],
+            viewport: [
+                w as f32,
+                h as f32,
+                SHADOW as f32,
+                h as f32 / (2.0 * (scene::FOV * 0.5).tan()),
+            ],
             flags: [
                 settings.culling.into(),
                 settings.textures.into(),
                 shadow.into(),
                 settings.debug,
             ],
-            detail: [settings.roughness.into(), 0, 0, 0],
+            detail: [
+                settings.roughness.into(),
+                compute::color_format(self.key.color).unwrap_or_default(),
+                0,
+                u32::from(compute && self.overlay.is_some()),
+            ],
+            compute: [0; 4],
             planes: camera.planes(w, h).map(|p| p.to_array()),
             tiers: [Tier::zeroed(); TIERS],
         };
@@ -714,7 +822,8 @@ impl Graphics {
             budget: settings.point_budget().into(),
         };
         self.readback.timestamp(&mut encoder, 0);
-        if dna {
+        let mut work = [0; 2];
+        if hardware || compute {
             let plan = scene::plan(
                 &self.placements,
                 camera,
@@ -726,26 +835,49 @@ impl Graphics {
             sample.frustum_trees = plan.frustum_trees;
             sample.scheduled_trees = plan.scheduled_trees;
             uniform.tiers = plan.tiers;
+            if compute {
+                let near = plan.near_candidates();
+                work = [near, plan.candidates - near];
+                uniform.detail[2] = compute::site_bits(plan.candidates);
+                uniform.compute = [
+                    plan.candidates,
+                    near,
+                    settings.point_budget() - plan.base_points(),
+                    compute::row_words(w),
+                ];
+            }
             self.queue
                 .write_buffer(&self.frame, 0, bytemuck::bytes_of(&uniform));
             if !plan.trees.is_empty() {
                 self.queue
                     .write_buffer(&self.places, 0, bytemuck::cast_slice(&plan.trees));
             }
-            let output = ScheduleOutput {
-                draws: plan.draws,
-                joint_jobs: 0,
-            };
-            self.queue
-                .write_buffer(&self.args, 0, bytemuck::bytes_of(&output));
-            if plan.candidates != 0 {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("Cull and compact DNA segments"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&self.schedule);
-                pass.set_bind_group(0, &self.compute, &[]);
-                pass.dispatch_workgroups(plan.candidates.div_ceil(64), 1, 1);
+            if compute {
+                let backend = self.compute_backend.as_mut().unwrap();
+                backend.ensure(
+                    &self.device,
+                    [&self.frame, &self.cylinders, &self.places],
+                    self.size,
+                    plan.candidates,
+                    if shadow { SHADOW } else { 0 },
+                )?;
+                backend.schedule(&mut encoder, plan.candidates);
+            } else {
+                let output = ScheduleOutput {
+                    draws: plan.draws,
+                    joint_jobs: 0,
+                };
+                self.queue
+                    .write_buffer(&self.args, 0, bytemuck::bytes_of(&output));
+                if plan.candidates != 0 {
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("Cull and compact DNA segments"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(&self.schedule);
+                    pass.set_bind_group(0, &self.compute, &[]);
+                    pass.dispatch_workgroups(plan.candidates.div_ceil(64), 1, 1);
+                }
             }
         } else {
             self.queue
@@ -765,7 +897,12 @@ impl Graphics {
         }
         sample.cpu_ms = started.elapsed().as_secs_f64() * 1000.0;
         self.readback.timestamp(&mut encoder, 1);
-        if shadow {
+        if shadow && compute {
+            self.compute_backend
+                .as_ref()
+                .unwrap()
+                .raster(&mut encoder, work[0], work[1], true);
+        } else if shadow {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("DNA directional shadows"),
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -785,16 +922,52 @@ impl Graphics {
             }
         }
         self.readback.timestamp(&mut encoder, 2);
+        if let Some(backend) = self.compute_backend.as_ref().filter(|_| compute) {
+            backend.raster(&mut encoder, work[0], work[1], false);
+            self.readback.timestamp(&mut encoder, 3);
+            backend.resolve(&mut encoder, &self.compute_bark, output_texture);
+        } else {
+            let output = output_texture.create_view(&Default::default());
+            self.draw_hardware_scene(&mut encoder, &output, hardware, settings.shadows);
+            self.readback.timestamp(&mut encoder, 3);
+        }
+        self.readback.timestamp(&mut encoder, 4);
+        if let Some(overlay) = self.overlay.as_ref().filter(|_| !compute) {
+            let output = output_texture.create_view(&Default::default());
+            let load = [Some(color_attachment(&output, wgpu::LoadOp::Load))];
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Live point statistics"),
+                color_attachments: &load,
+                ..Default::default()
+            });
+            overlay.draw(&mut pass);
+        }
+        let counts = if compute {
+            let backend = self.compute_backend.as_ref().unwrap();
+            Some((&backend.counts, size_of::<Counts>() as u64))
+        } else {
+            hardware.then_some((&self.args, self.args.size()))
+        };
+        let slot = self.readback.encode(&mut encoder, counts);
+        self.queue.submit([encoder.finish()]);
+        if let Some(i) = slot {
+            self.readback.map(i, sample);
+        }
+        Ok(())
+    }
+
+    fn draw_hardware_scene(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        output: &wgpu::TextureView,
+        dna: bool,
+        shadows: bool,
+    ) {
         let depth = self.depth.create_view(&Default::default());
-        let colors = [Some(wgpu::RenderPassColorAttachment {
-            view: output,
-            depth_slice: None,
-            resolve_target: None,
-            ops: wgpu::Operations {
-                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                store: wgpu::StoreOp::Store,
-            },
-        })];
+        let colors = [Some(color_attachment(
+            output,
+            wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+        ))];
         let depth_target = |load| {
             Some(wgpu::RenderPassDepthStencilAttachment {
                 view: &depth,
@@ -831,7 +1004,7 @@ impl Graphics {
         })];
         if !dna {
             let reference = &mut self.reference.as_mut().unwrap().renderer;
-            if settings.shadows
+            if shadows
                 && reference.prepare_shadow_receiver(
                     &self.device,
                     &self.queue,
@@ -856,23 +1029,21 @@ impl Graphics {
             });
             reference.draw(&mut pass, self.key);
         }
-        self.readback.timestamp(&mut encoder, 3);
-        if let Some(overlay) = &self.overlay {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Live point statistics"),
-                color_attachments: &load,
-                ..Default::default()
-            });
-            overlay.draw(&mut pass);
-        }
-        let slot = self
-            .readback
-            .encode(&mut encoder, dna.then_some(&self.args));
-        self.queue.submit([encoder.finish()]);
-        if let Some(i) = slot {
-            self.readback.map(i, sample);
-        }
-        Ok(())
+    }
+}
+
+fn color_attachment(
+    view: &wgpu::TextureView,
+    load: wgpu::LoadOp<wgpu::Color>,
+) -> wgpu::RenderPassColorAttachment<'_> {
+    wgpu::RenderPassColorAttachment {
+        view,
+        depth_slice: None,
+        resolve_target: None,
+        ops: wgpu::Operations {
+            load,
+            store: wgpu::StoreOp::Store,
+        },
     }
 }
 

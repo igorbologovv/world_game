@@ -1,7 +1,8 @@
+use crate::compute::Counts;
 use crate::scene::{Mode, ScheduleOutput};
 use std::sync::mpsc::{self, Receiver};
 
-const TIMES: u32 = 4;
+const TIMES: u32 = 5;
 const TICKS_BYTES: u64 = TIMES as u64 * 8;
 const ARGS_BYTES: u64 = std::mem::size_of::<ScheduleOutput>() as u64;
 const COUNT: usize = 4;
@@ -11,6 +12,7 @@ pub(crate) struct GpuTimes {
     pub schedule: f64,
     pub shadow: f64,
     pub raster: f64,
+    pub resolve: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -98,7 +100,7 @@ impl Readback {
     pub fn encode(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
-        args: Option<&wgpu::Buffer>,
+        args: Option<(&wgpu::Buffer, u64)>,
     ) -> Option<usize> {
         let i = self.next;
         if self.slots[i].result.is_some() {
@@ -109,8 +111,8 @@ impl Readback {
             encoder.resolve_query_set(queries, 0..TIMES, storage, 0);
             encoder.copy_buffer_to_buffer(storage, 0, output, 0, TICKS_BYTES);
         }
-        if let Some(args) = args {
-            encoder.copy_buffer_to_buffer(args, 0, output, TICKS_BYTES, ARGS_BYTES);
+        if let Some((args, bytes)) = args {
+            encoder.copy_buffer_to_buffer(args, 0, output, TICKS_BYTES, bytes);
         }
         self.next = (self.next + 1) % COUNT;
         Some(i)
@@ -152,9 +154,10 @@ impl Readback {
                         schedule: ms(0, 1),
                         shadow: ms(1, 2),
                         raster: ms(2, 3),
+                        resolve: ms(3, 4),
                     });
                 }
-                if sample.mode == Mode::Dna {
+                if sample.mode == Mode::DnaHardware {
                     let output: &ScheduleOutput =
                         bytemuck::from_bytes(&data[TICKS_BYTES as usize..]);
                     let jobs: u64 = output.draws.iter().map(|d| u64::from(d.instances)).sum();
@@ -165,6 +168,13 @@ impl Readback {
                         .iter()
                         .map(|d| u64::from(d.instances) * u64::from(d.vertices / 6))
                         .sum();
+                } else if sample.mode == Mode::DnaCompute {
+                    let start = TICKS_BYTES as usize;
+                    let counts: &Counts =
+                        bytemuck::from_bytes(&data[start..start + size_of::<Counts>()]);
+                    sample.segments = Some(counts.segments.into());
+                    sample.joint_jobs = counts.joints;
+                    sample.points = counts.points.into();
                 }
                 latest = Some(*sample);
                 drop(data);

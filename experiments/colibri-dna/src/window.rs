@@ -59,12 +59,23 @@ impl Context {
         let mut config = surface
             .get_default_config(&adapter, size[0], size[1])
             .ok_or_else(|| failure("no compatible Vulkan surface format"))?;
-        let formats = surface.get_capabilities(&adapter).formats;
-        config.format = formats
+        let caps = surface.get_capabilities(&adapter);
+        let copy_output = caps.usages.contains(wgpu::TextureUsages::COPY_DST);
+        config.format = caps
+            .formats
             .iter()
             .copied()
-            .find(wgpu::TextureFormat::is_srgb)
+            .find(|f| f.is_srgb() && crate::compute::color_format(*f).is_some())
+            .or_else(|| {
+                caps.formats
+                    .iter()
+                    .copied()
+                    .find(wgpu::TextureFormat::is_srgb)
+            })
             .unwrap_or(config.format);
+        if copy_output {
+            config.usage |= wgpu::TextureUsages::COPY_DST;
+        }
         config.present_mode = wgpu::PresentMode::AutoNoVsync;
         let gpu = Graphics::new(
             adapter,
@@ -74,6 +85,7 @@ impl Context {
             options.source.clone(),
             &options.bark,
             true,
+            copy_output,
         )
         .await?;
         eprintln!(
@@ -123,12 +135,14 @@ impl Demo {
                 self.notice = None;
             }
             Tab => {
-                s.mode = if s.mode == Mode::Dna {
-                    Mode::Proc4
-                } else {
-                    Mode::Dna
-                };
+                s.mode = s.mode.next();
                 self.notice = None;
+                if s.mode == Mode::DnaCompute
+                    && !self.context.as_ref().unwrap().gpu.compute_available()
+                {
+                    s.mode = s.mode.next();
+                    self.notice = Some("DNA compute unavailable on this adapter/surface.".into());
+                }
             }
             KeyL => s.lod = !s.lod,
             KeyC => s.culling = !s.culling,
@@ -178,29 +192,36 @@ impl Demo {
             .filter(|t| t.mode == s.mode && t.count == s.count);
         let times = cpu.and_then(|sample| sample.gpu);
         let name = match (s.mode, s.debug) {
-            (Mode::Dna, 1) => "DNA  /  Skeleton",
-            (Mode::Dna, 2) => "DNA  /  Point debug",
-            (Mode::Dna, _) => "DNA  /  Tapered wood",
-            (Mode::Proc4, _) => "PROC4  /  Shared recipes",
+            (Mode::Proc4, _) => "Shared recipes",
+            (_, 1) => "Skeleton",
+            (_, 2) => "Point debug",
+            (Mode::DnaCompute, _) => "Compute splats",
+            (Mode::DnaHardware, _) => "Hardware splats",
         };
         let ms = |value: Option<f64>| value.map_or_else(|| "--".into(), |v| format!("{v:.2}"));
         let val = |value: Option<u64>| value.map_or_else(|| "--".into(), |v| v.to_string());
         let points = cpu.map(|t| t.points);
-        let info = if s.mode == Mode::Dna {
-            format!(
-                "GPU cull {:.2}  sun {:.2}  gen+raster {:.2} ms",
-                times.map_or(0.0, |t| t.schedule),
-                times.map_or(0.0, |t| t.shadow),
-                times.map_or(0.0, |t| t.raster)
-            )
-        } else {
-            format!(
+        let info = match s.mode {
+            Mode::DnaCompute => format!(
+                "GPU plan {}  cast {}  splat {}  resolve {} ms",
+                ms(times.map(|t| t.schedule)),
+                ms(times.map(|t| t.shadow)),
+                ms(times.map(|t| t.raster)),
+                ms(times.map(|t| t.resolve))
+            ),
+            Mode::DnaHardware => format!(
+                "GPU cull {}  sun {}  gen+raster {} ms",
+                ms(times.map(|t| t.schedule)),
+                ms(times.map(|t| t.shadow)),
+                ms(times.map(|t| t.raster))
+            ),
+            Mode::Proc4 => format!(
                 "GPU PROC4 compute {}  composite {} ms",
                 ms(times.map(|t| t.schedule)),
                 ms(times.map(|t| t.raster))
-            )
+            ),
         };
-        let geometry = if s.mode == Mode::Dna {
+        let geometry = if s.mode != Mode::Proc4 {
             format!(
                 "Visible/queued trees {}/{}   segments {}",
                 val(cpu.map(|t| t.frustum_trees as u64)),
@@ -213,14 +234,20 @@ impl Demo {
                 val(cpu.map(|t| t.frustum_trees as u64))
             )
         };
+        let memory = gpu
+            .mode_bytes(s.mode)
+            .map_or_else(|| "--".into(), |bytes| format!("{:.1}", mib(bytes)));
         let mem = format!(
-            "DNA {:.1} KiB   temp {:.1} MiB   depth {:.1} MiB",
-            gpu.asset.template_bytes() as f64 / 1024.0,
-            mib(gpu.temp_bytes()),
-            mib(gpu.depth_bytes())
+            "GPU {} MiB   DNA template {:.1} KiB",
+            memory,
+            gpu.asset.template_bytes() as f64 / 1024.0
         );
         let mut lines = vec![
-            format!("COLIBRI  /  {name}  /  {} trees", s.count),
+            format!(
+                "COLIBRI  /  {}  /  {name}  /  {} trees",
+                s.mode.label(),
+                s.count
+            ),
             format!(
                 "{:5.1} FPS  {:5.2} ms  CPU prep {} ms",
                 1000.0 / self.average_frame_ms,
@@ -235,7 +262,7 @@ impl Demo {
             geometry,
             format!(
                 "{} samples {}   budget {}",
-                if s.mode == Mode::Dna {
+                if s.mode != Mode::Proc4 {
                     "Generated"
                 } else {
                     "Selected"
@@ -244,7 +271,7 @@ impl Demo {
                 val(cpu.map(|t| t.budget).or(Some(u64::from(s.point_budget()))))
             ),
             mem,
-            if s.mode == Mode::Dna {
+            if s.mode != Mode::Proc4 {
                 format!(
                     "LOD {}  Cull {}  Tex {}  Sun {}  Normal {}",
                     on(s.lod),
@@ -314,14 +341,16 @@ impl Demo {
             }
             CurrentSurfaceTexture::Validation => return Err(failure("surface validation failed")),
         };
-        let output = frame.texture.create_view(&Default::default());
-        if let Err(error) = ctx.gpu.render(&output, self.camera, self.settings) {
-            if self.settings.mode == Mode::Dna {
+        if let Err(error) = ctx.gpu.render(&frame.texture, self.camera, self.settings) {
+            if self.settings.mode == Mode::DnaHardware {
                 return Err(error);
             }
-            eprintln!("PROC4: {error}");
-            self.settings.mode = Mode::Dna;
-            self.notice = Some("PROC4 setup failed. Details in the terminal.".into());
+            eprintln!("{}: {error}", self.settings.mode.label());
+            self.notice = Some(format!(
+                "{} failed. Details in the terminal.",
+                self.settings.mode.label()
+            ));
+            self.settings.mode = Mode::DnaHardware;
             return Ok(());
         }
         ctx.window.pre_present_notify();
@@ -350,6 +379,10 @@ impl ApplicationHandler for Demo {
         }
         match futures_lite::future::block_on(Context::new(event, &self.options)) {
             Ok(ctx) => {
+                if self.settings.mode == Mode::DnaCompute && !ctx.gpu.compute_available() {
+                    self.settings.mode = Mode::DnaHardware;
+                    self.notice = Some("DNA compute unavailable on this adapter/surface.".into());
+                }
                 self.context = Some(ctx);
                 self.last_frame = Instant::now();
             }
@@ -441,7 +474,7 @@ pub(crate) fn run(options: Options) -> Result<()> {
     events.set_control_flow(ControlFlow::Poll);
     let mut settings = options.settings;
     settings.count = options.count.unwrap_or(1);
-    settings.mode = options.mode.unwrap_or(Mode::Dna);
+    settings.mode = options.mode.unwrap_or(Mode::DnaCompute);
     let camera = if options.detail {
         Camera::detail()
     } else {

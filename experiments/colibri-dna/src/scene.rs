@@ -10,17 +10,30 @@ pub(crate) const SPACING: f32 = 24.0;
 pub(crate) const BUDGETS: [u32; 5] = [500_000, 1_000_000, 2_000_000, 4_000_000, 8_000_000];
 pub(crate) const SUN: Vec3 = Vec3::new(-0.49, 0.77, -0.405);
 pub(crate) const MAX_JOBS: u64 = BUDGETS[4] as u64 / 6;
+pub(crate) const MAX_COMPUTE_JOBS: u64 = 1 << 20;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Mode {
-    Dna,
     Proc4,
+    DnaHardware,
+    DnaCompute,
 }
 impl Mode {
+    pub const ALL: [Self; 3] = [Self::Proc4, Self::DnaHardware, Self::DnaCompute];
+
     pub fn label(self) -> &'static str {
         match self {
-            Self::Dna => "DNA",
             Self::Proc4 => "PROC4",
+            Self::DnaHardware => "DNA-HW",
+            Self::DnaCompute => "DNA-C",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Proc4 => Self::DnaHardware,
+            Self::DnaHardware => Self::DnaCompute,
+            Self::DnaCompute => Self::Proc4,
         }
     }
 }
@@ -42,7 +55,7 @@ pub(crate) struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            mode: Mode::Dna,
+            mode: Mode::DnaCompute,
             count: 1,
             lod: true,
             culling: true,
@@ -166,6 +179,9 @@ impl Placement {
 }
 
 pub(crate) fn placements(count: usize, floor: f32) -> Vec<Placement> {
+    if count == 0 {
+        return Vec::new();
+    }
     let side = (count as f32).sqrt().ceil() as usize;
     let mut spots: Vec<_> = (0..side * side).map(|i| (i % side, i / side)).collect();
     if side * side != count {
@@ -247,6 +263,19 @@ pub(crate) struct Plan {
     pub candidates: u32,
 }
 
+impl Plan {
+    pub fn base_points(&self) -> u32 {
+        self.tiers
+            .iter()
+            .map(|t| t.density[0] * t.density[1] * t.density[2])
+            .sum()
+    }
+
+    pub fn near_candidates(&self) -> u32 {
+        self.tiers[..3].iter().map(|t| t.density[2]).sum()
+    }
+}
+
 pub(crate) fn plan(
     placements: &[Placement],
     camera: Camera,
@@ -274,7 +303,7 @@ pub(crate) fn plan(
         }
         let pixels =
             (high.y - low.y) * tree.scale() * focal / ((p - camera.eye).dot(forward).max(NEAR));
-        let level = if !settings.lod || pixels >= 360.0 {
+        let level = if (!settings.lod && settings.mode != Mode::DnaCompute) || pixels >= 360.0 {
             0
         } else if pixels >= 145.0 {
             1
@@ -297,7 +326,7 @@ pub(crate) fn plan(
         scheduled_trees: 0,
         candidates: 0,
     };
-    let requested = [
+    let lod = [
         (template_count, settings.axis, settings.radial),
         (
             850,
@@ -312,6 +341,7 @@ pub(crate) fn plan(
         (96, (settings.axis / 4).max(2), (settings.radial / 4).max(3)),
         (32, (settings.axis / 6).max(2), (settings.radial / 6).max(3)),
     ];
+    let requested = if settings.lod { lod } else { [lod[0]; TIERS] };
 
     // Reserve proportional point shares when needed, with a larger share per nearby tree.
     let samples = |(limit, axis, radial): (u32, u32, u32)| {
@@ -324,6 +354,11 @@ pub(crate) fn plan(
     });
     let total: u64 = desired.iter().sum();
     let budget = u64::from(settings.point_budget());
+    let max_jobs = if settings.mode == Mode::DnaCompute {
+        MAX_JOBS.min(MAX_COMPUTE_JOBS)
+    } else {
+        MAX_JOBS
+    };
     let mut allocated = 0;
     for (i, bucket) in buckets.iter().enumerate() {
         if bucket.is_empty() {
@@ -337,7 +372,7 @@ pub(crate) fn plan(
             desired[i]
         };
         let point_cost = u64::from(axis * radial);
-        let available_jobs = (share / point_cost).min(MAX_JOBS - allocated) as u32;
+        let available_jobs = (share / point_cost).min(max_jobs - allocated) as u32;
         let active_trees = count.min(available_jobs);
         if active_trees == 0 {
             continue;
@@ -395,13 +430,8 @@ mod tests {
                         settings,
                     );
                     assert!(plan.frustum_trees > 0);
-                    let points: u64 = plan
-                        .tiers
-                        .iter()
-                        .map(|t| u64::from(t.density[0] * t.density[1] * t.density[2]))
-                        .sum();
-                    assert!(points <= u64::from(settings.point_budget()));
-                    assert!(u64::from(plan.candidates) <= MAX_JOBS);
+                    assert!(plan.base_points() <= settings.point_budget());
+                    assert!(u64::from(plan.candidates) <= MAX_COMPUTE_JOBS);
                     for pair in plan
                         .tiers
                         .iter()

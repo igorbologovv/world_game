@@ -28,17 +28,8 @@ fn schedule(@builtin(global_invocation_id) id: vec3<u32>) {
         let tree = tier.range.x + local / tier.range.z;
         let cylinder = local % tier.range.z;
         let item = cylinders[cylinder];
-        if frame.flags.x != 0u {
-            let plant = placements[tree];
-            let a = world(item.start.xyz, plant);
-            let b = world(item.end.xyz, plant);
-            let center = vec4((a + b) * 0.5, 1.);
-            let radius = length(a - b) * 0.5 + max(item.start.w, item.end.w) * plant.offset.w + 0.13;
-            for (var i = 0u; i < 5u; i++) {
-                if dot(center, frame.planes[i]) < -radius {
-                    return;
-                }
-            }
+        if !segment_visible(item, placements[tree]) {
+            return;
         }
         let slot = atomicAdd(&output.draws[level].count, 1u);
         if item.options.z != 0u {

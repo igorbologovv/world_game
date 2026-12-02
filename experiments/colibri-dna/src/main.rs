@@ -1,6 +1,7 @@
 mod asset;
 mod baseline;
 mod bench;
+mod compute;
 mod graphics;
 mod overlay;
 mod readback;
@@ -61,8 +62,9 @@ impl Options {
                 "-h" | "--help" => {
                     println!(
                         "Colibri DNA tree rendering experiment
-  --bench                   Run offscreen and print CSV (both modes by default)
-  --mode dna|proc4|both     Choose renderer (the window starts in DNA by default)
+  --bench                   Run offscreen and print CSV (all modes by default)
+  --mode proc4|dna-hw|dna-compute|all
+                            Choose renderer (the window starts in DNA compute)
   --count N                 Select one of 1, 100, 1000, 7000, 10000
   --size WIDTHxHEIGHT       Default 1280x720
   --tree DIR                Directory with tree.bin and tree.uv.bin
@@ -109,10 +111,15 @@ impl Options {
                 "--count" => options.count = Some(value()?.parse()?),
                 "--mode" => {
                     options.mode = match value()?.as_str() {
-                        "dna" => Some(Mode::Dna),
+                        "dna" | "dna-hw" => Some(Mode::DnaHardware),
+                        "dna-c" | "dna-compute" => Some(Mode::DnaCompute),
                         "proc4" => Some(Mode::Proc4),
-                        "both" => None,
-                        _ => return Err(failure("expected --mode dna, proc4 or both")),
+                        "both" | "all" => None,
+                        _ => {
+                            return Err(failure(
+                                "expected --mode proc4, dna-hw, dna-compute or all",
+                            ))
+                        }
                     }
                 }
                 _ => return Err(failure(format!("unknown option {flag}"))),

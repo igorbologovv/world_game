@@ -11,7 +11,8 @@ struct Frame {
     sun: vec4<f32>,
     viewport: vec4<f32>,
     flags: vec4<u32>, // culling, textures, depth shadow, debug
-    detail: vec4<u32>, // normal-map shading
+    detail: vec4<u32>, // normal-map shading and output format
+    compute: vec4<u32>, // candidates, first coarse job, spare sample budget, color row words
     planes: array<vec4<f32>, 5>,
     tiers: array<Tier, 5>,
 }
@@ -44,11 +45,4 @@ fn rotate(v: vec3<f32>, p: Placement) -> vec3<f32> {
 
 fn world(v: vec3<f32>, p: Placement) -> vec3<f32> {
     return p.offset.xyz + rotate(v, p) * p.offset.w;
-}
-
-fn triangle_corner(index: u32) -> vec2<f32> {
-    return array<vec2<f32>, 6>(
-        vec2(-1., -1.), vec2(1., -1.), vec2(-1., 1.),
-        vec2(-1., 1.), vec2(1., -1.), vec2(1., 1.)
-    )[index];
 }
