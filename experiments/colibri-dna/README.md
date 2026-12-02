@@ -216,3 +216,23 @@ can miss a narrow trim contour; cell boundaries may have small approximation
 errors. Dynamic world transforms and wind still apply after local geometry
 evaluation. Unset the flag (or set it to 0) to retain the exact previous
 reference path. The CPU port and GPU path have not been compiled or timed.
+
+### Fair native sampling budget
+
+The native forward renderer now measures requested patch grids across all
+camera jobs before painting. When total demand exceeds the hard budget,
+each nonempty patch receives one sample (if the budget permits) and the
+remaining budget is apportioned proportionally to requested sites; its 2-D
+grid is reduced rather than abandoning whole spans when an earlier
+workgroup wins an atomic reservation. Occlusion is disabled for the demand
+estimate and remains enabled during paint. The hard cap and one-pixel
+writes are unchanged. `IGOR_DNA_FAIR_BUDGET=0` restores the previous
+first-come reservation scheme. The straight inverse experiment is unchanged.
+
+This is not a guarantee of watertight pixel coverage: if the budget is
+smaller than the number of patches, or projected density exceeds the
+budget, samples can still be missing. Grid rounding and subsequent
+occlusion can leave unused budget. The demand pass adds work and has not
+yet been GPU-validated. The last two native statistic counters now store
+requested sites and patch count instead of unused occlusion statistics
+in the fair path.

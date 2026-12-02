@@ -496,10 +496,10 @@ fn native_limit_grid(n:vec2<u32>,limit:u32)->vec2<u32>{
  }
  return g;
 }
-fn native_camera_grid(b:Block,job:Job,uv0:vec2<f32>,uv1:vec2<f32>)->vec2<u32>{
+fn native_camera_grid(b:Block,job:Job,uv0:vec2<f32>,uv1:vec2<f32>,occlusion:bool)->vec2<u32>{
  let bound=native_swept(native_patch_bounds(b,uv0,uv1),job);
  if !visible(bound){return vec2<u32>(0u);}
- if p.up.w>0.5&&p.flags.y!=0u&&covered(bound){return vec2<u32>(0u);}
+ if occlusion&&p.up.w>0.5&&p.flags.y!=0u&&covered(bound){return vec2<u32>(0u);}
  let rect=native_rect(bound);
  let step=max(p.lighting.z,0.15);
  let cap=u32(clamp(ceil(4.0*rect.x*rect.y/(step*step)),4.0,65536.0));

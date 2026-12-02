@@ -308,15 +308,72 @@ fn native_domain_visible(b:Block,job:Job)->bool{
  if p.up.w>0.5&&p.flags.y!=0u&&covered(b){return false;}
  return true;
 }
+// Measure potentially visible patch demand before painting. Native-only
+// statistics slots 2 and 3 hold total desired sites and positive patch count.
+fn native_add_demand(at:u32,n:u32){
+ if n==0u{return;}
+ loop{
+  let old=atomicLoad(&pixels[at]);
+  let value=old+min(n,0xffffffffu-old);
+  let result=atomicCompareExchangeWeak(&pixels[at],old,value);
+  if result.exchanged{return;}
+ }
+}
+fn native_measure_patch(b:Block,job:Job,uv0:vec2<f32>,uv1:vec2<f32>){
+ // Current-frame Hi-Z is not ready. Painting may request less, never more.
+ let grid=native_camera_grid(b,job,uv0,uv1,false);
+ let n=grid.x*grid.y;
+ if n!=0u{
+  native_add_demand(count()*2u+2u,n);
+  native_add_demand(count()*2u+3u,1u);
+ }
+}
+@compute @workgroup_size(128)
+fn fused_native_demand(@builtin(workgroup_id) g:vec3<u32>,@builtin(local_invocation_index) lane:u32){
+ let job=jobs[p.flags.x+g.y];
+ if job.band>=2u{
+  let i=g.x*128u+lane;
+  if i>=job.n{return;}
+  let b=blocks[job_block_index(job,i)];
+  if visible(native_swept(b,job)){native_measure_patch(b,job,vec2<f32>(0.0),vec2<f32>(1.0));}
+  return;
+ }
+ if g.x>=job.n{return;}
+ let b=blocks[job_block_index(job,g.x)];
+ if !visible(native_swept(b,job)){return;}
+ let parts=native_split(b,job);
+ for(var i=lane;i<parts.x*parts.y;i+=128u){
+  let a=i%parts.x;let j=i/parts.x;
+  native_measure_patch(b,job,vec2<f32>(f32(a),f32(j))/vec2<f32>(parts),
+    vec2<f32>(f32(a+1u),f32(j+1u))/vec2<f32>(parts));
+ }
+}
+// Reserve one sample for each nonempty patch, then share remaining
+// budget in proportion to requested density. Integer floor avoids
+// overcommit when the demand counter has not saturated.
+fn native_fair_grid(requested:vec2<u32>)->vec2<u32>{
+ if !NATIVE_FAIR_BUDGET||any(requested==vec2<u32>(0u)){return requested;}
+ let demand=atomicLoad(&pixels[count()*2u+2u]);
+ let patches=atomicLoad(&pixels[count()*2u+3u]);
+ let budget=u32(p.screen.w);
+ if demand<=budget{return requested;}
+ let n=requested.x*requested.y;
+ if patches>=budget||demand<=patches{return native_limit_grid(requested,1u);}
+ let available=budget-patches;
+ let weighted=demand-patches;
+ let share=1u+u32((u64(available)*u64(n-1u))/u64(weighted));
+ return native_limit_grid(requested,min(n,share));
+}
 // Reserve the actual number of generated sites before evaluating them.
 fn native_reserve_grid(requested_grid:vec2<u32>)->vec2<u32>{
  if any(requested_grid==vec2<u32>(0u)){return vec2<u32>(0u);}
  let at=count()*2u+1u;
  let budget=u32(p.screen.w);
+ let fair_grid=native_fair_grid(requested_grid);
  loop{
   let used=atomicLoad(&pixels[at]);
   if used>=budget{return vec2<u32>(0u);}
-  let g=native_limit_grid(requested_grid,budget-used);
+  let g=native_limit_grid(fair_grid,budget-used);
   let n=g.x*g.y;
   if n==0u{return vec2<u32>(0u);}
   let reservation=atomicCompareExchangeWeak(&pixels[at],used,used+n);
@@ -372,7 +429,7 @@ fn native_near_paint(g:vec3<u32>,lane:u32,job:Job){
    if lane==0u{
     native_grid=vec2<u32>(0u);
     if atomicLoad(&pixels[count()*2u+1u])<u32(p.screen.w){
-     native_grid=native_reserve_grid(native_camera_grid(local_block,job,uv0,uv1));
+     native_grid=native_reserve_grid(native_camera_grid(local_block,job,uv0,uv1,true));
     }
    }
    let grid=workgroupUniformLoad(&native_grid);
@@ -411,7 +468,7 @@ fn fused_native_far(@builtin(workgroup_id) g:vec3<u32>,@builtin(local_invocation
  }
  let uv0=vec2<f32>(0.0);let uv1=vec2<f32>(1.0);
  if atomicLoad(&pixels[count()*2u+1u])>=u32(p.screen.w){return;}
- let grid=native_reserve_grid(native_camera_grid(b,job,uv0,uv1));
+ let grid=native_reserve_grid(native_camera_grid(b,job,uv0,uv1,true));
  if grid.x==0u||grid.y==0u{return;}
  atomicAdd(&pixels[count()*2u],1u);
  if NATIVE_RING_CACHE&&palette[b.start+12u]==4u{
