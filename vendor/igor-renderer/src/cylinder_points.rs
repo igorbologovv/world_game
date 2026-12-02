@@ -20,8 +20,10 @@ pub struct PointCylinder {
     pub frames: [u32; 4],
     /// U phase at each end followed by axial V at each end.
     pub uv: [f32; 4],
-    /// Signed U repeats as bits, cap mask, sphere flag and source material ID.
+    /// Signed U repeats, cap mask, surface kind (0 linear, 1 sphere, 2 spline), material ID.
     pub options: [u32; 4],
+    /// Radius derivatives per unit length at both knots, root factor and collar fraction.
+    pub curve: [f32; 4],
 }
 
 const PALETTE: usize = 256;
@@ -85,6 +87,7 @@ pub(crate) fn source(
     let origin = Vec3::new(8.0, 0.0, 8.0);
     let mut recipes = vec![0; PALETTE];
     let mut domains = Vec::new();
+    let mut curves = Vec::<[f32;4]>::new();
     for cylinder in cylinders {
         let a = (Vec3::from_slice(&cylinder.start) - root) * scale + origin;
         let b = (Vec3::from_slice(&cylinder.end) - root) * scale + origin;
@@ -96,7 +99,7 @@ pub(crate) fn source(
             || !r1.is_finite()
             || r0 < 0.0
             || r1 < 0.0
-            || cylinder.uv.iter().any(|v| !v.is_finite())
+            || cylinder.uv.iter().chain(cylinder.curve.iter()).any(|v| !v.is_finite())
         {
             return Err("non-finite or negative cylindrical domain".into());
         }
@@ -130,6 +133,7 @@ pub(crate) fn source(
             );
             // Word 20 is baked light in PROC4. In a cylindrical sample it is derived from the tagged normal.
             recipes.extend([0, sample_hash(offset), sample_hash(offset ^ 0x87654321), 0]);
+            curves.push(cylinder.curve);
             domains.push(Domain {
                 offset,
                 area: f64::from(area),
@@ -143,11 +147,28 @@ pub(crate) fn source(
             add(3, 4.0 * PI * r0 * r0, a - r0, a + r0)?;
         } else {
             let slant = (a.distance_squared(b) + (r1 - r0).powi(2)).sqrt();
+            let smooth = cylinder.options[2] == 2;
+            let (lo,hi) = if smooth {
+                // The center spline's control hull and monotone ring radius.
+                let axis = |at: usize| {
+                    let x = cylinder.frames[at];
+                    let y = cylinder.frames[at+1];
+                    let unpack = |word:u32| [(word as u16 as i16) as f32/32767.0,
+                                            ((word>>16) as u16 as i16) as f32/32767.0];
+                    let [qx,qy]=unpack(x); let [qz,qw]=unpack(y);
+                    glam::Quat::from_xyzw(qx,qy,qz,qw).normalize()*Vec3::Z
+                };
+                let l=a.distance(b);
+                let c0=a+axis(0)*(l/3.0);
+                let c1=b-axis(2)*(l/3.0);
+                let r=r0.max(r1)+0.0001;
+                (a.min(b).min(c0).min(c1)-Vec3::splat(r),
+                 a.max(b).max(c0).max(c1)+Vec3::splat(r))
+            } else { ((a-r0).min(b-r1),(a+r0).max(b+r1)) };
             add(
-                0,
+                if smooth {4} else {0},
                 PI * (r0 + r1) * slant,
-                (a - r0).min(b - r1),
-                (a + r0).max(b + r1),
+                lo, hi,
             )?;
             if cylinder.options[1] & 1 != 0 {
                 add(1, PI * r0 * r0, a - r0, a + r0)?;
@@ -156,6 +177,13 @@ pub(crate) fn source(
                 add(2, PI * r1 * r1, b - r1, b + r1)?;
             }
         }
+    }
+    // Keep the 24-word descriptor ABI and normal encoding unchanged.
+    // The optional curve tail is indexed by descriptor ordinal, not sample ID.
+    // No additional words are allocated for the original linear source.
+    if cylinders.iter().any(|c|c.options[2]==2) {
+        recipes[255]=recipes.len() as u32;
+        recipes.extend(curves.into_iter().flatten().map(f32::to_bits));
     }
     let area: f64 = domains.iter().map(|d| d.area).sum();
     if area <= 0.0 || count == 0 {

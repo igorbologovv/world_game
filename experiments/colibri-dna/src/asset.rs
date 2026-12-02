@@ -64,8 +64,32 @@ fn packed_frame(e: Vec3, n: Vec3) -> [u32; 2] {
     [x | y << 16, z | w << 16]
 }
 
+// Shape-preserving radius derivative, shared by adjacent spline spans.
+fn radius_slope(a: f32, b: f32, la: f32, lb: f32) -> f32 {
+    if a * b <= 0.0 { return 0.0; }
+    let w1 = 2.0 * lb + la;
+    let w2 = lb + 2.0 * la;
+    ((w1 + w2) / (w1 / a + w2 / b))
+        .clamp(-3.0 * a.abs().min(b.abs()), 3.0 * a.abs().min(b.abs()))
+}
+
+fn joint_radius(radius: f32, parent_radius: f32, distance: f32, length: f32) -> [f32; 2] {
+    if radius <= 0.0 { return [1.0, 0.0]; }
+    // Hide the open root inside the parent. Recover the authored radius over
+    // a short C1 collar rather than exposing a flat, oversized root disk.
+    let scale = ((parent_radius - distance).max(0.0) * 0.45 / radius).clamp(0.0, 1.0);
+    if scale >= 0.999 { return [1.0, 0.0]; }
+    [scale, (1.5 * radius / length).clamp(0.05, 0.45)]
+}
+
 impl Asset {
     pub fn load(directory: &Path) -> Result<Self> {
+        let smooth = std::env::var("IGOR_DNA_SMOOTH_TUBES")
+            .map_or_else(|_| std::env::var("IGOR_DNA_NATIVE").as_deref()==Ok("1"), |v| v!="0");
+        Self::load_impl(directory, smooth)
+    }
+
+    fn load_impl(directory: &Path, smooth: bool) -> Result<Self> {
         let data = std::fs::read(directory.join("tree.bin"))?;
         let uv_data = std::fs::read(directory.join("tree.uv.bin"))?;
         let segment_data = records(&data, b"PTRE", 40)?;
@@ -130,6 +154,18 @@ impl Asset {
             }
         }
 
+        let lengths: Vec<_> = segments.iter().map(|s| s.start.distance(s.end)).collect();
+        let secants: Vec<_> = segments.iter().zip(&lengths)
+            .map(|(s,l)| (s.radius[1]-s.radius[0])/l).collect();
+        let mut slopes: Vec<_> = secants.iter().map(|&s| [s,s]).collect();
+        for (i, child) in next.iter().enumerate() {
+            if let Some(j) = *child {
+                let slope = radius_slope(secants[i],secants[j],lengths[i],lengths[j]);
+                slopes[i][1] = slope;
+                slopes[j][0] = slope;
+            }
+        }
+
         let mut cylinders = Vec::new();
         let mut ends = Vec::new();
         let mut overlap_balls = Vec::new();
@@ -160,14 +196,39 @@ impl Asset {
             if axial_uv.iter().any(|v| !v.is_finite()) || (repeats as i32).unsigned_abs() > 64 {
                 return Err(failure(format!("invalid UV record {i}")));
             }
-            let caps = u32::from(!continuation && s.radius[0] > 0.0)
+            let mut curve = [slopes[i][0], slopes[i][1], 1.0, 0.0];
+            if smooth && s.parent != ROOT && !continuation {
+                let p = &segments[s.parent as usize];
+                let axis = p.end-p.start;
+                let t = ((s.start-p.start).dot(axis)/axis.length_squared()).clamp(0.0,1.0);
+                let center = p.start+axis*t;
+                let radius = p.radius[0]+(p.radius[1]-p.radius[0])*t;
+                let [factor, fraction] = joint_radius(s.radius[0], radius,
+                    s.start.distance(center), lengths[i]);
+                curve[2]=factor;
+                curve[3]=fraction;
+            }
+            // Only a genuinely exposed root or a terminal tip gets a disk.
+            // Side attachments are open, with the root buried in the parent.
+            let start_cap = if smooth { s.parent == ROOT } else { !continuation };
+            let caps = u32::from(start_cap && s.radius[0] > 0.0)
                 | (u32::from(next[i].is_none() && s.radius[1] > 0.0) << 1);
+            if smooth {
+                // Bezier control hull of the centerline, expanded by the
+                // largest ring. Used also by the demo's shared tree bounds.
+                let a = s.start + n0 * (lengths[i]/3.0);
+                let b = s.end - n1 * (lengths[i]/3.0);
+                let r = s.radius[0].max(s.radius[1]);
+                low=low.min(s.start.min(s.end).min(a).min(b)-Vec3::splat(r));
+                high=high.max(s.start.max(s.end).max(a).max(b)+Vec3::splat(r));
+            }
             cylinders.push(Cylinder {
                 start: s.start.extend(s.radius[0]).to_array(),
                 end: s.end.extend(s.radius[1]).to_array(),
                 frames: [x, y, z, w],
                 uv: axial_uv,
-                options: [repeats, caps, 0, s.material],
+                options: [repeats, caps, if smooth {2} else {0}, s.material],
+                curve,
             });
             ends.push(e1);
 
@@ -198,6 +259,7 @@ impl Asset {
                             axial_uv[2] + radius / 3.0,
                         ],
                         options: [repeats, 0, 1, s.material],
+                        curve: [0.0,0.0,1.0,0.0],
                     });
                 }
             }
@@ -245,7 +307,7 @@ impl Asset {
     }
 
     pub fn segment_count(&self) -> u32 {
-        self.cylinders.iter().filter(|s| s.options[2] == 0).count() as u32
+        self.cylinders.iter().filter(|s| s.options[2] != 1).count() as u32
     }
 }
 
@@ -255,14 +317,37 @@ mod tests {
 
     #[test]
     fn loads_baked_oak_and_prepares_its_joint() {
-        let asset = Asset::load(
-            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/parametric-trees/hero-oak"),
+        let asset = Asset::load_impl(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/parametric-trees/hero-oak"), false,
         )
         .unwrap();
         assert_eq!(asset.file_bytes, 79_584);
         assert_eq!(asset.segment_count(), 1326);
         assert_eq!(asset.cylinders.len(), 1327);
         assert!(asset.area() > 0.0);
+    }
+
+    #[test]
+    fn smooth_oak_has_no_side_root_caps_and_finite_curves() {
+        let asset = Asset::load_impl(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/parametric-trees/hero-oak"), true,
+        ).unwrap();
+        let tubes: Vec<_> = asset.cylinders.iter().filter(|s|s.options[2]==2).collect();
+        assert_eq!(tubes.len(),1326);
+        assert_eq!(tubes.iter().filter(|s|s.options[1]&1!=0).count(),1);
+        assert!(tubes.iter().all(|s|s.curve.iter().all(|x|x.is_finite())));
+        assert!(tubes.iter().any(|s|s.curve[2]<1.0 && s.curve[3]>0.0));
+        assert!(asset.area()>0.0);
+    }
+
+    #[test]
+    fn radius_derivative_is_shared_and_monotone() {
+        assert_eq!(radius_slope(-1.0,1.0,1.0,1.0),0.0);
+        assert_eq!(radius_slope(-2.0,-2.0,1.0,2.0),-2.0);
+        let s=radius_slope(-0.1,-3.0,0.1,10.0);
+        assert!(s<=0.0 && s>=-0.300001);
+        let [scale, fraction]=joint_radius(0.2,0.08,0.0,1.0);
+        assert!(scale<1.0 && fraction>0.0 && fraction<=0.45);
     }
 
     #[test]

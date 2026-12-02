@@ -80,3 +80,25 @@ IGOR_DNA_NATIVE=1 IGOR_DNA_PIXEL_STEP=0.8 CARGO_TARGET_DIR=target/colibri-dna ca
 Tab still switches between PROC4 and DNA. Unset the flag for the previous matched-count source experiment. Native mode stores only descriptors and one AABB/address per analytic domain, in a single compatibility binding; the legacy virtual sample-range buffer is a dummy word. There is no precomputed density pyramid. Region/tree culling and the shared fused point reduction, shading and composite are retained. The demo forces radius zero and disables coverage expansion in both sources. Near domains are split into parameter patches and culled before GPU sampling. Far domains use one lane per domain. Sampling grids are computed from projected dimensions with a configurable pixel step (smaller means denser). Shadow grids use shadow-map scale. No geometry draws or intermediate point buffers are added.
 
 The native overlay reports GPU-generated sites before per-point projection/depth rejection, and active analytic domains; it does not pretend these equal the legacy CPU selected-sample count. The old point-budget and LOD toggles do not set a native sample limit. A per-patch safety cap bounds the grid, but no global adaptive budget is implemented yet. Extreme near-plane crossings can still be undersampled; no watertight coverage is promised. The existing matched-count benchmark is intentionally disabled with the flag. This is an experimental path requiring local Vulkan/WGSL validation; the existing results above do not measure it.
+
+### Continuous spline branches
+
+Native DNA now defaults to smooth tubes. The original linear-cylinder source is
+still available with `IGOR_DNA_SMOOTH_TUBES=0`. The loader reconstructs the
+continuation chains already present in the exported asset, shares knot frames
+and monotone radius derivatives, and evaluates cubic Hermite surfaces directly
+in the GPU point generator. Authored endpoint UVs and angular repeats are
+preserved, not replaced with random bark coordinates. No new mesh, sample buffer
+or rasterizer is used. Side-branch root disks are removed; their open roots
+are reduced inside the parent and smoothly recover the authored radius over a
+short collar. True tips and the tree base retain their original caps. The
+existing rare exposed-end junction sphere is retained.
+
+This provides C1 continuity along a branch (in chord-length parameter, up to
+frame quantization); the side-branch collar is an approximate geometric blend,
+not an exact smooth Boolean union of two tubes. The original circular-section
+approximation, UV fit and missing normal map/foliage still limit fidelity.
+Curved surface culling uses conservative cubic control hulls. The additional
+geometry data is four floats per analytic domain in a shared descriptor tail,
+independent of sampling density. Old benchmark results do not describe the
+new geometry. No performance measurements were run for this change.

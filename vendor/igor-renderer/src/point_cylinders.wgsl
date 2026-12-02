@@ -20,6 +20,50 @@ fn cylinder_frame(d: u32) -> vec4<f32> {
     return normalize(vec4(unpack2x16snorm(palette[d]), unpack2x16snorm(palette[d+1u])));
 }
 
+// One spline span is a compact cubic surface, not a generated mesh.
+// Center and both radius vectors use the same Hermite basis. Transported
+// frames and equal knot derivatives give C1 continuity across branch spans
+// in the common chord-length parameter.
+struct TubeCurve {
+    a:vec4<f32>, b:vec4<f32>, q0:vec4<f32>, q1:vec4<f32>,
+    slope:vec2<f32>, collar:vec2<f32>, span:f32,
+}
+fn tube_curve(d:u32)->TubeCurve{
+ let a=cylinder_end(d);let b=cylinder_end(d+4u);
+ let at=palette[255u]+((d-256u)/24u)*4u;
+ let ext=bitcast<vec4<f32>>(vec4<u32>(palette[at],palette[at+1u],palette[at+2u],palette[at+3u]));
+ return TubeCurve(a,b,cylinder_frame(d+8u),cylinder_frame(d+10u),ext.xy,ext.zw,length(b.xyz-a.xyz));
+}
+struct Cubic { a:vec3<f32>, b:vec3<f32>, da:vec3<f32>, db:vec3<f32> }
+fn cubic_value(c:Cubic,t:f32)->vec3<f32>{
+ let s=t*t;let z=s*t;
+ return (2.0*z-3.0*s+1.0)*c.a+(z-2.0*s+t)*c.da+(-2.0*z+3.0*s)*c.b+(z-s)*c.db;
+}
+fn cubic_derivative(c:Cubic,t:f32)->vec3<f32>{
+ let s=t*t;
+ return (6.0*s-6.0*t)*(c.a-c.b)+(3.0*s-4.0*t+1.0)*c.da+(3.0*s-2.0*t)*c.db;
+}
+fn tube_center(c:TubeCurve)->Cubic{
+ return Cubic(c.a.xyz,c.b.xyz,rotate_point(vec3<f32>(0.0,0.0,c.span),c.q0),
+                    rotate_point(vec3<f32>(0.0,0.0,c.span),c.q1));
+}
+fn tube_ring(c:TubeCurve,ring:vec3<f32>)->Cubic{
+ let u=rotate_point(ring,c.q0);let v=rotate_point(ring,c.q1);
+ return Cubic(u*c.a.w,v*c.b.w,u*(c.slope.x*c.span),v*(c.slope.y*c.span));
+}
+fn tube_sum(a:Cubic,b:Cubic)->Cubic{
+ return Cubic(a.a+b.a,a.b+b.b,a.da+b.da,a.db+b.db);
+}
+// Restrict a cubic to a parameter interval and bound its Bezier control hull.
+fn cubic_bounds(c:Cubic,t0:f32,t1:f32)->mat2x3<f32>{
+ let a=cubic_value(c,t0);let b=cubic_value(c,t1);let k=(t1-t0)/3.0;
+ let x=a+cubic_derivative(c,t0)*k;let y=b-cubic_derivative(c,t1)*k;
+ return mat2x3<f32>(min(min(a,b),min(x,y)),max(max(a,b),max(x,y)));
+}
+fn tube_radius_bound(c:TubeCurve)->f32{
+ return max(max(c.a.w,c.b.w),max(abs(c.a.w+c.slope.x*c.span/3.0),
+                                abs(c.b.w-c.slope.y*c.span/3.0)));
+}
 fn cylinder_sample(d: u32, id: u32, check_mask: bool) -> LocalSample {
     let t = f32((id*0xc13fa9a9u+palette[d+21u]) >> 8u) / 16777216.0;
     let f = f32((id*0x91e10da5u+palette[d+22u]) >> 8u) / 16777216.0;
@@ -50,6 +94,24 @@ fn cylinder_at(d:u32, axial:f32, f:f32, check_mask:bool, area_sampling:bool)->Lo
         if !area_sampling { t = t*t; }
         pos = endpoint.xyz + rotate_point(ring, q) * (endpoint.w * sqrt(t));
         normal = rotate_point(vec3(0., 0., select(1., -1., start)), q);
+    } else if kind == 4u {
+        let c=tube_curve(d);
+        let center=tube_center(c);
+        let radial=tube_ring(c,ring);
+        let angular=tube_ring(c,cross_section);
+        var factor=1.0;var derivative=0.0;
+        if c.collar.y>0.0 && t<c.collar.y {
+            let x=clamp(t/c.collar.y,0.0,1.0);
+            factor=mix(c.collar.x,1.0,x*x*(3.0-2.0*x));
+            derivative=(1.0-c.collar.x)*6.0*x*(1.0-x)/c.collar.y;
+        }
+        let r=cubic_value(radial,t);
+        pos=cubic_value(center,t)+factor*r;
+        let dt=cubic_derivative(center,t)+factor*cubic_derivative(radial,t)+derivative*r;
+        let df=cubic_value(angular,t)*factor;
+        let n=cross(df,dt);
+        normal=rotate_point(ring,c.q0);
+        if dot(n,n)>1e-14{normal=normalize(n);}
     } else {
         let dr = b.w - a.w;
         // Sample equal lateral area along a linearly tapered radius.
@@ -82,6 +144,18 @@ fn native_lengths(d:u32)->vec2<f32>{
   let r=select(b.w,a.w,kind==1u);
   return vec2<f32>(r,6.28318531*r);
  }
+ if kind==4u{
+  let c=tube_curve(d);
+  let r=tube_radius_bound(c);
+  let ax=tube_center(c);
+  // Upper bound from the center's Bezier derivative control vectors,
+  // plus radial taper/rotation and the short root collar.
+  let center_speed=max(max(length(ax.da),length(ax.db)),length(3.0*(ax.b-ax.a)-ax.da-ax.db));
+  let turn=2.0*sqrt(max(0.0,1.0-pow(clamp(dot(c.q0,c.q1),-1.0,1.0),2.0)));
+  let radial_speed=3.0*(abs(c.b.w-c.a.w)+r*turn)+2.0*c.span*max(abs(c.slope.x),abs(c.slope.y));
+  // Collar density is handled per-patch below, not for the entire branch.
+  return vec2<f32>(center_speed+radial_speed,6.28318531*r);
+ }
  let q0=cylinder_frame(d+8u);let q1=cylinder_frame(d+10u);
  let cosine=clamp(dot(q0,q1),-1.0,1.0);
  let turn=2.0*sqrt(max(1.0-cosine*cosine,0.0));
@@ -93,7 +167,26 @@ fn native_lengths(d:u32)->vec2<f32>{
 // use the existing complete domain bounds.
 fn native_patch_bounds(b:Block,uv0:vec2<f32>,uv1:vec2<f32>)->Block{
  let d=b.start;
- if palette[d+12u]!=0u{return b;}
+ let kind=palette[d+12u];
+ if kind==4u{
+  let c=tube_curve(d);let center=tube_center(c);
+  let center_bound=cubic_bounds(center,uv0.x,uv1.x);
+  let radius=tube_radius_bound(c);
+  var lo=center_bound[0]-vec3<f32>(radius);
+  var hi=center_bound[1]+vec3<f32>(radius);
+  if uv1.y-uv0.y<0.99999{
+   let theta=(uv0.y+uv1.y)*3.14159265359;
+   let ring=vec3<f32>(cos(theta),sin(theta),0.0);
+   let middle=cubic_bounds(tube_sum(center,tube_ring(c,ring)),uv0.x,uv1.x);
+   let reach=2.0*radius*sin((uv1.y-uv0.y)*1.57079632679);
+   lo=middle[0]-vec3<f32>(reach);hi=middle[1]+vec3<f32>(reach);
+   // The collar is a convex interpolation between the center and the
+   // unmodified ring. Include center bounds wherever it can be active.
+   if c.collar.y>0.0&&uv0.x<c.collar.y{lo=min(lo,center_bound[0]);hi=max(hi,center_bound[1]);}
+  }
+  return Block(lo-vec3<f32>(0.0001),d,hi+vec3<f32>(0.0001),1u);
+ }
+ if kind!=0u{return b;}
  let a=cylinder_end(d);let c=cylinder_end(d+4u);
  let r=max(mix(a.w,c.w,uv0.x),mix(a.w,c.w,uv1.x));
  var x=mix(a.xyz,c.xyz,uv0.x);var y=mix(a.xyz,c.xyz,uv1.x);
@@ -129,11 +222,19 @@ fn native_grid_dims(lengths:vec2<f32>,pixels_per_unit:f32,step:f32)->vec2<u32>{
 fn native_camera_grid(b:Block,job:Job,uv0:vec2<f32>,uv1:vec2<f32>)->vec2<u32>{
  let bound=native_swept(native_patch_bounds(b,uv0,uv1),job);
  if !visible(bound){return vec2<u32>(0u);}
- let lengths=native_lengths(b.start)*(uv1-uv0)*job.origin_scale.w;
+ var lengths=native_lengths(b.start)*(uv1-uv0)*job.origin_scale.w;
+ if palette[b.start+12u]==4u{
+  let c=tube_curve(b.start);
+  if c.collar.y>0.0&&uv0.x<c.collar.y{
+   let overlap=max(0.0,min(uv1.x,c.collar.y)-uv0.x);
+   lengths.x+=1.5*(1.0-c.collar.x)*tube_radius_bound(c)*overlap/c.collar.y*job.origin_scale.w;
+  }
+ }
  return native_grid_dims(lengths,native_pixel_scale(bound),p.lighting.z);
 }
 fn native_split(b:Block,job:Job)->vec2<u32>{
- if palette[b.start+12u]!=0u{return vec2<u32>(1u);}
+ let kind=palette[b.start+12u];
+ if kind!=0u&&kind!=4u{return vec2<u32>(1u);}
  let px=native_lengths(b.start)*job.origin_scale.w*native_pixel_scale(native_swept(b,job));
  return vec2<u32>(u32(clamp(ceil(px.x/96.0),1.0,16.0)),select(1u,8u,px.y>128.0));
 }
