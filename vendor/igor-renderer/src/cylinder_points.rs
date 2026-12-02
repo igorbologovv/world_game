@@ -236,13 +236,17 @@ pub(crate) fn source(
         && crate::env("IGOR_DNA_BAKED_FORKS",0u32)!=0 && recipes[254]!=0 {
         baked_forks::build(&mut recipes,domains.len());
     }
-    if crate::env("IGOR_DNA_NATIVE",0u32)!=0 && crate::env("IGOR_DNA_COMPACT",0u32)!=0
-        && crate::env("IGOR_DNA_FAST",0u32)!=0 && recipes[255]!=0 {
-        baked_forks::build_polynomials(&mut recipes,domains.len());
-    }
-    if crate::env("IGOR_DNA_NATIVE",0u32)!=0 && crate::env("IGOR_DNA_COMPACT",0u32)!=0
-        && crate::env("IGOR_DNA_SURFACE",0u32)!=0 && recipes[255]!=0 {
-        baked_forks::build_surface_basis(&mut recipes,domains.len());
+    if crate::env("IGOR_DNA_NATIVE", 0u32) != 0 && crate::env("IGOR_DNA_COMPACT", 0u32) != 0 {
+        let surface = crate::env("IGOR_DNA_SURFACE", 0u32) != 0;
+        if (surface || crate::env("IGOR_DNA_FAST", 0u32) != 0) && recipes[255] != 0 {
+            baked_forks::build_polynomials(&mut recipes, domains.len());
+        }
+        if surface {
+            baked_forks::build_length_bounds(&mut recipes, domains.len());
+            if recipes[255] != 0 {
+                baked_forks::build_surface_basis(&mut recipes, domains.len());
+            }
+        }
     }
     let area: f64 = domains.iter().map(|d| d.area).sum();
     if area <= 0.0 || count == 0 {
@@ -563,7 +567,8 @@ mod baked_forks {
     // Exact rational form of the normalized quaternion interpolation.
     // If q(s)=q0+d*s, then R(q/|q|)e=N_e(s)/D(s), D=dot(q,q).
     // Both N and D are quadratic in s=smooth(t). No sampled points.
-    // Pack the denominator into the fourth lanes of the X basis.
+    // The X padding holds D. The Y padding holds the constant numerator
+    // of angular velocity, which evaluates to omega * D / ds_dt.
     pub(super) fn build_surface_basis(words:&mut Vec<u32>,domains:usize) {
         let start=words.len();
         let mut data=Vec::with_capacity(domains*24);
@@ -576,6 +581,7 @@ mod baked_forks {
             let q=c.q0;let d=c.q1-q;
             let a=q.truncate();let b=d.truncate();
             let den=[q.dot(q),2.0*q.dot(d),d.dot(d)];
+            let omega_numerator = 2.0 * (q.w * b - d.w * a + a.cross(b));
             let coefficients=|e:Vec3| {
                 let x=a.cross(e);let y=b.cross(e);
                 [den[0]*e+2.0*(q.w*x+a.cross(x)),
@@ -598,8 +604,10 @@ mod baked_forks {
                 };
                 let (ex,dx)=eval(x);let (ey,dy)=eval(y);
                 let (reference,omega)=c.frame(t);
+                let baked_omega = omega_numerator * (ds / h);
                 let rx=rotate(reference,Vec3::X);let ry=rotate(reference,Vec3::Y);
                 if !ex.is_finite()||!ey.is_finite()||!dx.is_finite()||!dy.is_finite()
+                    || !baked_omega.is_finite() || baked_omega.distance(omega) > 0.0001
                     ||ex.distance(rx)>0.00002||ey.distance(ry)>0.00002
                     ||dx.distance(omega.cross(rx))>0.0001||dy.distance(omega.cross(ry))>0.0001 {
                     ok=false;break;
@@ -607,12 +615,51 @@ mod baked_forks {
             }
             if !ok{data.extend([0u32;24]);rejected+=1;continue;}
             for k in 0..3{data.extend(x[k].extend(den[k]).to_array().map(f32::to_bits));}
-            for k in 0..3{data.extend(y[k].extend(0.0).to_array().map(f32::to_bits));}
+            for k in 0..3{data.extend(y[k].extend(omega_numerator[k]).to_array().map(f32::to_bits));}
             accepted+=1;
         }
         words[251]=start as u32;
         eprintln!("Igor DNA surface basis: {accepted} exact rational spans, {rejected} reference fallbacks, {} bytes",data.len()*4);
         words.extend(data);
+    }
+
+    // Model-space axial and angular lengths for the existing LOD estimator.
+    pub(super) fn build_length_bounds(words: &mut Vec<u32>, domains: usize) {
+        words[250] = words.len() as u32;
+        for i in 0..domains {
+            let at = PALETTE + i * WORDS;
+            let a = vec3(words, at);
+            let b = vec3(words, at + 4);
+            let r0 = f32::from_bits(words[at + 3]);
+            let r1 = f32::from_bits(words[at + 7]);
+            let turn = |q0: Vec4, q1: Vec4| {
+                let cosine = q0.dot(q1).clamp(-1.0, 1.0);
+                2.0 * (1.0 - cosine * cosine).max(0.0).sqrt()
+            };
+            let (axial, angular_radius) = match words[at + 12] {
+                1 => (r0, r0),
+                2 => (r1, r1),
+                3 => (std::f32::consts::PI * r0, r0),
+                4 => {
+                    let c = Tube::read(words, at);
+                    let db = rotate(c.q1, Vec3::Z) * c.span;
+                    let center_speed = c.c1.length().max(db.length())
+                        .max((3.0 * (b - a) - c.c1 - db).length());
+                    let da = c.slope[0] * c.span;
+                    let db = c.slope[1] * c.span;
+                    let r = r0.max(r1);
+                    let radius_speed = da.abs().max(db.abs())
+                        .max((3.0 * (r1 - r0) - da - db).abs());
+                    (center_speed + (radius_speed + 3.0 * r * turn(c.q0, c.q1)), r)
+                }
+                _ => (
+                    a.distance(b) + (r1 - r0).abs()
+                        + r0.min(r1) * turn(frame(words, at + 8), frame(words, at + 10)),
+                    r0.max(r1),
+                ),
+            };
+            words.extend([axial.to_bits(), (TAU * angular_radius).to_bits()]);
+        }
     }
     pub(super) fn build(words:&mut Vec<u32>,domains:usize) {
         let table_words=domains*3;

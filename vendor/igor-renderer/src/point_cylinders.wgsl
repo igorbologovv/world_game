@@ -297,88 +297,112 @@ fn finish_cylinder(d:u32,s:LocalSample)->LocalSample{
 fn cylinder_at(d:u32,axial:f32,f:f32,check_mask:bool,area_sampling:bool)->LocalSample{
  return finish_cylinder(d,cylinder_base_at(d,axial,f,check_mask,area_sampling));
 }
-// Center, frame and differential are shared by angular sites.
-struct NativeRing {
- center:vec3<f32>, velocity:vec3<f32>, ex:vec3<f32>, ey:vec3<f32>,
- omega:vec3<f32>, radius:vec2<f32>, t:f32, linked:u32,
- // Axial derivatives of the scaled cosine/sine basis.
- dx:vec3<f32>, dy:vec3<f32>,
- // Homogeneous camera-space coefficients, filled once per ring.
- screen_center:vec3<f32>, screen_x:vec3<f32>, screen_y:vec3<f32>, screen_valid:u32,
+// Power-basis center and radius share a Horner evaluation and derivative.
+struct TubePower {
+ a:vec4<f32>, b:vec4<f32>, c:vec4<f32>, d:vec4<f32>, end_radius:f32,
 }
-struct NativeBasis { ex:vec3<f32>,ey:vec3<f32>,dx:vec3<f32>,dy:vec3<f32> }
-fn native_basis(c:TubeCurve,d:u32,t:f32,use_baked:bool)->NativeBasis{
- if NATIVE_SURFACE&&use_baked&&palette[251u]!=0u{
-  let at=palette[251u]+24u*((d-256u)/24u);
-  let a=cylinder_end(at);let b=cylinder_end(at+4u);let e=cylinder_end(at+8u);
-  if a.w>0.0{
-   let y0=cylinder_end(at+12u).xyz;let y1=cylinder_end(at+16u).xyz;let y2=cylinder_end(at+20u).xyz;
-   let s=t*t*(3.0-2.0*t);
-   let h=(e.w*s+b.w)*s+a.w;
-   let inv=1.0/h;
-   let ex=((e.xyz*s+b.xyz)*s+a.xyz)*inv;
-   let ey=((y2*s+y1)*s+y0)*inv;
-   let dh=2.0*e.w*s+b.w;
-   let scale=6.0*t*(1.0-t)*inv;
-   let dx=(2.0*e.xyz*s+b.xyz-ex*dh)*scale;
-   let dy=(2.0*y2*s+y1-ey*dh)*scale;
-   return NativeBasis(ex,ey,dx,dy);
-  }
- }
- let frame=tube_frame(c,t);
- let ex=rotate_point(vec3<f32>(1.0,0.0,0.0),frame.q);
- let ey=rotate_point(vec3<f32>(0.0,1.0,0.0),frame.q);
- return NativeBasis(ex,ey,cross(frame.omega,ex),cross(frame.omega,ey));
+fn native_power(d:u32)->TubePower{
+ let at=palette[252u]+12u*((d-256u)/24u);
+ return TubePower(cylinder_end(d),cylinder_end(at),cylinder_end(at+4u),cylinder_end(at+8u),
+                  bitcast<f32>(palette[d+7u]));
+}
+fn native_value(c:TubePower,t:f32)->vec4<f32>{
+ let value=((c.d*t+c.c)*t+c.b)*t+c.a;
+ return vec4<f32>(value.xyz,clamp(value.w,min(c.a.w,c.end_radius),max(c.a.w,c.end_radius)));
+}
+fn native_derivative(c:TubePower,t:f32)->vec4<f32>{
+ return (3.0*c.d*t+2.0*c.c)*t+c.b;
+}
+struct TubeBasis {
+ x0:vec4<f32>, x1:vec4<f32>, x2:vec4<f32>,
+ y0:vec4<f32>, y1:vec4<f32>, y2:vec4<f32>,
+}
+fn native_surface_at(d:u32)->u32{
+ if !NATIVE_SURFACE||palette[251u]==0u{return 0u;}
+ let at=palette[251u]+24u*((d-256u)/24u);
+ return select(0u,at,bitcast<f32>(palette[at+3u])>0.0);
+}
+fn native_basis(at:u32)->TubeBasis{
+ return TubeBasis(cylinder_end(at),cylinder_end(at+4u),cylinder_end(at+8u),
+                  cylinder_end(at+12u),cylinder_end(at+16u),cylinder_end(at+20u));
+}
+fn native_frame_s(t:f32)->f32{return t*t*(3.0-2.0*t);}
+fn native_frame_den(b:TubeBasis,s:f32)->f32{return (b.x2.w*s+b.x1.w)*s+b.x0.w;}
+fn native_frame_axes(b:TubeBasis,s:f32,inv:f32)->mat2x3<f32>{
+ return mat2x3<f32>(((b.x2.xyz*s+b.x1.xyz)*s+b.x0.xyz)*inv,
+                   ((b.y2.xyz*s+b.y1.xyz)*s+b.y0.xyz)*inv);
+}
+fn native_margin(d:u32)->f32{
+ return bitcast<f32>(palette[palette[255u]+4u*((d-256u)/24u)+3u]);
+}
+struct NativeSurface { power:TubePower, basis:TubeBasis, margin:f32 }
+fn native_surface(d:u32,at:u32)->NativeSurface{
+ return NativeSurface(native_power(d),native_basis(at),native_margin(d));
 }
 struct NativePolynomial { value:vec4<f32>, derivative:vec4<f32> }
 fn native_polynomial(c:TubeCurve,d:u32,t:f32)->NativePolynomial{
- if NATIVE_FAST&&palette[252u]!=0u{
-  let at=palette[252u]+12u*((d-256u)/24u);
-  let b=cylinder_end(at);let e=cylinder_end(at+4u);let h=cylinder_end(at+8u);
-  let value=((h*t+e)*t+b)*t+c.a;
-  let derivative=(3.0*h*t+2.0*e)*t+b;
-  return NativePolynomial(vec4<f32>(value.xyz,clamp(value.w,min(c.a.w,c.b.w),max(c.a.w,c.b.w))),derivative);
+ if (NATIVE_FAST||NATIVE_SURFACE)&&palette[252u]!=0u{
+  let power=native_power(d);
+  return NativePolynomial(native_value(power,t),native_derivative(power,t));
  }
  let axis=tube_center(c);let r=tube_radius(c,t);
  return NativePolynomial(vec4<f32>(cubic_value(axis,t),r.x),vec4<f32>(cubic_derivative(axis,t),r.y));
 }
-fn native_ring(c:TubeCurve,d:u32,t:f32)->NativeRing{
- let poly=native_polynomial(c,d,t);
- let center=poly.value.xyz;
- let r=vec2<f32>(poly.value.w,poly.derivative.w);
- let linked=u32(fork_ring_near(d,center,r.x,c.margin));
+// Center, frame and differential are shared by angular sites.
+struct NativeRing {
+ center:vec3<f32>, velocity:vec3<f32>, ex:vec3<f32>, ey:vec3<f32>,
+ omega:vec3<f32>, radius:vec2<f32>, t:f32, linked:u32,
+ dx:vec3<f32>, dy:vec3<f32>,
+ // Homogeneous camera-space coefficients, filled once per ring.
+ screen_center:vec3<f32>, screen_x:vec3<f32>, screen_y:vec3<f32>, screen_valid:u32,
+}
+fn native_ring_frame(c:TubeCurve,t:f32,poly:NativePolynomial,linked:bool)->NativeRing{
+ let frame=tube_frame(c,t);
+ let ex=rotate_point(vec3<f32>(1.0,0.0,0.0),frame.q);
+ let ey=rotate_point(vec3<f32>(0.0,1.0,0.0),frame.q);
  let zero=vec3<f32>(0.0);
- // Preserve the exact old evaluator for fork-influenced rings and for
- // the disabled experiment; their correction coefficients were fit
- // against that reference.
- if !NATIVE_SURFACE||linked!=0u{
-  let frame=tube_frame(c,t);
-  let ex=rotate_point(vec3<f32>(1.0,0.0,0.0),frame.q);
-  let ey=rotate_point(vec3<f32>(0.0,1.0,0.0),frame.q);
-  return NativeRing(center,poly.derivative.xyz,ex,ey,frame.omega,r,t,linked,
-    r.y*ex+r.x*cross(frame.omega,ex),r.y*ey+r.x*cross(frame.omega,ey),zero,zero,zero,0u);
+ var r=NativeRing(poly.value.xyz,poly.derivative.xyz,ex,ey,frame.omega,
+                  vec2<f32>(poly.value.w,poly.derivative.w),t,u32(linked),zero,zero,zero,zero,zero,0u);
+ if NATIVE_SURFACE&&!linked{
+  r.dx=r.radius.y*ex+r.radius.x*cross(frame.omega,ex);
+  r.dy=r.radius.y*ey+r.radius.x*cross(frame.omega,ey);
  }
- let basis=native_basis(c,d,t,true);
- // Reconstruct angular velocity only for the existing facing-sector test.
- let omega=cross(basis.ex,basis.dx)+basis.ex*dot(cross(basis.ey,basis.dy),basis.ex);
- return NativeRing(center,poly.derivative.xyz,basis.ex,basis.ey,omega,r,t,linked,
-    r.y*basis.ex+r.x*basis.dx,r.y*basis.ey+r.x*basis.dy,zero,zero,zero,0u);
+ return r;
 }
-fn native_ring_radial(r:NativeRing,f:f32)->vec3<f32>{
- let theta=f*6.28318530718;
- return r.ex*cos(theta)+r.ey*sin(theta);
+fn native_ring(d:u32,t:f32,at:u32,surface:NativeSurface)->NativeRing{
+ if at==0u{
+  let c=tube_curve(d);
+  let poly=native_polynomial(c,d,t);
+  return native_ring_frame(c,t,poly,fork_ring_near(d,poly.value.xyz,poly.value.w,c.margin));
+ }
+ let value=native_value(surface.power,t);
+ let derivative=native_derivative(surface.power,t);
+ // Baked fork corrections use the reference frame and normal.
+ if fork_ring_near(d,value.xyz,value.w,surface.margin){
+  return native_ring_frame(tube_curve(d),t,NativePolynomial(value,derivative),true);
+ }
+ let b=surface.basis;
+ let s=native_frame_s(t);
+ let inv=1.0/native_frame_den(b,s);
+ let axes=native_frame_axes(b,s,inv);
+ let omega=vec3<f32>(b.y0.w,b.y1.w,b.y2.w)*(6.0*t*(1.0-t)*inv);
+ let spin=value.w*omega;
+ let dx=derivative.w*axes[0]+cross(spin,axes[0]);
+ let dy=derivative.w*axes[1]+cross(spin,axes[1]);
+ let zero=vec3<f32>(0.0);
+ return NativeRing(value.xyz,derivative.xyz,axes[0],axes[1],omega,
+                   vec2<f32>(value.w,derivative.w),t,0u,dx,dy,zero,zero,zero,0u);
 }
-fn native_ring_normal(r:NativeRing,radial:vec3<f32>)->vec3<f32>{
- let angular=cross(cross(r.ex,r.ey),radial);
- let dt=r.velocity+r.radius.y*radial+r.radius.x*cross(r.omega,radial);
- let n=cross(angular,dt);
- if dot(n,n)>1e-14{return normalize(n);}
- return radial;
-}
-fn native_ring_normal_cs(r:NativeRing,radial:vec3<f32>,cs:vec2<f32>)->vec3<f32>{
- if !NATIVE_SURFACE||r.linked!=0u{return native_ring_normal(r,radial);}
- let angular=r.ey*cs.x-r.ex*cs.y;
- let dt=r.velocity+r.dx*cs.x+r.dy*cs.y;
+fn native_ring_normal(r:NativeRing,radial:vec3<f32>,cs:vec2<f32>)->vec3<f32>{
+ var angular:vec3<f32>;
+ var dt:vec3<f32>;
+ if NATIVE_SURFACE&&r.linked==0u{
+  angular=r.ey*cs.x-r.ex*cs.y;
+  dt=r.velocity+r.dx*cs.x+r.dy*cs.y;
+ }else{
+  angular=cross(cross(r.ex,r.ey),radial);
+  dt=r.velocity+r.radius.y*radial+r.radius.x*cross(r.omega,radial);
+ }
  let n=cross(angular,dt);
  if dot(n,n)>1e-14{return normalize(n);}
  return radial;
@@ -412,12 +436,8 @@ fn native_probe(d:u32,uv:vec2<f32>)->vec3<f32>{
  let ring=vec3<f32>(cos(theta),sin(theta),0.0);
  if kind==4u{
   let c=tube_curve(d);
-  let poly=native_polynomial(c,d,t);
-  if NATIVE_SURFACE&&c.margin<=0.0{
-   let basis=native_basis(c,d,t,true);
-   return poly.value.xyz+poly.value.w*(basis.ex*ring.x+basis.ey*ring.y);
-  }
-  return poly.value.xyz+poly.value.w*rotate_point(ring,tube_frame(c,t).q);
+  let value=native_polynomial(c,d,t).value;
+  return value.xyz+value.w*rotate_point(ring,tube_frame(c,t).q);
  }
  if kind==3u{
   let z=sin((t-0.5)*3.14159265359);
@@ -432,6 +452,10 @@ fn native_probe(d:u32,uv:vec2<f32>)->vec3<f32>{
             b.xyz+b.w*rotate_point(ring,cylinder_frame(d+10u)),t);
 }
 fn native_lengths(d:u32)->vec2<f32>{
+ if NATIVE_SURFACE&&palette[250u]!=0u{
+  let i=palette[250u]+2u*((d-256u)/24u);
+  return bitcast<vec2<f32>>(vec2<u32>(palette[i],palette[i+1u]));
+ }
  let a=cylinder_end(d);let b=cylinder_end(d+4u);let kind=palette[d+12u];
  if kind==3u{return vec2<f32>(3.14159265*a.w,6.28318531*a.w);}
  if kind==1u||kind==2u{
@@ -456,33 +480,67 @@ fn native_lengths(d:u32)->vec2<f32>{
  return vec2<f32>(length(b.xyz-a.xyz)+abs(b.w-a.w)+min(a.w,b.w)*turn,
                    6.28318531*max(a.w,b.w));
 }
-// Conservative bound on a lateral parameter patch: the two midpoint-ring
-// endpoints plus the maximum angular chord deviation. For caps and spheres
-// use the existing complete domain bounds.
+// Conservative bounds use the cubic center hull, endpoint radii, and
+// the maximum displacement of the frame over the parameter interval.
 fn native_patch_bounds(b:Block,uv0:vec2<f32>,uv1:vec2<f32>)->Block{
  let d=b.start;
  let kind=palette[d+12u];
  if kind==4u{
-  let c=tube_curve(d);let center=tube_center(c);
-  let center_bound=cubic_bounds(center,uv0.x,uv1.x);
-  let r0=tube_radius(c,uv0.x).x;let r1=tube_radius(c,uv1.x).x;
-  let radius=max(r0,r1);
+  let at=native_surface_at(d);
+  var curve:TubeCurve;
+  var center_bound:mat2x3<f32>;
+  var radii:vec2<f32>;
+  var margin:f32;
+  if at!=0u{
+   let power=native_power(d);
+   let a=native_value(power,uv0.x);
+   let b=native_value(power,uv1.x);
+   let k=(uv1.x-uv0.x)/3.0;
+   let x=a.xyz+native_derivative(power,uv0.x).xyz*k;
+   let y=b.xyz-native_derivative(power,uv1.x).xyz*k;
+   center_bound=mat2x3<f32>(min(min(a.xyz,b.xyz),min(x,y)),max(max(a.xyz,b.xyz),max(x,y)));
+   radii=vec2<f32>(a.w,b.w);
+   margin=native_margin(d);
+  }else{
+   curve=tube_curve(d);
+   center_bound=cubic_bounds(tube_center(curve),uv0.x,uv1.x);
+   radii=vec2<f32>(tube_radius(curve,uv0.x).x,tube_radius(curve,uv1.x).x);
+   margin=curve.margin;
+  }
+  let radius=max(radii.x,radii.y);
   var lo=center_bound[0]-vec3<f32>(radius);
   var hi=center_bound[1]+vec3<f32>(radius);
   if uv1.y-uv0.y<0.99999{
    let theta=(uv0.y+uv1.y)*3.14159265359;
-   let ring=vec3<f32>(cos(theta),sin(theta),0.0);
-   let q=tube_frame(c,(uv0.x+uv1.x)*0.5).q;
-   let u=rotate_point(ring,q);
-   let q0=tube_frame(c,uv0.x).q;let q1=tube_frame(c,uv1.x).q;
-   let cosine=clamp(min(abs(dot(q,q0)),abs(dot(q,q1))),0.0,1.0);
-   let frame_reach=2.0*sqrt(max(0.0,1.0-cosine*cosine));
+   let cs=vec2<f32>(cos(theta),sin(theta));
+   let mid=(uv0.x+uv1.x)*0.5;
+   var u:vec3<f32>;
+   var frame_reach:f32;
+   if at!=0u{
+    let basis=native_basis(at);
+    let s=native_frame_s(mid);
+    let h=native_frame_den(basis,s);
+    u=native_frame_axes(basis,s,1.0/h)*cs;
+    let s0=native_frame_s(uv0.x);
+    let s1=native_frame_s(uv1.x);
+    // Twice the area of the quaternion parallelogram, normalized at
+    // both ends, gives the maximum chord displacement of a unit axis.
+    let spin=length(vec3<f32>(basis.y0.w,basis.y1.w,basis.y2.w));
+    frame_reach=spin*max((s-s0)*inverseSqrt(h*native_frame_den(basis,s0)),
+                         (s1-s)*inverseSqrt(h*native_frame_den(basis,s1)));
+   }else{
+    let q=tube_frame(curve,mid).q;
+    u=rotate_point(vec3<f32>(cs,0.0),q);
+    let q0=tube_frame(curve,uv0.x).q;let q1=tube_frame(curve,uv1.x).q;
+    let cosine=clamp(min(abs(dot(q,q0)),abs(dot(q,q1))),0.0,1.0);
+    frame_reach=2.0*sqrt(max(0.0,1.0-cosine*cosine));
+   }
    let angular_reach=2.0*sin((uv1.y-uv0.y)*1.57079632679);
    let reach=radius*min(2.0,frame_reach+angular_reach);
-   lo=max(lo,center_bound[0]+min(u*r0,u*r1)-vec3<f32>(reach));
-   hi=min(hi,center_bound[1]+max(u*r0,u*r1)+vec3<f32>(reach));
+   lo=max(lo,center_bound[0]+min(u*radii.x,u*radii.y)-vec3<f32>(reach));
+   hi=min(hi,center_bound[1]+max(u*radii.x,u*radii.y)+vec3<f32>(reach));
   }
-  return Block(lo-vec3<f32>(c.margin+0.0001),d,hi+vec3<f32>(c.margin+0.0001),1u);
+  return Block(lo-vec3<f32>(margin+0.0001),d,hi+vec3<f32>(margin+0.0001),1u);
  }
  if kind!=0u{return b;}
  let a=cylinder_end(d);let c=cylinder_end(d+4u);
@@ -536,9 +594,56 @@ fn native_clip_edge(a:vec3<f32>,b:vec3<f32>)->f32{
  let u=mix(a,b,lo);let w=mix(a,b,hi);
  return length(w.xy/max(w.z,p.eye_near.w)-u.xy/max(u.z,p.eye_near.w));
 }
-fn native_probe_camera(d:u32,uv:vec2<f32>,job:Job)->vec3<f32>{
- let q=deform_wind(world_point(native_probe(d,uv),job),0u,job);
- return vec3<f32>(dot(q,p.right.xyz)*p.right.w,-dot(q,p.up.xyz)*p.screen.z,dot(q,p.forward.xyz));
+fn native_camera_vector(v:vec3<f32>)->vec3<f32>{
+ return vec3<f32>(dot(v,p.right.xyz)*p.right.w,-dot(v,p.up.xyz)*p.screen.z,dot(v,p.forward.xyz));
+}
+fn native_rigid(job:Job)->bool{
+ return all(job.wind.xy==vec2<f32>(0.0))&&job.wind.w==0.0;
+}
+struct NativeCamera { linear:mat3x3<f32>, origin:vec3<f32>, anchor:vec3<f32> }
+fn native_camera_transform(job:Job,anchor:vec3<f32>)->NativeCamera{
+ let inverse=vec4<f32>(-job.rotation.xyz,job.rotation.w);
+ let scale=job.origin_scale.w;
+ let x=rotate_point(p.right.xyz,inverse)*(scale*p.right.w);
+ let y=rotate_point(p.up.xyz,inverse)*(-scale*p.screen.z);
+ let z=rotate_point(p.forward.xyz,inverse)*scale;
+ // Rebase at the span start before scaling by focal length.
+ return NativeCamera(transpose(mat3x3<f32>(x,y,z)),native_camera_vector(world_point(anchor,job)),anchor);
+}
+fn native_camera_coefficients(view:NativeCamera,center:vec3<f32>,radius:f32,axes:mat2x3<f32>)->mat3x3<f32>{
+ return mat3x3<f32>(view.origin+view.linear*(center-view.anchor),
+                   view.linear*(radius*axes[0]),view.linear*(radius*axes[1]));
+}
+fn native_probe_camera(pos:vec3<f32>,job:Job)->vec3<f32>{
+ return native_camera_vector(deform_wind(world_point(pos,job),0u,job));
+}
+fn native_surface_probes(surface:NativeSurface,uv0:vec2<f32>,uv1:vec2<f32>,job:Job)->array<vec3<f32>,9>{
+ let rigid=native_rigid(job);
+ var view:NativeCamera;
+ if rigid{view=native_camera_transform(job,surface.power.a.xyz);}
+ var angles:array<vec2<f32>,3>;
+ for(var y=0u;y<3u;y++){
+  let theta=mix(uv0.y,uv1.y,f32(y)*0.5)*6.28318530718;
+  angles[y]=vec2<f32>(cos(theta),sin(theta));
+ }
+ var q:array<vec3<f32>,9>;
+ for(var x=0u;x<3u;x++){
+  let t=mix(uv0.x,uv1.x,f32(x)*0.5);
+  let value=native_value(surface.power,t);
+  let s=native_frame_s(t);
+  let axes=native_frame_axes(surface.basis,s,1.0/native_frame_den(surface.basis,s));
+  if rigid{
+   let projected=native_camera_coefficients(view,value.xyz,value.w,axes);
+   for(var y=0u;y<3u;y++){
+    q[y*3u+x]=projected*vec3<f32>(1.0,angles[y]);
+   }
+  }else{
+   for(var y=0u;y<3u;y++){
+    q[y*3u+x]=native_probe_camera(value.xyz+value.w*(axes*angles[y]),job);
+   }
+  }
+ }
+ return q;
 }
 fn native_rect(b:Block)->vec2<f32>{
  if near_depth(b)<=p.eye_near.w{return vec2<f32>(padded());}
@@ -568,15 +673,20 @@ fn native_camera_grid(b:Block,job:Job,uv0:vec2<f32>,uv1:vec2<f32>,occlusion:bool
  let rect=native_rect(bound);
  let step=max(p.lighting.z,0.15);
  let cap=u32(clamp(ceil(4.0*rect.x*rect.y/(step*step)),4.0,65536.0));
- let lengths=native_lengths(b.start)*(uv1-uv0)*job.origin_scale.w;
  if max(rect.x,rect.y)<=12.0&&near_depth(bound)>p.eye_near.w{
+  let lengths=native_lengths(b.start)*(uv1-uv0)*job.origin_scale.w;
   return native_limit_grid(native_grid_dims(lengths,native_pixel_scale(bound),step),cap);
  }
  var q:array<vec3<f32>,9>;
- for(var y=0u;y<3u;y++){
-  for(var x=0u;x<3u;x++){
-   let uv=mix(uv0,uv1,vec2<f32>(f32(x),f32(y))*0.5);
-   q[y*3u+x]=native_probe_camera(b.start,uv,job);
+ let at=native_surface_at(b.start);
+ if at!=0u{
+  q=native_surface_probes(native_surface(b.start,at),uv0,uv1,job);
+ }else{
+  for(var y=0u;y<3u;y++){
+   for(var x=0u;x<3u;x++){
+    let uv=mix(uv0,uv1,vec2<f32>(f32(x),f32(y))*0.5);
+    q[y*3u+x]=native_probe_camera(native_probe(b.start,uv),job);
+   }
   }
  }
  var extent=vec2<f32>(0.0);
@@ -586,6 +696,7 @@ fn native_camera_grid(b:Block,job:Job,uv0:vec2<f32>,uv1:vec2<f32>,occlusion:bool
  }
  // Curved interiors may intersect the view even when probe edges miss.
  if max(extent.x,extent.y)<0.001{
+  let lengths=native_lengths(b.start)*(uv1-uv0)*job.origin_scale.w;
   return native_limit_grid(native_grid_dims(lengths,native_pixel_scale(bound),step),min(cap,256u));
  }
  let diagonal=length(rect);

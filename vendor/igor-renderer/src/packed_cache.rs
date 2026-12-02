@@ -348,7 +348,7 @@ mod tests{
    normals:vec![[0.,0.,1.];3],uvs:vec![[0.,0.],[1.,0.],[0.,1.]],indices:vec![0,1,2],
    color:image::RgbaImage::from_pixel(1,1,image::Rgba([100,180,60,255])),
    factor:[1.;4],alpha_cutoff:None,
-  }]).unwrap();
+  }],false).unwrap();
   let src=Source::procedural(&geo,0,1025).unwrap();
   let descriptors=src.recipes();
   assert!(descriptors.len()>256);
@@ -377,7 +377,7 @@ mod tests{
    normals:vec![[0.,0.,1.];3],uvs:vec![[0.,0.],[1.,0.],[0.,1.]],indices:vec![0,1,2],
    color:image::RgbaImage::from_pixel(1,1,image::Rgba([100,180,60,255])),
    factor:[1.;4],alpha_cutoff:None,
-  }]).unwrap();
+  }],false).unwrap();
   let src=Source::procedural(&geo,0,1025).unwrap();
   let path=std::env::temp_dir().join(format!("igor-proc4-test-{}-{}.igp4",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
   save_proc(&path,1025,&src).unwrap();

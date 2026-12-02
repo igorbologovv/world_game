@@ -80,27 +80,22 @@ fn fused_write(s:LocalSample,job:Job,hit:FusedProjection){
    atomicMax(&fused_keys[count()+at],fused_key(depth,normal_id));
   }
 }
-// Transform the whole cosine/sine basis once, not every angular site.
-fn native_camera_vector(v:vec3<f32>)->vec3<f32>{
- return vec3<f32>(dot(v,p.right.xyz)*p.right.w,-dot(v,p.up.xyz)*p.screen.z,dot(v,p.forward.xyz));
-}
-fn native_prepare_ring(c:TubeCurve,d:u32,t:f32,job:Job)->NativeRing{
- var r=native_ring(c,d,t);
- if NATIVE_SURFACE&&r.linked==0u&&all(job.wind.xy==vec2<f32>(0.0))&&job.wind.w==0.0{
-  r.screen_center=native_camera_vector(world_point(r.center,job));
-  let scale=r.radius.x*job.origin_scale.w;
-  r.screen_x=native_camera_vector(rotate_point(r.ex,job.rotation)*scale);
-  r.screen_y=native_camera_vector(rotate_point(r.ey,job.rotation)*scale);
+fn native_prepare_ring(d:u32,t:f32,at:u32,surface:NativeSurface,view:NativeCamera,job:Job)->NativeRing{
+ var r=native_ring(d,t,at,surface);
+ if NATIVE_SURFACE&&r.linked==0u&&native_rigid(job){
+  let q=native_camera_coefficients(view,r.center,r.radius.x,mat2x3<f32>(r.ex,r.ey));
+  r.screen_center=q[0];
+  r.screen_x=q[1];
+  r.screen_y=q[2];
   r.screen_valid=1u;
  }
  return r;
 }
-fn native_paint_ring_site(d:u32,c:TubeCurve,r:NativeRing,f:f32,job:Job){
+fn native_paint_ring_site(d:u32,r:NativeRing,f:f32,job:Job){
  let theta=f*6.28318530718;
- native_paint_ring_radial(d,c,r,f,vec2<f32>(cos(theta),sin(theta)),job);
+ native_paint_ring_radial(d,r,f,vec2<f32>(cos(theta),sin(theta)),job);
 }
-fn native_paint_ring_radial(d:u32,c:TubeCurve,r:NativeRing,f:f32,cs:vec2<f32>,job:Job){
- let radial=r.ex*cs.x+r.ey*cs.y;
+fn native_paint_ring_radial(d:u32,r:NativeRing,f:f32,cs:vec2<f32>,job:Job){
  // The projected function yields (x*z,y*z,z) directly. Perspective
  // division, visibility and winner reduction are still necessary.
  if NATIVE_SURFACE&&r.screen_valid!=0u{
@@ -109,12 +104,13 @@ fn native_paint_ring_radial(d:u32,c:TubeCurve,r:NativeRing,f:f32,cs:vec2<f32>,jo
   let xy=p.screen.xy*0.5+p.atmosphere.zw+f32(p.flags.z)+q.xy/q.z;
   let hit=fused_project_xy(xy,q.z);
   if !hit.valid{return;}
-  let n=native_ring_normal_cs(r,radial,cs);
+  let n=native_ring_normal(r,r.ex*cs.x+r.ey*cs.y,cs);
   // fused_write only uses the descriptor and UV for material and normal.
   let sample=LocalSample(vec3<f32>(0.0),0u,vec3<f32>(0.0),true,d|(oct_encode(n)<<16u),vec2<f32>(r.t,f));
   fused_write(sample,job,hit);
   return;
  }
+ let radial=r.ex*cs.x+r.ey*cs.y;
  let pos=r.center+r.radius.x*radial;
  var linked=r.linked!=0u;
  if linked{
@@ -129,19 +125,19 @@ fn native_paint_ring_radial(d:u32,c:TubeCurve,r:NativeRing,f:f32,cs:vec2<f32>,jo
  if !linked{
   let hit=fused_project(pos,0u,job);
   if !hit.valid{return;}
-  let n=native_ring_normal_cs(r,radial,cs);
+  let n=native_ring_normal(r,radial,cs);
   let s=LocalSample(pos,0u,vec3<f32>(0.0),true,d|(oct_encode(n)<<16u),vec2<f32>(r.t,f));
   fused_write(s,job,hit);
   return;
  }
  // A moved fork sample cannot be rejected using the old point depth.
- if all(job.wind.xy==vec2<f32>(0.0))&&job.wind.w==0.0{
+ if native_rigid(job){
   let q=world_point(pos,job);
-  let e=vec3<f32>(c.margin*job.origin_scale.w+0.00001);
+  let e=vec3<f32>(native_margin(d)*job.origin_scale.w+0.00001);
   if !visible(Block(q-e,d,q+e,1u)){return;}
  }
- let n=native_ring_normal_cs(r,radial,cs);
- let joined=fork_surface_cached(d,c,r.t,f,pos,oct_decode(oct_encode(n)));
+ let n=native_ring_normal(r,radial,cs);
+ let joined=fork_surface_cached(d,tube_curve(d),r.t,f,pos,oct_decode(oct_encode(n)));
  if !joined.valid{return;}
  fused_sample(LocalSample(joined.pos,0u,vec3<f32>(0.0),true,
    d|(oct_encode(joined.normal)<<16u),vec2<f32>(r.t,f)),job);
@@ -256,14 +252,18 @@ var<workgroup> native_parts:vec2<u32>;
 var<workgroup> native_grid:vec2<u32>;
 var<workgroup> native_rings:array<NativeRing,16>;
 var<workgroup> native_kind:u32;
+var<workgroup> native_basis_address:u32;
+var<workgroup> native_span:NativeSurface;
+var<workgroup> native_view:NativeCamera;
+var<workgroup> native_eye:vec3<f32>;
+var<workgroup> native_can_cull:bool;
 // Retain the complete ring if the differential cannot certify a facing interval.
 fn native_local_eye(job:Job)->vec3<f32>{
  return rotate_point(-job.origin_scale.xyz,vec4<f32>(-job.rotation.xyz,job.rotation.w))/job.origin_scale.w;
 }
-fn native_sector_safe(b:Block,job:Job)->bool{
- if !NATIVE_FAST||any(job.wind.xy!=vec2<f32>(0.0))||job.wind.w!=0.0{return false;}
+fn native_sector_safe(b:Block,job:Job,eye:vec3<f32>)->bool{
+ if !NATIVE_FAST||!native_rigid(job){return false;}
  if near_depth(native_swept(b,job))<=p.eye_near.w+0.001{return false;}
- let eye=native_local_eye(job);
  if all(eye>=b.lo)&&all(eye<=b.hi){return false;}
  return alpha_masks[1u+palette[b.start+13u]]==0xffffffffu;
 }
@@ -284,11 +284,11 @@ fn native_ring_sector(r:NativeRing,eye:vec3<f32>,can_cull:bool)->vec2<f32>{
  return vec2<f32>(fract(atan2(xy.y,xy.x)/6.28318530718+1.0),acos(clamp(threshold,-1.0,1.0))/6.28318530718);
 }
 // Walk the original angular lattice, with constant complex rotation.
-fn native_ring_walk(d:u32,c:TubeCurve,r:NativeRing,grid:vec2<u32>,row:u32,
+fn native_ring_walk(d:u32,r:NativeRing,grid:vec2<u32>,row:u32,
  uv0:vec2<f32>,uv1:vec2<f32>,lane:u32,width:u32,job:Job,sector:vec2<f32>){
  if !NATIVE_FAST||grid.y<=4u{
   for(var j=lane;j<grid.y;j+=width){
-   native_paint_ring_site(d,c,r,native_ring_f(j,grid.y,row,uv0,uv1),job);
+   native_paint_ring_site(d,r,native_ring_f(j,grid.y,row,uv0,uv1),job);
   }
   return;
  }
@@ -322,7 +322,7 @@ fn native_ring_walk(d:u32,c:TubeCurve,r:NativeRing,grid:vec2<u32>,row:u32,
    if (step_index&15u)==0u&&step_index!=0u{
     theta=f*6.28318530718;cs=vec2<f32>(cos(theta),sin(theta));
    }
-   native_paint_ring_radial(d,c,r,f,cs,job);
+   native_paint_ring_radial(d,r,f,cs,job);
    cs=vec2<f32>(cs.x*step_cs.x-cs.y*step_cs.y,cs.y*step_cs.x+cs.x*step_cs.y);
    j+=width;step_index+=1u;
   }
@@ -330,7 +330,6 @@ fn native_ring_walk(d:u32,c:TubeCurve,r:NativeRing,grid:vec2<u32>,row:u32,
 }
 var<workgroup> native_sectors:array<vec2<f32>,16>;
 fn native_paint_tube_grid(d:u32,grid:vec2<u32>,uv0:vec2<f32>,uv1:vec2<f32>,lane:u32,job:Job){
- let c=tube_curve(d);
  var width=8u;
  if grid.y>8u{width=16u;}
  if grid.y>16u{width=32u;}
@@ -338,19 +337,17 @@ fn native_paint_tube_grid(d:u32,grid:vec2<u32>,uv0:vec2<f32>,uv1:vec2<f32>,lane:
  if grid.y>64u{width=128u;}
  let rings=128u/width;
  let ring_lane=lane/width;let angular_lane=lane%width;
- let can_cull=native_sector_safe(local_block,job);
- let eye=native_local_eye(job);
  for(var first=0u;first<grid.x;first+=rings){
   let row=first+ring_lane;
   if angular_lane==0u&&row<grid.x{
-   let ring=native_prepare_ring(c,d,native_ring_t(row,grid.x,uv0,uv1),job);
+   let ring=native_prepare_ring(d,native_ring_t(row,grid.x,uv0,uv1),native_basis_address,native_span,native_view,job);
    native_rings[ring_lane]=ring;
-   native_sectors[ring_lane]=native_ring_sector(ring,eye,can_cull);
+   native_sectors[ring_lane]=native_ring_sector(ring,native_eye,native_can_cull);
   }
   workgroupBarrier();
   if row<grid.x{
    let r=native_rings[ring_lane];
-   native_ring_walk(d,c,r,grid,row,uv0,uv1,angular_lane,width,job,native_sectors[ring_lane]);
+   native_ring_walk(d,r,grid,row,uv0,uv1,angular_lane,width,job,native_sectors[ring_lane]);
   }
   workgroupBarrier();
  }
@@ -370,6 +367,7 @@ fn native_near_paint(g:vec3<u32>,lane:u32,job:Job){
  if workgroupUniformLoad(&active_block)==0u{return;}
  let parts=workgroupUniformLoad(&native_parts);
  let kind=workgroupUniformLoad(&native_kind);
+ var ring_ready=false;
  for(var a=0u;a<parts.x;a++){
   for(var b=0u;b<parts.y;b++){
    let uv0=vec2<f32>(f32(a),f32(b))/vec2<f32>(parts);
@@ -385,6 +383,17 @@ fn native_near_paint(g:vec3<u32>,lane:u32,job:Job){
       }
      }else{requested=native_camera_grid(local_block,job,uv0,uv1,true);}
      native_grid=native_reserve_grid(requested);
+     if NATIVE_RING_CACHE&&kind==4u&&native_grid.y>=4u&&!ring_ready{
+      let d=local_block.start;
+      native_eye=native_local_eye(job);
+      native_can_cull=native_sector_safe(local_block,job,native_eye);
+      if NATIVE_SURFACE{
+       native_basis_address=native_surface_at(d);
+       if native_basis_address!=0u{native_span=native_surface(d,native_basis_address);}
+       if native_rigid(job){native_view=native_camera_transform(job,cylinder_end(d).xyz);}
+      }
+      ring_ready=true;
+     }
     }
    }
    let grid=workgroupUniformLoad(&native_grid);
@@ -417,11 +426,16 @@ fn fused_native_far(@builtin(workgroup_id) g:vec3<u32>,@builtin(local_invocation
  if grid.x==0u||grid.y==0u{return;}
  atomicAdd(&pixels[counter_base()],1u);
  if NATIVE_RING_CACHE&&palette[b.start+12u]==4u{
-  let c=tube_curve(b.start);
-  let can_cull=native_sector_safe(b,job);let eye=native_local_eye(job);
+  let at=native_surface_at(b.start);
+  var surface:NativeSurface;
+  var view:NativeCamera;
+  if at!=0u{surface=native_surface(b.start,at);}
+  if NATIVE_SURFACE&&native_rigid(job){view=native_camera_transform(job,cylinder_end(b.start).xyz);}
+  let eye=native_local_eye(job);
+  let can_cull=native_sector_safe(b,job,eye);
   for(var row=0u;row<grid.x;row++){
-   let r=native_prepare_ring(c,b.start,native_ring_t(row,grid.x,uv0,uv1),job);
-   native_ring_walk(b.start,c,r,grid,row,uv0,uv1,0u,1u,job,native_ring_sector(r,eye,can_cull));
+   let r=native_prepare_ring(b.start,native_ring_t(row,grid.x,uv0,uv1),at,surface,view,job);
+   native_ring_walk(b.start,r,grid,row,uv0,uv1,0u,1u,job,native_ring_sector(r,eye,can_cull));
   }
  }else{
   for(var j=0u;j<grid.x*grid.y;j++){

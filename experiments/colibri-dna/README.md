@@ -258,4 +258,14 @@ Direct projection, compact packed winners, ring reuse, baked forks, cubic power 
 bash experiments/colibri-dna/run-native.sh
 ```
 
-Temporal motion periodically regenerates geometry; static reuse does not prove equivalent moving-frame performance. Cleanup needs Rust compilation and GPU validation.
+With `IGOR_DNA_SURFACE=1`, model loading compiles the cubic center and
+radius, rational ring frame, angular velocity numerator, and LOD length
+bounds into the shared descriptor buffer. Ring painting, patch bounds, and
+density probes reuse these coefficients across instances and frames. The
+3 × 3 density probe evaluates three axial sections and combines each with
+three angles. For rigid instances, the renderer applies a single
+view transform to the ring coefficients and projects the angular samples
+from those camera-space coefficients. The length bounds add 8 bytes per
+domain. Angular velocity uses the existing frame coefficient padding.
+
+Temporal motion periodically regenerates geometry.
