@@ -22,7 +22,7 @@ pub struct PointCylinder {
     pub uv: [f32; 4],
     /// Signed U repeats, cap mask, surface kind (0 linear, 1 sphere, 2 spline), material ID.
     pub options: [u32; 4],
-    /// Radius derivatives per unit length at both knots, root factor and collar fraction.
+    /// Radius derivatives per unit length at both knots, followed by two reserved floats.
     pub curve: [f32; 4],
 }
 
@@ -148,6 +148,7 @@ pub(crate) fn source(
         } else {
             let slant = (a.distance_squared(b) + (r1 - r0).powi(2)).sqrt();
             let smooth = cylinder.options[2] == 2;
+            if smooth && r1 > r0 { return Err("smooth branch radius must not increase".into()); }
             let (lo,hi) = if smooth {
                 // The center spline's control hull and monotone ring radius.
                 let axis = |at: usize| {

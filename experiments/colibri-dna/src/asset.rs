@@ -73,13 +73,56 @@ fn radius_slope(a: f32, b: f32, la: f32, lb: f32) -> f32 {
         .clamp(-3.0 * a.abs().min(b.abs()), 3.0 * a.abs().min(b.abs()))
 }
 
-fn joint_radius(radius: f32, parent_radius: f32, distance: f32, length: f32) -> [f32; 2] {
-    if radius <= 0.0 { return [1.0, 0.0]; }
-    // Hide the open root inside the parent. Recover the authored radius over
-    // a short C1 collar rather than exposing a flat, oversized root disk.
-    let scale = ((parent_radius - distance).max(0.0) * 0.45 / radius).clamp(0.0, 1.0);
-    if scale >= 0.999 { return [1.0, 0.0]; }
-    [scale, (1.5 * radius / length).clamp(0.05, 0.45)]
+fn hermite_radius(r: [f32;2], slope: [f32;2], length: f32, t: f32) -> f32 {
+    let s=t*t;
+    let z=s*t;
+    ((2.0*z-3.0*s+1.0)*r[0] + (z-2.0*s+t)*slope[0]*length
+        + (-2.0*z+3.0*s)*r[1] + (z-s)*slope[1]*length)
+        .clamp(r[0].min(r[1]),r[0].max(r[1]))
+}
+
+// Resolve whole continuation chains before their side branches. The graph
+// stays identical to the authored asset, including its original UV seams.
+fn taper_branches(segments: &mut [Segment], next: &[Option<usize>],
+                  lengths: &[f32]) -> Vec<[f32;2]> {
+    let mut slopes=vec![[0.0;2];segments.len()];
+    let mut done=vec![false;segments.len()];
+    for root in 0..segments.len() {
+        if done[root] { continue; }
+        let parent=segments[root].parent;
+        let authored=segments[root].radius[0];
+        let base=if parent==ROOT { authored } else {
+            let p=parent as usize;
+            debug_assert!(done[p]);
+            let axis=segments[p].end-segments[p].start;
+            let t=((segments[root].start-segments[p].start).dot(axis)/axis.length_squared()).clamp(0.0,1.0);
+            hermite_radius(segments[p].radius,slopes[p],lengths[p],t)
+        };
+        // If an authored side branch is too thick, shrink its original
+        // profile proportionally. Never grow the radius beyond its base.
+        let scale=if authored>0.0 { (base/authored).min(1.0) } else {1.0};
+        let mut chain=Vec::new();
+        let mut previous=base;
+        let mut i=root;
+        loop {
+            let tip=(segments[i].radius[1]*scale).min(previous);
+            segments[i].radius=[previous,tip];
+            done[i]=true;
+            chain.push(i);
+            previous=tip;
+            match next[i] { Some(j)=>i=j, None=>break }
+        }
+        for &j in &chain {
+            let d=(segments[j].radius[1]-segments[j].radius[0])/lengths[j];
+            slopes[j]=[d,d];
+        }
+        for pair in chain.windows(2) {
+            let a=pair[0];let b=pair[1];
+            let m=radius_slope(slopes[a][0],slopes[b][1],lengths[a],lengths[b]);
+            slopes[a][1]=m;slopes[b][0]=m;
+        }
+    }
+    slopes
 }
 
 impl Asset {
@@ -155,16 +198,11 @@ impl Asset {
         }
 
         let lengths: Vec<_> = segments.iter().map(|s| s.start.distance(s.end)).collect();
-        let secants: Vec<_> = segments.iter().zip(&lengths)
-            .map(|(s,l)| (s.radius[1]-s.radius[0])/l).collect();
-        let mut slopes: Vec<_> = secants.iter().map(|&s| [s,s]).collect();
-        for (i, child) in next.iter().enumerate() {
-            if let Some(j) = *child {
-                let slope = radius_slope(secants[i],secants[j],lengths[i],lengths[j]);
-                slopes[i][1] = slope;
-                slopes[j][0] = slope;
-            }
-        }
+        let slopes = if smooth {
+            taper_branches(&mut segments,&next,&lengths)
+        } else {
+            vec![[0.0;2];segments.len()]
+        };
 
         let mut cylinders = Vec::new();
         let mut ends = Vec::new();
@@ -196,20 +234,9 @@ impl Asset {
             if axial_uv.iter().any(|v| !v.is_finite()) || (repeats as i32).unsigned_abs() > 64 {
                 return Err(failure(format!("invalid UV record {i}")));
             }
-            let mut curve = [slopes[i][0], slopes[i][1], 1.0, 0.0];
-            if smooth && s.parent != ROOT && !continuation {
-                let p = &segments[s.parent as usize];
-                let axis = p.end-p.start;
-                let t = ((s.start-p.start).dot(axis)/axis.length_squared()).clamp(0.0,1.0);
-                let center = p.start+axis*t;
-                let radius = p.radius[0]+(p.radius[1]-p.radius[0])*t;
-                let [factor, fraction] = joint_radius(s.radius[0], radius,
-                    s.start.distance(center), lengths[i]);
-                curve[2]=factor;
-                curve[3]=fraction;
-            }
+            let curve = [slopes[i][0], slopes[i][1], 1.0, 0.0];
             // Only a genuinely exposed root or a terminal tip gets a disk.
-            // Side attachments are open, with the root buried in the parent.
+            // Side attachments are open and start at the local parent radius.
             let start_cap = if smooth { s.parent == ROOT } else { !continuation };
             let caps = u32::from(start_cap && s.radius[0] > 0.0)
                 | (u32::from(next[i].is_none() && s.radius[1] > 0.0) << 1);
@@ -336,7 +363,16 @@ mod tests {
         assert_eq!(tubes.len(),1326);
         assert_eq!(tubes.iter().filter(|s|s.options[1]&1!=0).count(),1);
         assert!(tubes.iter().all(|s|s.curve.iter().all(|x|x.is_finite())));
-        assert!(tubes.iter().any(|s|s.curve[2]<1.0 && s.curve[3]>0.0));
+        assert!(tubes.iter().all(|s|s.start[3]>=s.end[3] && s.curve[2]==1.0 && s.curve[3]==0.0));
+        for s in tubes {
+            let length=Vec3::from_slice(&s.start).distance(Vec3::from_slice(&s.end));
+            let mut last=s.start[3];
+            for i in 1..=128 {
+                let r=hermite_radius([s.start[3],s.end[3]],[s.curve[0],s.curve[1]],length,i as f32/128.0);
+                assert!(r<=last+1e-6);
+                last=r;
+            }
+        }
         assert!(asset.area()>0.0);
     }
 
@@ -346,8 +382,27 @@ mod tests {
         assert_eq!(radius_slope(-2.0,-2.0,1.0,2.0),-2.0);
         let s=radius_slope(-0.1,-3.0,0.1,10.0);
         assert!(s<=0.0 && s>=-0.300001);
-        let [scale, fraction]=joint_radius(0.2,0.08,0.0,1.0);
-        assert!(scale<1.0 && fraction>0.0 && fraction<=0.45);
+    }
+
+    #[test]
+    fn side_branch_matches_parent_and_never_expands() {
+        let seg=|start:Vec3,end:Vec3,radius:[f32;2],parent:u32| Segment {
+            start,end,radius,parent,material:0
+        };
+        let mut segments=vec![
+            seg(Vec3::ZERO,Vec3::Y,[1.0,0.6],ROOT),
+            seg(Vec3::Y,Vec3::Y*2.0,[0.6,0.2],0),
+            seg(Vec3::Y*0.5,Vec3::Y*0.5+Vec3::X,[1.2,0.9],0),
+            seg(Vec3::Y*0.5+Vec3::X,Vec3::Y*0.5+Vec3::X*2.0,[0.9,1.0],2),
+            seg(Vec3::Y*0.5+Vec3::X*0.5,Vec3::Y*0.5+Vec3::X*0.5+Vec3::Z,[0.1,0.05],2),
+        ];
+        let slopes=taper_branches(&mut segments,&[Some(1),None,Some(3),None,None],&[1.0;5]);
+        assert!((segments[2].radius[0]-0.8).abs()<1e-6);
+        assert_eq!(segments[2].radius[1],segments[3].radius[0]);
+        assert_eq!(slopes[2][1],slopes[3][0]);
+        let parent_r=hermite_radius(segments[2].radius,slopes[2],1.0,0.5);
+        assert!((segments[4].radius[0]-parent_r).abs()<1e-6);
+        assert!(segments.iter().all(|s|s.radius[0]>=s.radius[1]));
     }
 
     #[test]

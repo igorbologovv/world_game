@@ -89,14 +89,20 @@ continuation chains already present in the exported asset, shares knot frames
 and monotone radius derivatives, and evaluates cubic Hermite surfaces directly
 in the GPU point generator. Authored endpoint UVs and angular repeats are
 preserved, not replaced with random bark coordinates. No new mesh, sample buffer
-or rasterizer is used. Side-branch root disks are removed; their open roots
-are reduced inside the parent and smoothly recover the authored radius over a
-short collar. True tips and the tree base retain their original caps. The
-existing rare exposed-end junction sphere is retained.
+or rasterizer is used. Side-branch root disks are removed. A side branch starts
+at the parent's evaluated radius at its attachment parameter (projection onto
+the authored parent chord), then tapers monotonically. If the authored branch
+is oversized, its downstream radius profile is reduced proportionally; shared
+knots are preserved and radius increases are clamped. No expanding collar is
+used. The GPU evaluates a scalar monotone Hermite radius and a unit transported
+frame, rather than interpolating radial vectors that can shrink during rotation.
+True tips and the tree base retain their original caps. The existing rare
+exposed-end junction sphere is retained.
 
 This provides C1 continuity along a branch (in chord-length parameter, up to
-frame quantization); the side-branch collar is an approximate geometric blend,
-not an exact smooth Boolean union of two tubes. The original circular-section
+frame quantization); overlapping side tubes are not an exact smooth Boolean
+union and can still show a seam. The taper constraint changes the original
+geometry where an authored branch was wider than its parent. The original circular-section
 approximation, UV fit and missing normal map/foliage still limit fidelity.
 Curved surface culling uses conservative cubic control hulls. The additional
 geometry data is four floats per analytic domain in a shared descriptor tail,
