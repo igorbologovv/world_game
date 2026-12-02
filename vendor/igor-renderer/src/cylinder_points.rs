@@ -237,11 +237,11 @@ pub(crate) fn source(
         baked_forks::build(&mut recipes,domains.len());
     }
     if crate::env("IGOR_DNA_NATIVE",0u32)!=0 && crate::env("IGOR_DNA_COMPACT",0u32)!=0
-        && (crate::env("IGOR_DNA_FAST",0u32)!=0||crate::env("IGOR_DNA_SCREEN",0u32)!=0) && recipes[255]!=0 {
+        && crate::env("IGOR_DNA_FAST",0u32)!=0 && recipes[255]!=0 {
         baked_forks::build_polynomials(&mut recipes,domains.len());
     }
     if crate::env("IGOR_DNA_NATIVE",0u32)!=0 && crate::env("IGOR_DNA_COMPACT",0u32)!=0
-        && (crate::env("IGOR_DNA_SURFACE",0u32)!=0||crate::env("IGOR_DNA_SCREEN",0u32)!=0) && recipes[255]!=0 {
+        && crate::env("IGOR_DNA_SURFACE",0u32)!=0 && recipes[255]!=0 {
         baked_forks::build_surface_basis(&mut recipes,domains.len());
     }
     let area: f64 = domains.iter().map(|d| d.area).sum();
