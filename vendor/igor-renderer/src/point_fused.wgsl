@@ -54,6 +54,14 @@ fn fused_sample(s:LocalSample,job:Job){
 fn fused_write(s:LocalSample,job:Job,hit:FusedProjection){
   let at=hit.at;let depth=hit.depth;let previous=hit.previous;
   if !mask_coverage(s.descriptor,s.bary){return;}
+  if NATIVE_COMPACT{
+   // One coherent winner: exact depth + RGB565 + oct16.
+   let c=vec3<u32>(round(detailed_rgb(s.descriptor,s.bary)*vec3<f32>(31.0,63.0,31.0)));
+   let rgb=c.x|(c.y<<5u)|(c.z<<11u);
+   let normal=recipe_normal(s.descriptor,job);
+   atomicMax(&fused_keys[at],(u64(~depth)<<32u)|u64((normal<<16u)|rgb));
+   return;
+  }
   // Tree ID dominates color in the tie break. Avoid a texture lookup if
   // a same-depth point from a smaller tree ID already owns the pixel.
   let tree=job.pad&65535u;
@@ -241,7 +249,7 @@ fn inverse_supported(d:u32,job:Job)->bool{
 // Counter is candidate pixel tests, not successful intersections. All
 // partitions share the existing frame work budget. No hidden overshoot.
 fn inverse_reserve(n:u32)->u32{
- let at=count()*2u+1u;
+ let at=counter_base()+1u;
  loop{
   let used=atomicLoad(&pixels[at]);let budget=u32(p.screen.w);
   if used>=budget{return 0u;}
@@ -288,7 +296,7 @@ fn fused_inverse_paint(@builtin(workgroup_id) g:vec3<u32>,@builtin(local_invocat
      inverse_start=first;
      inverse_count=inverse_reserve(last-first);
      inverse_data=inverse_domain(local_block.start,job);
-     if g.z==0u{atomicAdd(&pixels[count()*2u],1u);}
+     if g.z==0u{atomicAdd(&pixels[counter_base()],1u);}
     }
    }
   }
@@ -324,8 +332,8 @@ fn native_measure_patch(b:Block,job:Job,uv0:vec2<f32>,uv1:vec2<f32>){
  let grid=native_camera_grid(b,job,uv0,uv1,false);
  let n=grid.x*grid.y;
  if n!=0u{
-  native_add_demand(count()*2u+2u,n);
-  native_add_demand(count()*2u+3u,1u);
+  native_add_demand(counter_base()+2u,n);
+  native_add_demand(counter_base()+3u,1u);
  }
 }
 @compute @workgroup_size(128)
@@ -353,8 +361,8 @@ fn fused_native_demand(@builtin(workgroup_id) g:vec3<u32>,@builtin(local_invocat
 // overcommit when the demand counter has not saturated.
 fn native_fair_grid(requested:vec2<u32>)->vec2<u32>{
  if !NATIVE_FAIR_BUDGET||any(requested==vec2<u32>(0u)){return requested;}
- let demand=atomicLoad(&pixels[count()*2u+2u]);
- let patches=atomicLoad(&pixels[count()*2u+3u]);
+ let demand=atomicLoad(&pixels[counter_base()+2u]);
+ let patches=atomicLoad(&pixels[counter_base()+3u]);
  let budget=u32(p.screen.w);
  if demand<=budget{return requested;}
  let n=requested.x*requested.y;
@@ -367,7 +375,7 @@ fn native_fair_grid(requested:vec2<u32>)->vec2<u32>{
 // Reserve the actual number of generated sites before evaluating them.
 fn native_reserve_grid(requested_grid:vec2<u32>)->vec2<u32>{
  if any(requested_grid==vec2<u32>(0u)){return vec2<u32>(0u);}
- let at=count()*2u+1u;
+ let at=counter_base()+1u;
  let budget=u32(p.screen.w);
  let fair_grid=native_fair_grid(requested_grid);
  loop{
@@ -416,7 +424,7 @@ fn native_near_paint(g:vec3<u32>,lane:u32,job:Job){
   if active_block!=0u{
    native_parts=native_split(local_block,job);
    native_kind=palette[local_block.start+12u];
-   atomicAdd(&pixels[count()*2u],1u);
+   atomicAdd(&pixels[counter_base()],1u);
   }
  }
  if workgroupUniformLoad(&active_block)==0u{return;}
@@ -428,7 +436,7 @@ fn native_near_paint(g:vec3<u32>,lane:u32,job:Job){
    let uv1=vec2<f32>(f32(a+1u),f32(b+1u))/vec2<f32>(parts);
    if lane==0u{
     native_grid=vec2<u32>(0u);
-    if atomicLoad(&pixels[count()*2u+1u])<u32(p.screen.w){
+    if atomicLoad(&pixels[counter_base()+1u])<u32(p.screen.w){
      native_grid=native_reserve_grid(native_camera_grid(local_block,job,uv0,uv1,true));
     }
    }
@@ -459,7 +467,7 @@ fn fused_native_far(@builtin(workgroup_id) g:vec3<u32>,@builtin(local_invocation
   let size=rect.hi-rect.lo;
   let n=inverse_reserve(size.x*size.y);
   if n==0u{return;}
-  atomicAdd(&pixels[count()*2u],1u);
+  atomicAdd(&pixels[counter_base()],1u);
   let data=inverse_domain(b.start,job);
   for(var i=0u;i<n;i++){
    inverse_pixel(b.start,data,rect.lo+vec2<u32>(i%size.x,i/size.x),job);
@@ -467,10 +475,10 @@ fn fused_native_far(@builtin(workgroup_id) g:vec3<u32>,@builtin(local_invocation
   return;
  }
  let uv0=vec2<f32>(0.0);let uv1=vec2<f32>(1.0);
- if atomicLoad(&pixels[count()*2u+1u])>=u32(p.screen.w){return;}
+ if atomicLoad(&pixels[counter_base()+1u])>=u32(p.screen.w){return;}
  let grid=native_reserve_grid(native_camera_grid(b,job,uv0,uv1,true));
  if grid.x==0u||grid.y==0u{return;}
- atomicAdd(&pixels[count()*2u],1u);
+ atomicAdd(&pixels[counter_base()],1u);
  if NATIVE_RING_CACHE&&palette[b.start+12u]==4u{
   let c=tube_curve(b.start);
   for(var row=0u;row<grid.x;row++){
@@ -506,15 +514,15 @@ fn fused_paint(@builtin(workgroup_id) g:vec3<u32>,@builtin(local_invocation_inde
    if live==0u&&p.flags.y!=0u{occluded=covered(swept);}
   }
   if occluded{
-   atomicAdd(&pixels[count()*2u+2u],1u);
-   atomicAdd(&pixels[count()*2u+3u],(b.count+job.stride-1u)/job.stride);
+   atomicAdd(&pixels[counter_base()+2u],1u);
+   atomicAdd(&pixels[counter_base()+3u],(b.count+job.stride-1u)/job.stride);
    active_block=0u;
   }
   camera_density=1u;
   if active_block!=0u{
    camera_density=near_density(swept,job);
-   atomicAdd(&pixels[count()*2u],1u);
-   atomicAdd(&pixels[count()*2u+1u],(b.count+job.stride-1u)/job.stride*camera_density);
+   atomicAdd(&pixels[counter_base()],1u);
+   atomicAdd(&pixels[counter_base()+1u],(b.count+job.stride-1u)/job.stride*camera_density);
   }
  }
  workgroupBarrier();
@@ -542,4 +550,15 @@ fn fused_unpack(@builtin(global_invocation_id) id:vec3<u32>){
   if v!=u64(0u)&&n!=u64(0u)&&u32(v>>32u)==u32(n>>32u)&&(u32(v)>>16u)==(u32(n)>>16u){code=((~u32(n))&65535u)+1u;}
   atomicStore(&pixels[normal_base()+at],code);
  }
+}
+
+@compute @workgroup_size(8,8)
+fn compact_hiz_fine(@builtin(global_invocation_id) id:vec3<u32>){
+ if any(id.xy>=fine_dims()){return;}
+ var d=0u;
+ for(var y=0u;y<4u;y++){for(var x=0u;x<4u;x++){
+  let q=id.xy*4u+vec2<u32>(x,y);
+  if all(q<padded()){d=max(d,~u32(atomicLoad(&fused_keys[index(q)])>>32u));}
+ }}
+ atomicStore(&pixels[fine_base()+id.x+id.y*fine_dims().x],d);
 }

@@ -236,3 +236,22 @@ occlusion can leave unused budget. The demand pass adds work and has not
 yet been GPU-validated. The last two native statistic counters now store
 requested sites and patch count instead of unused occlusion statistics
 in the fair path.
+
+### Compact native DNA pipeline (opt-in)
+
+```bash
+IGOR_DNA_NATIVE=1 IGOR_DNA_COMPACT=1 IGOR_DNA_FORKS=1 IGOR_DNA_BAKED_FORKS=1 IGOR_DNA_FAIR_BUDGET=1 IGOR_DNA_PIXEL_STEP=0.8 CARGO_TARGET_DIR=target/colibri-dna cargo run --release --locked --manifest-path experiments/colibri-dna/Cargo.toml
+```
+
+One atomic u64 per pixel stores exact depth, RGB565, and oct16 normal
+from the same site. The fragment compositor reads it directly. No
+full-size unpacked depth/owner/normal array, separate normal winner
+buffer, resolve textures or fullscreen compute resolve. Four counters
+and a small 4x4/16x16 Hi-Z hierarchy remain. Hi-Z reads packed depth
+directly. Two 1x1 textures and a 4-byte shadow binding are layout dummies.
+Compact mode disables shadows, instance hierarchy marks and fine Hi-Z
+pixel refinement. AO remains optional; equal-depth ties no longer use
+instance ID. The native geometry, sample density and host compositor
+are otherwise retained. Not enabled for PROC4 or straight inverse.
+Set IGOR_DNA_COMPACT=0 to restore the prior pipeline including shadows.
+No compilation or GPU validation has been performed.
