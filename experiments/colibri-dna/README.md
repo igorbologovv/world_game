@@ -278,3 +278,7 @@ IGOR_DNA_NATIVE=1 IGOR_DNA_COMPACT=1 IGOR_DNA_FAST=1 IGOR_DNA_FORKS=1 IGOR_DNA_B
 The overlay reports reserved lattice sites, not actual angular evaluations.
 The freed angular budget is not redistributed yet. Set IGOR_DNA_FAST=0
 for the previous compact path. No GPU validation or benchmarks performed.
+
+### Temporal keyframe reuse (experimental)
+
+Enable `IGOR_DNA_TEMPORAL=1` with compact native DNA and `IGOR_WIND=0`. The first frame renders normally. An unchanged camera reuses the full keyframe without geometry dispatches. Small movements reproject the last full keyframe directly using packed depth/color/normal and the current camera, then run the native surface pass with a reduced budget (`IGOR_DNA_TEMPORAL_REPAIR=0.08`, range 0–1). This is a sparse geometry repair, not an exact disocclusion-only solver. A larger camera change, scene change, resize, stopped camera after motion, or expired keyframe age forces a complete render. `IGOR_DNA_TEMPORAL_AGE=3` bounds the number of approximate frames between full renders (0 disables moving-frame reuse). The optional extra history costs 8 bytes per pixel. Reprojection assumes the previous pixel center and can leave holes or stale foreground on movement; no temporal image is used to create a new keyframe. The reference renderer remains available with TEMPORAL=0. No GPU validation or performance measurements yet.
