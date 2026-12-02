@@ -153,3 +153,30 @@ per-site evaluator (tightened fork bounds still apply). Try
 Neither the staggered grid nor depth rejection guarantees hole-free coverage.
 The fork bounds exclude spurious long-distance influences of the approximate
 ring-plane solver. This change has not been GPU-validated or timed.
+
+### Inverse projection prototype (straight frusta)
+
+```bash
+IGOR_DNA_NATIVE=1 IGOR_DNA_INVERSE=1 CARGO_TARGET_DIR=target/colibri-dna cargo run --release --locked --manifest-path experiments/colibri-dna/Cargo.toml
+```
+
+The inverse experiment deliberately uses right circular tapered cylinders,
+not spline tubes or smooth fork fields. The demo converts endpoint ring
+frames to the chord frame so the quadratic represents the actual test
+surface. Spheres and planar end disks use analytic intersections as well.
+Set `IGOR_DNA_INVERSE=0 IGOR_DNA_STRAIGHT=1` with native enabled for the
+same geometry with forward sampling; unset both for the smooth fork path.
+
+A clipped projected domain AABB bounds candidate pixels. Near workgroups
+partition the rectangle into eight disjoint ranges; distant domains use
+the existing lane scheduling. Each candidate evaluates the nearest valid
+surface intersection, then feeds the existing depth/owner/color/normal
+reduction directly at that pixel. No triangle geometry or point cloud is
+created. Pixel-step no longer sets camera density in this mode. The shared
+budget counts attempted pixel tests (including misses), not successful
+surface hits. Rectangles can overlap and diagonal thin branches can cause
+many misses; the budget may truncate coverage. This is a feasibility test,
+not a claim of one test per final visible pixel. Wood is opaque. Wind or
+unsupported domain kinds fall back to forward sampling; shadows remain
+forward sampled. Smooth fork inverse solving is not implemented. No GPU
+validation or timings have been performed for this change.

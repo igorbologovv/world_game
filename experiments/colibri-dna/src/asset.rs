@@ -147,11 +147,34 @@ fn taper_branches(segments: &mut [Segment], next: &[Option<usize>],
 
 impl Asset {
     pub fn load(directory: &Path) -> Result<Self> {
-        let smooth = std::env::var("IGOR_DNA_SMOOTH_TUBES")
-            .map_or_else(|_| std::env::var("IGOR_DNA_NATIVE").as_deref()==Ok("1"), |v| v!="0");
-        let forks=smooth && std::env::var("IGOR_DNA_NATIVE").as_deref()==Ok("1")
-            && std::env::var("IGOR_DNA_FORKS").as_deref()!=Ok("0");
-        Self::load_impl(directory, smooth, forks)
+        let native=std::env::var("IGOR_DNA_NATIVE").as_deref()==Ok("1");
+        let straight=native && (std::env::var("IGOR_DNA_INVERSE").as_deref()==Ok("1")
+            || std::env::var("IGOR_DNA_STRAIGHT").as_deref()==Ok("1"));
+        let smooth = !straight && std::env::var("IGOR_DNA_SMOOTH_TUBES")
+            .map_or(native, |v| v!="0");
+        let forks=smooth && native && std::env::var("IGOR_DNA_FORKS").as_deref()!=Ok("0");
+        let mut asset=Self::load_impl(directory, smooth, forks)?;
+        if straight { asset.straighten(); }
+        Ok(asset)
+    }
+
+    // Identical straight-frustum geometry for the forward and inverse
+    // experiments. The legacy mitered endpoint rings are not right cones.
+    fn straighten(&mut self) {
+        for c in &mut self.cylinders {
+            if c.options[2]!=0 {continue;}
+            let a=Vec3::from_slice(&c.start);let b=Vec3::from_slice(&c.end);
+            let n=(b-a).normalize();
+            let original=unpack_frame(c.frames[0],c.frames[1])*Vec3::X;
+            let mut e=original-n*original.dot(n);
+            if e.length_squared()<1e-8 {
+                e=n.cross(if n.x.abs()<0.8 {Vec3::X} else {Vec3::Y});
+            }
+            let [x,y]=packed_frame(e.normalize(),n);
+            c.frames=[x,y,x,y];
+            self.low=self.low.min(a-Vec3::splat(c.start[3])).min(b-Vec3::splat(c.end[3]));
+            self.high=self.high.max(a+Vec3::splat(c.start[3])).max(b+Vec3::splat(c.end[3]));
+        }
     }
 
     fn load_impl(directory: &Path, smooth: bool, forks: bool) -> Result<Self> {

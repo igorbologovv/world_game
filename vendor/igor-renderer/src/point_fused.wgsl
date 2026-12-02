@@ -102,6 +102,206 @@ fn native_paint_ring_site(d:u32,c:TubeCurve,r:NativeRing,f:f32,job:Job){
  fused_sample(LocalSample(joined.pos,0u,vec3<f32>(0.0),true,
    d|(oct_encode(joined.normal)<<16u),vec2<f32>(r.t,f)),job);
 }
+// Inverse projection experiment: the camera ray is parameterized by
+// camera-space depth, not normalized distance. A right tapered cylinder
+// then reduces to one quadratic. No sample cloud or hardware draw.
+struct InverseRect { lo:vec2<u32>, hi:vec2<u32> }
+fn inverse_rect(b:Block)->InverseRect{
+ var lo=vec2<f32>(1e20);var hi=vec2<f32>(-1e20);
+ var corners:array<vec3<f32>,8>;
+ let near=p.eye_near.w;
+ for(var i=0u;i<8u;i++){
+  let q=vec3<f32>(select(b.lo.x,b.hi.x,(i&1u)!=0u),select(b.lo.y,b.hi.y,(i&2u)!=0u),select(b.lo.z,b.hi.z,(i&4u)!=0u));
+  corners[i]=q;
+  let z=dot(q,p.forward.xyz);
+  if z>=near{
+   let xy=projected_pixel(q,z);lo=min(lo,xy);hi=max(hi,xy);
+  }
+ }
+ // Include the twelve AABB edges cut by the near plane.
+ for(var i=0u;i<8u;i++){
+  for(var bit=1u;bit<=4u;bit*=2u){
+   if (i&bit)!=0u{continue;}
+   let a=corners[i];let b1=corners[i|bit];
+   let za=dot(a,p.forward.xyz);let zb=dot(b1,p.forward.xyz);
+   if (za>=near)!=(zb>=near){
+    let q=mix(a,b1,clamp((near-za)/(zb-za),0.0,1.0));
+    let xy=projected_pixel(q,near);lo=min(lo,xy);hi=max(hi,xy);
+   }
+  }
+ }
+ let limit=vec2<f32>(padded());
+ return InverseRect(vec2<u32>(clamp(floor(lo-1.0),vec2<f32>(0.0),limit)),
+                    vec2<u32>(clamp(ceil(hi+1.0),vec2<f32>(0.0),limit)));
+}
+// Solve a*z*z+2*b*z+c=0, using the cancellation-resistant root form.
+// Shift ray origin toward the domain first to improve distant precision.
+fn inverse_roots(a:f32,b:f32,c:f32,epsilon:f32)->vec2<f32>{
+ if abs(a)<=epsilon{
+  if abs(b)<=1e-20{return vec2<f32>(1e30);}
+  let z=-c/(2.0*b);return vec2<f32>(z);
+ }
+ let disc=b*b-a*c;
+ if disc<0.0{return vec2<f32>(1e30);}
+ let q=-b-select(-1.0,1.0,b>=0.0)*sqrt(max(disc,0.0));
+ if abs(q)<1e-20{return vec2<f32>(-b/a);}
+ let u=q/a;let w=c/q;
+ return vec2<f32>(min(u,w),max(u,w));
+}
+struct InverseDomain {
+ a:vec4<f32>, b:vec4<f32>, q0:vec4<f32>, q1:vec4<f32>,
+ axis:vec3<f32>, span:f32, slope:f32, eye:vec3<f32>, kind:u32,
+}
+fn inverse_domain(d:u32,job:Job)->InverseDomain{
+ let a=cylinder_end(d);let b=cylinder_end(d+4u);
+ let length_axis=length(b.xyz-a.xyz);
+ let axis=(b.xyz-a.xyz)/max(length_axis,1e-8);
+ let inv=vec4<f32>(-job.rotation.xyz,job.rotation.w);
+ let eye=rotate_point(-job.origin_scale.xyz,inv)/job.origin_scale.w;
+ return InverseDomain(a,b,cylinder_frame(d+8u),cylinder_frame(d+10u),
+   axis,length_axis,(b.w-a.w)/max(length_axis,1e-8),eye,palette[d+12u]);
+}
+fn inverse_angle(radial:vec3<f32>,q:vec4<f32>)->f32{
+ let local=rotate_point(radial,vec4<f32>(-q.xyz,q.w));
+ return fract(atan2(local.y,local.x)/6.28318530718+1.0);
+}
+struct InverseHit { z:f32, pos:vec3<f32>, normal:vec3<f32>, uv:vec2<f32>, valid:bool }
+fn inverse_intersection(c:InverseDomain,ray:vec3<f32>)->InverseHit{
+ var hit=InverseHit(1e30,vec3<f32>(0.0),vec3<f32>(0.0),vec2<f32>(0.0),false);
+ let near=p.eye_near.w;
+ if c.kind==1u||c.kind==2u{
+  let start=c.kind==1u;
+  let endpoint=select(c.b,c.a,start);
+  let frame=select(c.q1,c.q0,start);
+  let axis=rotate_point(vec3<f32>(0.0,0.0,1.0),frame);
+  let denom=dot(ray,axis);
+  if abs(denom)<1e-10{return hit;}
+  let z=dot(endpoint.xyz-c.eye,axis)/denom;
+  if z<=near{return hit;}
+  let pos=c.eye+ray*z;
+  let radial=pos-endpoint.xyz;
+  let rr=dot(radial,radial);
+  if rr>endpoint.w*endpoint.w{return hit;}
+  return InverseHit(z,pos,axis*select(1.0,-1.0,start),
+    vec2<f32>(rr/max(endpoint.w*endpoint.w,1e-20),inverse_angle(radial,frame)),true);
+ }
+ let center=select((c.a.xyz+c.b.xyz)*0.5,c.a.xyz,c.kind==3u);
+ let dd=dot(ray,ray);
+ let shift=dot(center-c.eye,ray)/max(dd,1e-20);
+ let origin=c.eye+ray*shift;
+ let v=origin-c.a.xyz;
+ if c.kind==3u{
+  let roots=inverse_roots(dd,dot(v,ray),dot(v,v)-c.a.w*c.a.w,dd*1e-7);
+  for(var i=0u;i<2u;i++){
+   let z=roots[i]+shift;
+   if z<=near||z>=1e29{continue;}
+   let n=normalize(v+ray*roots[i]);
+   return InverseHit(z,origin+ray*roots[i],n,
+    vec2<f32>(0.5+0.5*n.z,fract(atan2(n.y,n.x)/6.28318530718+1.0)),true);
+  }
+  return hit;
+ }
+ if c.kind!=0u||c.span<=1e-8{return hit;}
+ let h=dot(v,c.axis);let dz=dot(ray,c.axis);
+ let op=v-c.axis*h;let dp=ray-c.axis*dz;
+ let r=c.a.w+c.slope*h;let dr=c.slope*dz;
+ let roots=inverse_roots(dot(dp,dp)-dr*dr,dot(op,dp)-r*dr,dot(op,op)-r*r,dd*1e-7);
+ for(var i=0u;i<2u;i++){
+  let z=roots[i]+shift;
+  if z<=near||z>=1e29{continue;}
+  let axial=h+dz*roots[i];
+  if axial<0.0||axial>c.span{continue;}
+  let radial=op+dp*roots[i];
+  let radius=c.a.w+c.slope*axial;
+  if radius<=1e-8{continue;}
+  let n=normalize(radial/radius-c.axis*c.slope);
+  return InverseHit(z,origin+ray*roots[i],n,
+    vec2<f32>(axial/c.span,inverse_angle(radial,c.q0)),true);
+ }
+ return hit;
+}
+fn inverse_pixel(d:u32,c:InverseDomain,xy:vec2<u32>,job:Job){
+ let at=index(xy);
+ let old=atomicLoad(&fused_keys[at]);
+ let mid=p.screen.xy*0.5+p.atmosphere.zw+f32(p.flags.z);
+ let uv=(vec2<f32>(xy)+0.5-mid)/vec2<f32>(p.right.w,p.screen.z);
+ let world_ray=p.forward.xyz+p.right.xyz*uv.x-p.up.xyz*uv.y;
+ let ray=rotate_point(world_ray,vec4<f32>(-job.rotation.xyz,job.rotation.w))/job.origin_scale.w;
+ let h=inverse_intersection(c,ray);
+ if !h.valid{return;}
+ let depth=bitcast<u32>(h.z);
+ if u32(old>>32u)>~depth{return;}
+ let s=LocalSample(h.pos,0u,vec3<f32>(0.0),true,d|(oct_encode(h.normal)<<16u),h.uv);
+ // The destination pixel is known exactly; do not project again.
+ fused_write(s,job,FusedProjection(at,depth,old,true));
+}
+fn inverse_supported(d:u32,job:Job)->bool{
+ return palette[d+12u]<=3u&&all(job.wind.xy==vec2<f32>(0.0))&&job.wind.w==0.0;
+}
+// Counter is candidate pixel tests, not successful intersections. All
+// partitions share the existing frame work budget. No hidden overshoot.
+fn inverse_reserve(n:u32)->u32{
+ let at=count()*2u+1u;
+ loop{
+  let used=atomicLoad(&pixels[at]);let budget=u32(p.screen.w);
+  if used>=budget{return 0u;}
+  let take=min(n,budget-used);
+  if take==0u{return 0u;}
+  let r=atomicCompareExchangeWeak(&pixels[at],used,used+take);
+  if r.exchanged{return take;}
+ }
+ return 0u;
+}
+var<workgroup> inverse_bounds:InverseRect;
+var<workgroup> inverse_count:u32;
+var<workgroup> inverse_start:u32;
+var<workgroup> inverse_data:InverseDomain;
+var<workgroup> inverse_mode:u32;
+@compute @workgroup_size(128)
+fn fused_inverse_paint(@builtin(workgroup_id) g:vec3<u32>,@builtin(local_invocation_index) lane:u32){
+ let job=jobs[p.flags.x+g.y];
+ if g.x>=job.n{return;}
+ if lane==0u{
+  local_block=blocks[job_block_index(job,g.x)];
+  inverse_mode=u32(inverse_supported(local_block.start,job));
+ }
+ let mode=workgroupUniformLoad(&inverse_mode);
+ if mode==0u{
+  // Do not change or approximate unsupported curved or moving geometry.
+  if g.z==0u{native_near_paint(g,lane,job);}
+  return;
+ }
+ if lane==0u{
+  inverse_count=0u;
+  let bound=native_swept(local_block,job);
+  if native_domain_visible(bound,job){
+   let rect=inverse_rect(bound);
+   inverse_bounds=rect;
+   if all(rect.hi>rect.lo){
+    let size=rect.hi-rect.lo;
+    let total=size.x*size.y;
+    // Eight workgroups partition the rectangle with no duplicate pixels.
+    let chunk=(total+7u)/8u;
+    let first=min(total,g.z*chunk);
+    let last=min(total,first+chunk);
+    if first<last{
+     inverse_start=first;
+     inverse_count=inverse_reserve(last-first);
+     inverse_data=inverse_domain(local_block.start,job);
+     if g.z==0u{atomicAdd(&pixels[count()*2u],1u);}
+    }
+   }
+  }
+ }
+ let n=workgroupUniformLoad(&inverse_count);
+ if n==0u{return;}
+ let rect=inverse_bounds;let size=rect.hi-rect.lo;
+ let first=inverse_start;let data=inverse_data;
+ for(var i=lane;i<n;i+=128u){
+  let j=first+i;
+  inverse_pixel(local_block.start,data,rect.lo+vec2<u32>(j%size.x,j/size.x),job);
+ }
+}
 fn native_domain_visible(b:Block,job:Job)->bool{
  if !visible(b){return false;}
  if hierarchy_on()&&atomicLoad(&pixels[marks_base()+job._pad1])==0u{return false;}
@@ -196,6 +396,19 @@ fn fused_native_far(@builtin(workgroup_id) g:vec3<u32>,@builtin(local_invocation
  if i>=job.n{return;}
  let b=blocks[job_block_index(job,i)];
  if !native_domain_visible(native_swept(b,job),job){return;}
+ if NATIVE_INVERSE&&inverse_supported(b.start,job){
+  let rect=inverse_rect(native_swept(b,job));
+  if any(rect.hi<=rect.lo){return;}
+  let size=rect.hi-rect.lo;
+  let n=inverse_reserve(size.x*size.y);
+  if n==0u{return;}
+  atomicAdd(&pixels[count()*2u],1u);
+  let data=inverse_domain(b.start,job);
+  for(var i=0u;i<n;i++){
+   inverse_pixel(b.start,data,rect.lo+vec2<u32>(i%size.x,i/size.x),job);
+  }
+  return;
+ }
  let uv0=vec2<f32>(0.0);let uv1=vec2<f32>(1.0);
  if atomicLoad(&pixels[count()*2u+1u])>=u32(p.screen.w){return;}
  let grid=native_reserve_grid(native_camera_grid(b,job,uv0,uv1));

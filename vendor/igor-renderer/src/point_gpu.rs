@@ -209,7 +209,8 @@ fn native_scene(pixel:vec2<f32>,tree:vec4<f32>,tree_z:f32)->FragmentOut{
 // The two geometry sources specialize only the shared input decoder.
 fn point_shader(source: &str, packed_jobs: bool, packed_segments: bool, cylinders: bool, native_cylinders: bool) -> String {
  let ring_cache=native_cylinders&&env("IGOR_DNA_RING_CACHE",1u32)!=0;
- format!("const CYLINDER_POINTS: bool = {cylinders};\nconst NATIVE_CYLINDERS: bool = {native_cylinders};\nconst NATIVE_RING_CACHE: bool = {ring_cache};\n{}\n{}",
+ let inverse=native_cylinders&&env("IGOR_DNA_INVERSE",0u32)!=0;
+ format!("const CYLINDER_POINTS: bool = {cylinders};\nconst NATIVE_CYLINDERS: bool = {native_cylinders};\nconst NATIVE_RING_CACHE: bool = {ring_cache};\nconst NATIVE_INVERSE: bool = {inverse};\n{}\n{}",
     bit_packed::shader(source,packed_jobs,packed_segments),include_str!("point_cylinders.wgsl"))
 }
 
@@ -354,7 +355,7 @@ impl PointRenderer{
    let prefix=prefix.replace("var<storage,read_write> sun_depth:array<atomic<u32>>;","var<storage,read_write> fused_keys:array<atomic<u64>>;");
    let source=format!("{prefix}fn near_density({density}\n{}",include_str!("point_fused.wgsl"));
    let module=d.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("Igor fused depth owner"),source:wgpu::ShaderSource::Wgsl(point_shader(&source,packed_jobs,packed_segments,cylinders,native_cylinders).into())});
-   let names=if native_cylinders{&["fused_paint","fused_unpack","fused_native_far"][..]}else{&["fused_paint","fused_unpack"][..]};
+   let names=if native_cylinders&&env("IGOR_DNA_INVERSE",0u32)!=0{&["fused_paint","fused_unpack","fused_native_far","fused_inverse_paint"][..]}else if native_cylinders{&["fused_paint","fused_unpack","fused_native_far"][..]}else{&["fused_paint","fused_unpack"][..]};
    for &name in names{
     compute.push(d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor{label:Some(name),layout:Some(&pl),module:&module,entry_point:Some(name),compilation_options:Default::default(),cache:None}));
    }
@@ -828,7 +829,7 @@ impl PointRenderer{
      if previous!=index{pass.set_pipeline(&self.compute[index]);previous=index;}
      let binds=if index>=13{&target.fused_binds}else{&target.binds};
      pass.set_bind_group(0,&binds[page],&[(slot as u64*self.stride) as u32]);
-     pass.dispatch_workgroups(x,y,1);
+     pass.dispatch_workgroups(x,y,if index==16{8}else{1});
     }
    });
   };
@@ -857,7 +858,8 @@ impl PointRenderer{
   for band in 0..if far_bands{7}else{4}{
    let commands:Vec<_>=batches.iter().enumerate().filter(|(_,b)|!b.seed&&b.band==band).map(|(i,b)|{
     let far=self.native_cylinders&&band>=2;
-    (if far{15}else if self.fused{13}else{1+band as usize},b.page,i+1,if far{b.width.div_ceil(128)}else{b.width},b.len)
+    let inverse=self.native_cylinders&&self.compute.len()>16;
+    (if far{15}else if inverse{16}else if self.fused{13}else{1+band as usize},b.page,i+1,if far{b.width.div_ceil(128)}else{b.width},b.len)
    }).collect();
    if !commands.is_empty(){
     if hierarchy{let c:Vec<_>=commands.iter().map(|&(_,p,s,_,y)|(12,p,s,y.div_ceil(64),1)).collect();stage(encoder,"igor_cull_jobs",&c);}
