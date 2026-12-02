@@ -64,6 +64,26 @@ fn packed_frame(e: Vec3, n: Vec3) -> [u32; 2] {
     [x | y << 16, z | w << 16]
 }
 
+fn unpack_frame(x:u32,y:u32)->Quat {
+    let unpack=|w:u32| [(w as u16 as i16) as f32/32767.0,((w>>16) as u16 as i16) as f32/32767.0];
+    let [a,b]=unpack(x);let [c,d]=unpack(y);
+    Quat::from_xyzw(a,b,c,d).normalize()
+}
+
+// Match the shader's interpolated center and frame, including the shortened
+// tangent of an upstream fork arm.
+fn attachment(c:&Cylinder,t:f32)->(Vec3,Quat) {
+    let a=Vec3::from_slice(&c.start);let b=Vec3::from_slice(&c.end);
+    let q0=unpack_frame(c.frames[0],c.frames[1]);
+    let mut q1=unpack_frame(c.frames[2],c.frames[3]);
+    if q0.dot(q1)<0.0 {q1=-q1;}
+    let l=a.distance(b);let s=t*t;let z=s*t;
+    let da=q0*Vec3::Z*(l*c.curve[2]);let db=q1*Vec3::Z*l;
+    let center=a*(2.0*z-3.0*s+1.0)+da*(z-2.0*s+t)+b*(-2.0*z+3.0*s)+db*(z-s);
+    let q=(q0+(q1-q0)*(s*(3.0-2.0*t))).normalize();
+    (center,q)
+}
+
 // Shape-preserving radius derivative, shared by adjacent spline spans.
 fn radius_slope(a: f32, b: f32, la: f32, lb: f32) -> f32 {
     if a * b <= 0.0 { return 0.0; }
@@ -129,10 +149,12 @@ impl Asset {
     pub fn load(directory: &Path) -> Result<Self> {
         let smooth = std::env::var("IGOR_DNA_SMOOTH_TUBES")
             .map_or_else(|_| std::env::var("IGOR_DNA_NATIVE").as_deref()==Ok("1"), |v| v!="0");
-        Self::load_impl(directory, smooth)
+        let forks=smooth && std::env::var("IGOR_DNA_NATIVE").as_deref()==Ok("1")
+            && std::env::var("IGOR_DNA_FORKS").as_deref()!=Ok("0");
+        Self::load_impl(directory, smooth, forks)
     }
 
-    fn load_impl(directory: &Path, smooth: bool) -> Result<Self> {
+    fn load_impl(directory: &Path, smooth: bool, forks: bool) -> Result<Self> {
         let data = std::fs::read(directory.join("tree.bin"))?;
         let uv_data = std::fs::read(directory.join("tree.uv.bin"))?;
         let segment_data = records(&data, b"PTRE", 40)?;
@@ -204,7 +226,7 @@ impl Asset {
             vec![[0.0;2];segments.len()]
         };
 
-        let mut cylinders = Vec::new();
+        let mut cylinders: Vec<Cylinder> = Vec::new();
         let mut ends = Vec::new();
         let mut overlap_balls = Vec::new();
         for (i, (s, uv)) in segments.iter().zip(uv_records.chunks_exact(20)).enumerate() {
@@ -227,14 +249,57 @@ impl Asset {
                 transport(ends[s.parent as usize], normals[s.parent as usize][1], n0)
             };
             let e1 = transport(e0, n0, n1);
-            let [x, y] = packed_frame(e0, n0);
+            let [mut x, mut y] = packed_frame(e0, n0);
             let [z, w] = packed_frame(e1, n1);
             let axial_uv: [f32; 4] = std::array::from_fn(|j| float(uv, j));
             let repeats = integer(uv, 4);
             if axial_uv.iter().any(|v| !v.is_finite()) || (repeats as i32).unsigned_abs() > 64 {
                 return Err(failure(format!("invalid UV record {i}")));
             }
-            let curve = [slopes[i][0], slopes[i][1], 1.0, 0.0];
+            let mut curve = [slopes[i][0], slopes[i][1], 1.0, 0.0];
+            let mut start=s.start;
+            let mut start_normal=n0;
+            let mut fork_parent=u32::MAX;
+            let mut fork_t=0.0;
+            let mut radii=s.radius;
+            if forks && s.parent!=ROOT && !continuation {
+                let p=s.parent as usize;
+                let axis=segments[p].end-segments[p].start;
+                let t=((s.start-segments[p].start).dot(axis)/axis.length_squared()).clamp(0.0,1.0);
+                let (center,frame)=attachment(&cylinders[p],t);
+                let span=center.distance(s.end);
+                if span>1e-5 && span>lengths[i]*0.1 {
+                    let forward=frame*Vec3::Z;
+                    // Downward roots inherit the same ring plane but take
+                    // the opposite tangent, avoiding a forced U-turn.
+                    start_normal=if forward.dot(s.end-center)>=0.0 {forward} else {-forward};
+                    [x,y]=packed_frame(frame*Vec3::X,start_normal);
+                    start=center;
+                    curve[2]=0.35;
+                    // Radius at the exact same parameter of the modified parent.
+                    let parent=&cylinders[p];
+                    radii[0]=hermite_radius([parent.start[3],parent.end[3]],
+                        [parent.curve[0],parent.curve[1]],
+                        Vec3::from_slice(&parent.start).distance(Vec3::from_slice(&parent.end)),t);
+                    // The preceding taper pass uses the same parameter and
+                    // radius profile; do not change the shared terminal knot.
+                    if radii[0]+1e-6<radii[1] {
+                        start=s.start;start_normal=n0;[x,y]=packed_frame(e0,n0);
+                        radii=s.radius;curve[2]=1.0;
+                    } else {
+                        radii[0]=radii[0].max(radii[1]);
+                        // Keep the new first span monotone while retaining
+                        // the shared derivative at its far end where possible.
+                        let sec=(radii[1]-radii[0])/span;
+                        curve[0]=curve[0].clamp(3.0*sec,0.0);
+                        curve[1]=curve[1].clamp(3.0*sec,0.0);
+                        fork_parent=p as u32;fork_t=t;
+                        let k=0.18*radii[0];
+                        curve[3]=k;
+                        cylinders[p].curve[3]=cylinders[p].curve[3].max(k);
+                    }
+                }
+            }
             // Only a genuinely exposed root or a terminal tip gets a disk.
             // Side attachments are open and start at the local parent radius.
             let start_cap = if smooth { s.parent == ROOT } else { !continuation };
@@ -243,23 +308,26 @@ impl Asset {
             if smooth {
                 // Bezier control hull of the centerline, expanded by the
                 // largest ring. Used also by the demo's shared tree bounds.
-                let a = s.start + n0 * (lengths[i]/3.0);
-                let b = s.end - n1 * (lengths[i]/3.0);
-                let r = s.radius[0].max(s.radius[1]);
-                low=low.min(s.start.min(s.end).min(a).min(b)-Vec3::splat(r));
-                high=high.max(s.start.max(s.end).max(a).max(b)+Vec3::splat(r));
+                let l=start.distance(s.end);
+                let a = start + start_normal * (l*curve[2]/3.0);
+                let b = s.end - n1 * (l/3.0);
+                let r = radii[0].max(radii[1])+curve[3];
+                low=low.min(start.min(s.end).min(a).min(b)-Vec3::splat(r));
+                high=high.max(start.max(s.end).max(a).max(b)+Vec3::splat(r));
             }
             cylinders.push(Cylinder {
-                start: s.start.extend(s.radius[0]).to_array(),
-                end: s.end.extend(s.radius[1]).to_array(),
+                start: start.extend(radii[0]).to_array(),
+                end: s.end.extend(radii[1]).to_array(),
                 frames: [x, y, z, w],
                 uv: axial_uv,
                 options: [repeats, caps, if smooth {2} else {0}, s.material],
                 curve,
+                fork_parent,
+                fork_t,
             });
             ends.push(e1);
 
-            if s.parent != ROOT && !continuation {
+            if !forks && s.parent != ROOT && !continuation {
                 let p = s.parent as usize;
                 let parent = &segments[p];
                 let parent_continuation =
@@ -287,6 +355,8 @@ impl Asset {
                         ],
                         options: [repeats, 0, 1, s.material],
                         curve: [0.0,0.0,1.0,0.0],
+                        fork_parent:u32::MAX,
+                        fork_t:0.0,
                     });
                 }
             }
@@ -303,7 +373,22 @@ impl Asset {
             }
         };
         ranks.sort_by(|&a, &b| score(b).total_cmp(&score(a)));
-        let mut ranked: Vec<_> = ranks.into_iter().map(|i| cylinders[i]).collect();
+        // Fork references are authored segment indices. Keep that ordering
+        // in native mode, where prefix LODs are not used.
+        let mut ranked:Vec<_> = if forks {cylinders} else {
+            ranks.into_iter().map(|i|cylinders[i]).collect()
+        };
+        if forks {
+            // Include late-added parent blend margins in asset bounds.
+            for c in &ranked {
+                let a=Vec3::from_slice(&c.start);let b=Vec3::from_slice(&c.end);
+                let l=a.distance(b);let r=c.start[3].max(c.end[3])+c.curve[3];
+                let p=a+unpack_frame(c.frames[0],c.frames[1])*Vec3::Z*(l*c.curve[2]/3.0);
+                let q=b-unpack_frame(c.frames[2],c.frames[3])*Vec3::Z*(l/3.0);
+                low=low.min(a.min(b).min(p).min(q)-Vec3::splat(r));
+                high=high.max(a.max(b).max(p).max(q)+Vec3::splat(r));
+            }
+        }
         ranked.extend(overlap_balls);
         Ok(Self {
             cylinders: ranked,
@@ -345,7 +430,7 @@ mod tests {
     #[test]
     fn loads_baked_oak_and_prepares_its_joint() {
         let asset = Asset::load_impl(
-            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/parametric-trees/hero-oak"), false,
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/parametric-trees/hero-oak"), false, false,
         )
         .unwrap();
         assert_eq!(asset.file_bytes, 79_584);
@@ -357,7 +442,7 @@ mod tests {
     #[test]
     fn smooth_oak_has_no_side_root_caps_and_finite_curves() {
         let asset = Asset::load_impl(
-            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/parametric-trees/hero-oak"), true,
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/parametric-trees/hero-oak"), true, false,
         ).unwrap();
         let tubes: Vec<_> = asset.cylinders.iter().filter(|s|s.options[2]==2).collect();
         assert_eq!(tubes.len(),1326);
@@ -403,6 +488,28 @@ mod tests {
         let parent_r=hermite_radius(segments[2].radius,slopes[2],1.0,0.5);
         assert!((segments[4].radius[0]-parent_r).abs()<1e-6);
         assert!(segments.iter().all(|s|s.radius[0]>=s.radius[1]));
+    }
+
+    #[test]
+    fn fork_arms_inherit_parent_center_and_ring_plane() {
+        let asset=Asset::load_impl(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/parametric-trees/hero-oak"),true,true
+        ).unwrap();
+        let mut count=0;
+        for (i,c) in asset.cylinders.iter().enumerate() {
+            if c.fork_parent==u32::MAX {continue;}
+            count+=1;
+            assert!((c.fork_parent as usize)<i);
+            let p=&asset.cylinders[c.fork_parent as usize];
+            let (center,q)=attachment(p,c.fork_t);
+            assert!(center.distance(Vec3::from_slice(&c.start))<1e-5);
+            let q0=unpack_frame(c.frames[0],c.frames[1]);
+            assert!((q*Vec3::Z).dot(q0*Vec3::Z).abs()>0.999);
+            assert!(c.start[3]>=c.end[3]);
+            assert!(c.curve[3]>0.0);
+            assert_eq!(c.options[1]&1,0);
+        }
+        assert!(count>300);
     }
 
     #[test]

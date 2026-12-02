@@ -108,3 +108,24 @@ Curved surface culling uses conservative cubic control hulls. The additional
 geometry data is four floats per analytic domain in a shared descriptor tail,
 independent of sampling density. Old benchmark results do not describe the
 new geometry. No performance measurements were run for this change.
+
+### Native fork joints (experimental)
+
+With native smooth tubes, `IGOR_DNA_FORKS=1` is the default.
+Set `IGOR_DNA_FORKS=0` to restore the previous monotone tubes.
+Each side arm inherits the parent's evaluated center and ring plane at the
+attachment, then bends toward its authored endpoint with a shorter start
+tangent. Radius starts at the parent's radius and does not increase.
+The native source adds a compact bidirectional span adjacency table and
+uses a local implicit smooth-min junction envelope: exposed analytic
+samples are displaced toward the shared rounded boundary and interior
+samples are rejected. There are no extra geometry draws, triangles,
+intermediate point buffers or changes to the common single-pixel rasterizer.
+Authored UVs are retained per source arm; a seam can remain where UVs meet.
+
+This is an approximate fork patch, not an exact watertight Boolean union:
+ring-plane distance uses a short clamped solve, projection uses local
+tangent-plane distances, and the influence is limited to the connected
+parent and first child span. Very sharp or crowded forks and attachment
+near a span boundary can still have holes or creases. The extra computation
+is limited to spans with nearby fork links, but has not been timed.

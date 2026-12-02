@@ -26,13 +26,13 @@ fn cylinder_frame(d: u32) -> vec4<f32> {
 // Transported frames and shared knot derivatives preserve continuity.
 struct TubeCurve {
     a:vec4<f32>, b:vec4<f32>, q0:vec4<f32>, q1:vec4<f32>,
-    slope:vec2<f32>, span:f32,
+    slope:vec2<f32>, tangent_scale:f32, margin:f32, span:f32,
 }
 fn tube_curve(d:u32)->TubeCurve{
  let a=cylinder_end(d);let b=cylinder_end(d+4u);
  let at=palette[255u]+((d-256u)/24u)*4u;
  let ext=bitcast<vec4<f32>>(vec4<u32>(palette[at],palette[at+1u],palette[at+2u],palette[at+3u]));
- return TubeCurve(a,b,cylinder_frame(d+8u),cylinder_frame(d+10u),ext.xy,length(b.xyz-a.xyz));
+ return TubeCurve(a,b,cylinder_frame(d+8u),cylinder_frame(d+10u),ext.xy,ext.z,ext.w,length(b.xyz-a.xyz));
 }
 struct Cubic { a:vec3<f32>, b:vec3<f32>, da:vec3<f32>, db:vec3<f32> }
 fn cubic_value(c:Cubic,t:f32)->vec3<f32>{
@@ -44,7 +44,7 @@ fn cubic_derivative(c:Cubic,t:f32)->vec3<f32>{
  return (6.0*s-6.0*t)*(c.a-c.b)+(3.0*s-4.0*t+1.0)*c.da+(3.0*s-2.0*t)*c.db;
 }
 fn tube_center(c:TubeCurve)->Cubic{
- return Cubic(c.a.xyz,c.b.xyz,rotate_point(vec3<f32>(0.0,0.0,c.span),c.q0),
+ return Cubic(c.a.xyz,c.b.xyz,rotate_point(vec3<f32>(0.0,0.0,c.span*c.tangent_scale),c.q0),
                     rotate_point(vec3<f32>(0.0,0.0,c.span),c.q1));
 }
 // Radius and its derivative in the span parameter. A monotone scalar
@@ -76,6 +76,97 @@ fn cubic_bounds(c:Cubic,t0:f32,t1:f32)->mat2x3<f32>{
 fn tube_radius_bound(c:TubeCurve)->f32{
  return max(c.a.w,c.b.w);
 }
+// Local implicit fork field. Solve the other tube's ring-plane equation,
+// then use its tapered circular cross section as a signed-distance proxy.
+// End planes limit the field to the span; they are not rendered as geometry.
+struct ForkDistance { value:f32, normal:vec3<f32>, t:f32, cap:bool }
+fn fork_distance(c:TubeCurve,pos:vec3<f32>,seed:f32)->ForkDistance{
+ let curve=tube_center(c);
+ // Chord projection supplies a second seed for long, almost straight spans.
+ let chord=c.b.xyz-c.a.xyz;
+ let guess=clamp(dot(pos-c.a.xyz,chord)/max(dot(chord,chord),1e-12),0.0,1.0);
+ var t=mix(seed,guess,0.75);
+ for(var i=0u;i<3u;i++){
+  let frame=tube_frame(c,t);
+  let axis=rotate_point(vec3<f32>(0.0,0.0,1.0),frame.q);
+  let delta=pos-cubic_value(curve,t);
+  let h=dot(delta,axis);
+  let dh=dot(delta,cross(frame.omega,axis))-dot(cubic_derivative(curve,t),axis);
+  if abs(dh)>1e-7 {t=clamp(t-clamp(h/dh,-0.35,0.35),0.0,1.0);}
+ }
+ let frame=tube_frame(c,t);
+ let axis=rotate_point(vec3<f32>(0.0,0.0,1.0),frame.q);
+ let delta=pos-cubic_value(curve,t);
+ let h=dot(delta,axis);
+ let radial=delta-axis*h;
+ let length_r=length(radial);
+ let r=tube_radius(c,t);
+ var n=rotate_point(vec3<f32>(1.0,0.0,0.0),frame.q);
+ if length_r>1e-7 {n=radial/length_r;}
+ let dt=cubic_derivative(curve,t)+r.y*n+r.x*cross(frame.omega,n);
+ let side_normal=cross(cross(axis,n),dt);
+ if dot(side_normal,side_normal)>1e-12 {n=normalize(side_normal);}
+ let side=length_r-r.x;
+ if t<0.00001 && -h>side {return ForkDistance(-h,-axis,t,true);}
+ if t>0.99999 && h>side {return ForkDistance(h,axis,t,true);}
+ return ForkDistance(side,n,t,false);
+}
+struct ForkSurface { pos:vec3<f32>, normal:vec3<f32>, valid:bool }
+// Project the two exposed source patches onto the same local smooth-min
+// envelope. Interior source samples are discarded. The short Newton solve
+// uses tangent-plane distances: no ray marching, triangles or point buffer.
+fn fork_surface(d:u32,own:TubeCurve,t:f32,pos:vec3<f32>,normal:vec3<f32>)->ForkSurface{
+ let table=palette[254u];
+ if table==0u || own.margin<=0.0 {return ForkSurface(pos,normal,true);}
+ let row=table+2u*((d-256u)/24u);
+ let first=palette[row];let count_links=palette[row+1u];
+ var x=pos;var n=normal;
+ for(var j=0u;j<count_links;j++){
+  let at=first+8u*j;
+  let k0=bitcast<f32>(palette[at+3u]);
+  let center=bitcast<vec3<f32>>(vec3<u32>(palette[at+4u],palette[at+5u],palette[at+6u]));
+  let reach=bitcast<f32>(palette[at+7u]);
+  let delta=x-center;
+  if dot(delta,delta)>reach*reach {continue;}
+  let other=tube_curve(palette[at]);
+  let hit=fork_distance(other,x,bitcast<f32>(palette[at+1u]));
+  let child_t=select(hit.t,t,palette[at+2u]==1u);
+  let child_span=select(other.span,own.span,palette[at+2u]==1u);
+  // No bulge at the shared ring. Fade the rounded envelope in as the
+  // arm departs and out at a span boundary; retain ordinary union clipping.
+  let child_dist=child_t*child_span;
+  let k=k0*smoothstep(0.0,2.0*k0,child_dist)*
+       smoothstep(0.0,2.0*k0,(1.0-child_t)*child_span);
+  if hit.value < -max(k*0.12,0.000001) {
+   return ForkSurface(x,n,false);
+  }
+  if hit.cap || k<1e-7 || hit.value>=k {continue;}
+  let source=x;
+  let source_n=n;
+  // Both source patches evaluate the same polynomial smooth union of
+  // their local tangent planes; discard deep overlap instead of making
+  // a hidden wall. Limit the displacement to the declared bound.
+  var shift=vec3<f32>(0.0);
+  for(var it=0u;it<2u;it++){
+   let a=dot(shift,source_n);
+   let b=hit.value+dot(shift,hit.normal);
+   let h=clamp(0.5+0.5*(b-a)/k,0.0,1.0);
+   let field=mix(b,a,h)-k*h*(1.0-h);
+   let grad=mix(hit.normal,source_n,h);
+   let g2=dot(grad,grad);
+   if g2<0.04 {break;}
+   shift-=grad*(field/g2);
+   let l=length(shift);
+   if l>k {shift*=k/l;}
+   n=normalize(grad);
+  }
+  x=source+shift;
+ }
+ // Multiple adjacent forks must still respect the expanded domain bound.
+ let move=x-pos;let l=length(move);
+ if l>own.margin{x=pos+move*(own.margin/l);}
+ return ForkSurface(x,n,true);
+}
 fn cylinder_sample(d: u32, id: u32, check_mask: bool) -> LocalSample {
     let t = f32((id*0xc13fa9a9u+palette[d+21u]) >> 8u) / 16777216.0;
     let f = f32((id*0x91e10da5u+palette[d+22u]) >> 8u) / 16777216.0;
@@ -94,6 +185,7 @@ fn cylinder_at(d:u32, axial:f32, f:f32, check_mask:bool, area_sampling:bool)->Lo
     let cross_section = vec3(-ring.y, ring.x, 0.);
     var pos: vec3<f32>;
     var normal: vec3<f32>;
+    var surface_valid=true;
     if kind == 3u {
         if !area_sampling { t = 0.5 + 0.5*sin((t-0.5)*3.14159265359); }
         let z_axis = t * 2.0 - 1.0;
@@ -118,6 +210,10 @@ fn cylinder_at(d:u32, axial:f32, f:f32, check_mask:bool, area_sampling:bool)->Lo
         let n=cross(angular,dt);
         normal=radial;
         if dot(n,n)>1e-14{normal=normalize(n);}
+        if NATIVE_CYLINDERS && c.margin>0.0 {
+            let joined=fork_surface(d,c,t,pos,normal);
+            pos=joined.pos;normal=joined.normal;surface_valid=joined.valid;
+        }
     } else {
         let dr = b.w - a.w;
         // Sample equal lateral area along a linearly tapered radius.
@@ -138,8 +234,8 @@ fn cylinder_at(d:u32, axial:f32, f:f32, check_mask:bool, area_sampling:bool)->Lo
     }
     let params = vec2(t, f);
     let owner = d | (oct_encode(normal) << 16u);
-    var valid = true;
-    if check_mask { valid = mask_coverage(owner, params); }
+    var valid = surface_valid;
+    if check_mask { valid = valid && mask_coverage(owner, params); }
     return LocalSample(pos, 0u, vec3(0.), valid, owner, params);
 }
 
@@ -194,7 +290,7 @@ fn native_patch_bounds(b:Block,uv0:vec2<f32>,uv1:vec2<f32>)->Block{
    lo=max(lo,center_bound[0]+min(u*r0,u*r1)-vec3<f32>(reach));
    hi=min(hi,center_bound[1]+max(u*r0,u*r1)+vec3<f32>(reach));
   }
-  return Block(lo-vec3<f32>(0.0001),d,hi+vec3<f32>(0.0001),1u);
+  return Block(lo-vec3<f32>(c.margin+0.0001),d,hi+vec3<f32>(c.margin+0.0001),1u);
  }
  if kind!=0u{return b;}
  let a=cylinder_end(d);let c=cylinder_end(d+4u);

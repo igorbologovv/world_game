@@ -22,8 +22,11 @@ pub struct PointCylinder {
     pub uv: [f32; 4],
     /// Signed U repeats, cap mask, surface kind (0 linear, 1 sphere, 2 spline), material ID.
     pub options: [u32; 4],
-    /// Radius derivatives per unit length at both knots, followed by two reserved floats.
+    /// Radius derivatives per unit length, start tangent factor, junction margin.
     pub curve: [f32; 4],
+    /// Parent span index in the supplied slice, or u32::MAX for non-fork spans.
+    pub fork_parent:u32,
+    pub fork_t:f32,
 }
 
 const PALETTE: usize = 256;
@@ -88,7 +91,8 @@ pub(crate) fn source(
     let mut recipes = vec![0; PALETTE];
     let mut domains = Vec::new();
     let mut curves = Vec::<[f32;4]>::new();
-    for cylinder in cylinders {
+    let mut addresses=vec![None; cylinders.len()];
+    for (ci,cylinder) in cylinders.iter().enumerate() {
         let a = (Vec3::from_slice(&cylinder.start) - root) * scale + origin;
         let b = (Vec3::from_slice(&cylinder.end) - root) * scale + origin;
         let r0 = cylinder.start[3] * scale;
@@ -133,7 +137,10 @@ pub(crate) fn source(
             );
             // Word 20 is baked light in PROC4. In a cylindrical sample it is derived from the tagged normal.
             recipes.extend([0, sample_hash(offset), sample_hash(offset ^ 0x87654321), 0]);
-            curves.push(cylinder.curve);
+            let mut curve=cylinder.curve;
+            curve[3]*=scale;
+            curves.push(curve);
+            if kind==4 {addresses[ci]=Some(offset);}
             domains.push(Domain {
                 offset,
                 area: f64::from(area),
@@ -160,9 +167,9 @@ pub(crate) fn source(
                     glam::Quat::from_xyzw(qx,qy,qz,qw).normalize()*Vec3::Z
                 };
                 let l=a.distance(b);
-                let c0=a+axis(0)*(l/3.0);
+                let c0=a+axis(0)*(l*cylinder.curve[2]/3.0);
                 let c1=b-axis(2)*(l/3.0);
-                let r=r0.max(r1)+0.0001;
+                let r=r0.max(r1)+cylinder.curve[3]*scale+0.0001;
                 (a.min(b).min(c0).min(c1)-Vec3::splat(r),
                  a.max(b).max(c0).max(c1)+Vec3::splat(r))
             } else { ((a-r0).min(b-r1),(a+r0).max(b+r1)) };
@@ -185,6 +192,40 @@ pub(crate) fn source(
     if cylinders.iter().any(|c|c.options[2]==2) {
         recipes[255]=recipes.len() as u32;
         recipes.extend(curves.into_iter().flatten().map(f32::to_bits));
+        // A compact per-domain adjacency table. Each link stores the other
+        // descriptor, the attachment parameters, blend width and local
+        // influence sphere. No per-point junction data is allocated.
+        let mut links=vec![Vec::<[u32;8]>::new();domains.len()];
+        for (i,c) in cylinders.iter().enumerate() {
+            if c.fork_parent==u32::MAX {continue;}
+            let p=c.fork_parent as usize;
+            if p>=i || !c.fork_t.is_finite() || !(0.0..=1.0).contains(&c.fork_t) {
+                return Err("invalid DNA fork link".into());
+            }
+            let (Some(a),Some(b))=(addresses[p],addresses[i]) else {continue;};
+            let center=(Vec3::from_slice(&c.start)-root)*scale+origin;
+            let r=c.start[3]*scale;
+            let k=0.18*r;
+            if k<=1e-7 {continue;}
+            let span=Vec3::from_slice(&c.start).distance(Vec3::from_slice(&c.end))*scale;
+            let reach=(span+r*3.0).max(4.0*r);
+            let record=|other:u32,seed:f32,role:u32| [
+                other,seed.to_bits(),role,k.to_bits(),center.x.to_bits(),
+                center.y.to_bits(),center.z.to_bits(),reach.to_bits()
+            ];
+            links[((a as usize)-PALETTE)/WORDS].push(record(b,0.0,0));
+            links[((b as usize)-PALETTE)/WORDS].push(record(a,c.fork_t,1));
+        }
+        if links.iter().any(|l|!l.is_empty()) {
+            let at=recipes.len();
+            recipes[254]=at as u32;
+            recipes.resize(at+2*links.len(),0);
+            for (i,list) in links.into_iter().enumerate() {
+                recipes[at+2*i]=recipes.len() as u32;
+                recipes[at+2*i+1]=list.len() as u32;
+                recipes.extend(list.into_iter().flatten());
+            }
+        }
     }
     let area: f64 = domains.iter().map(|d| d.area).sum();
     if area <= 0.0 || count == 0 {
