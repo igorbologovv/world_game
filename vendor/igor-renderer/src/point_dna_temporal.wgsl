@@ -54,7 +54,9 @@ fn reproject(@builtin(global_invocation_id) id:vec3<u32>){
   let seed=at^(p.size.z*0x9e3779b9u);
   let noise=vec2<f32>(temporal_noise(seed),temporal_noise(seed^0x85ebca6bu));
   // Quantize relative to bin centers; allow carry across pixel edges.
-  let q=vec2<i32>(floor(xy*64.0-0.5+noise));
+  // Deterministic nearest-bin rounding in masked mode. The former
+  // stochastic mode remains available for comparison.
+  let q=vec2<i32>(floor(xy*64.0-0.5+select(noise,vec2<f32>(0.5),NATIVE_MASKED_REPAIR)));
   if any(q<vec2<i32>(0))||any(q>=vec2<i32>(p.size.xy)*64){return;}
   let dst=vec2<u32>(q/64);
   let subxy=vec2<u32>(q%64);

@@ -36,8 +36,29 @@ fn compact_ambient(q:vec2<i32>,z:f32)->f32{
  }
  return 1.0-0.50*occ/8.0;
 }
+// Presentation only: bridge a one-pixel crack if opposite samples
+// agree on depth and normal. Never feed an interpolated pixel back
+// into the next history or use it for the repair/occlusion mask.
+fn compact_gap_key(q:vec2<i32>)->u64{
+ let original=compact_key(q);
+ if original!=u64(0u)||p.flags.w!=1u{return original;}
+ let directions=array<vec2<i32>,4>(vec2<i32>(1,0),vec2<i32>(0,1),vec2<i32>(1,1),vec2<i32>(1,-1));
+ var best=u64(0u);var error=1e20;
+ for(var i=0u;i<4u;i++){
+  let a=compact_key(q-directions[i]);let b=compact_key(q+directions[i]);
+  if a==u64(0u)||b==u64(0u){continue;}
+  let za=compact_depth(a);let zb=compact_depth(b);
+  let dz=abs(za-zb);
+  if dz>max(0.0005,min(za,zb)*0.012)||dz>=error{continue;}
+  let na=compact_oct(compact_normal(u32(a)));
+  let nb=compact_oct(compact_normal(u32(b)));
+  if dot(na,nb)<0.80{continue;}
+  best=select(b,a,za<=zb);error=dz;
+ }
+ return best;
+}
 fn compact_pixel(q:vec2<i32>)->CompactPixel{
- let key=compact_key(q);
+ let key=compact_gap_key(q);
  if key==u64(0u){return CompactPixel(vec4<f32>(0.0),0.0);}
  let z=compact_depth(key);
  let data=u32(key);

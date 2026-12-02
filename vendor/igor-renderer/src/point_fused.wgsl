@@ -46,6 +46,38 @@ fn winner_depth_rank(depth:u32)->u32{
 fn winner_previous_rank(key:u64)->u32{
  return select(u32(key>>32u),u32(key>>32u)&0xffffff00u,NATIVE_SUBPIXEL);
 }
+// In moving repair frames each fine word is a 4x4 dirty bitmask.
+// Coarse words carry conservative maximum depth only for clean tiles.
+fn repair_mask_on()->bool{return NATIVE_COMPACT&&p.flags.w==1u;}
+fn repair_dirty(q:vec2<u32>)->bool{
+ let tile=q/4u;
+ let bit=(q.x&3u)+4u*(q.y&3u);
+ return (atomicLoad(&pixels[fine_base()+tile.x+tile.y*fine_dims().x])&(1u<<bit))!=0u;
+}
+// A clean tile may still hide a genuinely new, closer surface. Skip
+// only if the entire conservative bound is behind valid history.
+fn repair_needed(b:Block)->bool{
+ if !repair_mask_on(){return true;}
+ let near=near_depth(b);
+ if near<=p.eye_near.w+0.001{return true;}
+ var lo=vec2<f32>(1e20);var hi=vec2<f32>(-1e20);
+ for(var k=0u;k<8u;k++){
+  let q=vec3<f32>(select(b.lo.x,b.hi.x,(k&1u)!=0u),select(b.lo.y,b.hi.y,(k&2u)!=0u),select(b.lo.z,b.hi.z,(k&4u)!=0u));
+  let z=dot(q,p.forward.xyz);
+  if z<=p.eye_near.w{return true;}
+  let xy=projected_pixel(q,z);
+  lo=min(lo,xy);hi=max(hi,xy);
+ }
+ let upper=vec2<f32>(padded()-1u);
+ let a=vec2<u32>(clamp(floor(lo-1.0),vec2<f32>(0.0),upper))/16u;
+ let e=vec2<u32>(clamp(ceil(hi+1.0),vec2<f32>(0.0),upper))/16u;
+ if (e.x-a.x+1u)*(e.y-a.y+1u)>64u{return true;}
+ let threshold=bitcast<u32>(max(p.eye_near.w,near-0.002*max(near,0.01)));
+ for(var y=a.y;y<=e.y;y++){for(var x=a.x;x<=e.x;x++){
+  if atomicLoad(&pixels[coarse_base()+x+y*coarse_dims().x])>=threshold{return true;}
+ }}
+ return false;
+}
 struct FusedProjection { at:u32, depth:u32, previous:u64, valid:bool, fraction:vec2<f32> }
 fn fused_project(pos:vec3<f32>,word:u32,job:Job)->FusedProjection{
  let relative=deform_wind(world_point(pos,job),word,job);
@@ -58,7 +90,16 @@ fn fused_project(pos:vec3<f32>,word:u32,job:Job)->FusedProjection{
  let at=index(vec2<u32>(xy));
  let depth=bitcast<u32>(z);
  let previous=atomicLoad(&fused_keys[at]);
- return FusedProjection(at,depth,previous,winner_previous_rank(previous)<=winner_depth_rank(depth),fract(xy));
+ var accept=winner_previous_rank(previous)<=winner_depth_rank(depth);
+ if repair_mask_on()&&previous!=u64(0u)&&accept{
+  // Preserve coherent history against nearly equal fresh samples.
+  // Never block a substantially nearer surface (new occlusion).
+  let old_z=bitcast<f32>(winner_depth_bits(previous));
+  let dirty=repair_dirty(vec2<u32>(xy));
+  let tolerance=select(0.0015,0.00035,dirty);
+  accept=z<old_z-max(0.00005,old_z*tolerance);
+ }
+ return FusedProjection(at,depth,previous,accept,fract(xy));
 }
 fn fused_sample(s:LocalSample,job:Job){
  if !s.valid{return;}
@@ -336,7 +377,7 @@ fn fused_inverse_paint(@builtin(workgroup_id) g:vec3<u32>,@builtin(local_invocat
  }
 }
 fn native_domain_visible(b:Block,job:Job)->bool{
- if !visible(b){return false;}
+ if !visible(b)||!repair_needed(b){return false;}
  if hierarchy_on()&&atomicLoad(&pixels[marks_base()+job._pad1])==0u{return false;}
  if p.up.w>0.5&&p.flags.y!=0u&&covered(b){return false;}
  return true;
@@ -363,6 +404,7 @@ fn native_grid_address(job:Job,i:u32)->u32{
 var<workgroup> native_demand_sites:atomic<u32>;
 var<workgroup> native_demand_patches:atomic<u32>;
 fn native_measure_patch(b:Block,job:Job,uv0:vec2<f32>,uv1:vec2<f32>)->vec2<u32>{
+ if repair_mask_on()&&!repair_needed(native_swept(native_patch_bounds(b,uv0,uv1),job)){return vec2<u32>(0u);}
  let grid=native_camera_grid(b,job,uv0,uv1,false);
  let n=grid.x*grid.y;
  if n!=0u{
@@ -572,7 +614,7 @@ fn native_near_paint(g:vec3<u32>,lane:u32,job:Job){
       if p.up.w>0.5&&p.flags.y!=0u&&all(requested>vec2<u32>(0u)){
        if covered(native_swept(native_patch_bounds(local_block,uv0,uv1),job)){requested=vec2<u32>(0u);}
       }
-     }else{requested=native_camera_grid(local_block,job,uv0,uv1,true);}
+     }else if !repair_mask_on()||repair_needed(native_swept(native_patch_bounds(local_block,uv0,uv1),job)){requested=native_camera_grid(local_block,job,uv0,uv1,true);}
      native_grid=native_reserve_grid(requested);
     }
    }
@@ -699,4 +741,47 @@ fn compact_hiz_fine(@builtin(global_invocation_id) id:vec3<u32>){
   if all(q<padded()){d=max(d,winner_depth_bits(atomicLoad(&fused_keys[index(q)])));}
  }}
  atomicStore(&pixels[fine_base()+id.x+id.y*fine_dims().x],d);
+}
+
+// One workgroup per 16x16 tile; each lane classifies a 4x4 cell.
+// Unknown background is deliberately not certified empty. Partial cells
+// and depth discontinuities stay dirty; complete stable cells retain
+// their previous winners. The coarse maximum enables conservative
+// culling before evaluating a mathematical patch.
+var<workgroup> repair_max_depth:atomic<u32>;
+@compute @workgroup_size(4,4)
+fn compact_repair_mask(@builtin(workgroup_id) g:vec3<u32>,
+ @builtin(local_invocation_id) l:vec3<u32>,@builtin(local_invocation_index) lane:u32){
+ if lane==0u{atomicStore(&repair_max_depth,0u);}
+ workgroupBarrier();
+ let tile=g.xy*4u+l.xy;
+ if all(tile<fine_dims()){
+  var mask=0u;
+  var valid=0u;
+  var min_depth=0xffffffffu;
+  var max_depth=0u;
+  for(var y=0u;y<4u;y++){for(var x=0u;x<4u;x++){
+   let q=tile*4u+vec2<u32>(x,y);
+   if all(q<padded()){
+    let key=atomicLoad(&fused_keys[index(q)]);
+    if key==u64(0u){mask|=1u<<(x+4u*y);}
+    else{
+     let z=winner_depth_bits(key);
+     min_depth=min(min_depth,z);max_depth=max(max_depth,z);valid+=1u;
+    }
+   }
+  }}
+  // Dilation within a small cell and depth-edge classification.
+  // Mark the whole cell on a mixed silhouette / depth discontinuity.
+  if valid!=0u{
+   let z0=bitcast<f32>(min_depth);let z1=bitcast<f32>(max_depth);
+   if mask!=0u||z1-z0>max(0.001,z0*0.025){mask=65535u;}
+  }
+  atomicStore(&pixels[fine_base()+tile.x+tile.y*fine_dims().x],mask);
+  atomicMax(&repair_max_depth,select(max_depth,0xffffffffu,mask!=0u));
+ }
+ workgroupBarrier();
+ if lane==0u{
+  atomicStore(&pixels[coarse_base()+g.x+g.y*coarse_dims().x],atomicLoad(&repair_max_depth));
+ }
 }

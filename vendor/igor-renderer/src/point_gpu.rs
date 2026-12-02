@@ -165,7 +165,7 @@ impl TemporalPipeline{
    entry(2,c,buffer_binding(wgpu::BufferBindingType::Uniform,false,size_of::<TemporalUniform>() as u64)),
   ]});
   let pl=d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor{label:None,bind_group_layouts:&[Some(&layout)],immediate_size:0});
-  let module=d.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("Igor DNA keyframe reprojection"),source:wgpu::ShaderSource::Wgsl((format!("const NATIVE_SUBPIXEL: bool = {};\n",temporal_subpixel())+include_str!("point_dna_temporal.wgsl")).into())});
+  let module=d.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("Igor DNA keyframe reprojection"),source:wgpu::ShaderSource::Wgsl((format!("const NATIVE_SUBPIXEL: bool = {};\nconst NATIVE_MASKED_REPAIR: bool = {};\n",temporal_subpixel(),env("IGOR_DNA_MASK_REPAIR",1u32)!=0&&env("IGOR_DNA_RECURRENT",0u32)!=0)+include_str!("point_dna_temporal.wgsl")).into())});
   let pipe=d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor{label:Some("Igor DNA keyframe reprojection"),layout:Some(&pl),module:&module,entry_point:Some("reproject"),compilation_options:Default::default(),cache:None});
   Self{layout,pipe}
  }
@@ -484,7 +484,7 @@ impl PointRenderer{
    let prefix=prefix.replace("var<storage,read_write> sun_depth:array<atomic<u32>>;","var<storage,read_write> fused_keys:array<atomic<u64>>;");
    let source=format!("{prefix}fn near_density({density}\n{}",include_str!("point_fused.wgsl"));
    let module=d.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("Igor fused depth owner"),source:wgpu::ShaderSource::Wgsl(point_shader(&source,packed_jobs,packed_segments,cylinders,native_cylinders).into())});
-   let names=if compact{&["fused_paint","fused_unpack","fused_native_far","fused_native_demand","compact_hiz_fine"][..]}else if native_cylinders&&env("IGOR_DNA_INVERSE",0u32)!=0&&env("IGOR_DNA_STRAIGHT",0u32)==1{&["fused_paint","fused_unpack","fused_native_far","fused_inverse_paint"][..]}else if native_cylinders&&env("IGOR_DNA_FAIR_BUDGET",1u32)!=0{&["fused_paint","fused_unpack","fused_native_far","fused_native_demand"][..]}else if native_cylinders{&["fused_paint","fused_unpack","fused_native_far"][..]}else{&["fused_paint","fused_unpack"][..]};
+   let names=if compact{&["fused_paint","fused_unpack","fused_native_far","fused_native_demand","compact_hiz_fine","compact_repair_mask"][..]}else if native_cylinders&&env("IGOR_DNA_INVERSE",0u32)!=0&&env("IGOR_DNA_STRAIGHT",0u32)==1{&["fused_paint","fused_unpack","fused_native_far","fused_inverse_paint"][..]}else if native_cylinders&&env("IGOR_DNA_FAIR_BUDGET",1u32)!=0{&["fused_paint","fused_unpack","fused_native_far","fused_native_demand"][..]}else if native_cylinders{&["fused_paint","fused_unpack","fused_native_far"][..]}else{&["fused_paint","fused_unpack"][..]};
    for &name in names{
     compute.push(d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor{label:Some(name),layout:Some(&pl),module:&module,entry_point:Some(name),compilation_options:Default::default(),cache:None}));
    }
@@ -1016,6 +1016,10 @@ impl PointRenderer{
   if recurrent&&(recurrent_move||recurrent_idle)&&old.is_none(){
    return Err("DNA recurrent history invalidated during frame preparation".into());
   }
+  let masked=recurrent&&env("IGOR_DNA_MASK_REPAIR",1u32)!=0;
+  // Native mode does not otherwise use flags.w (legacy shell reach).
+  // Keep the display-only gap resolve active during the settling delay.
+  if masked&&(moving.is_some()||(recurrent_idle&&old.is_some_and(|f|f.age>0))){p.flags[3]=1;}
   if moving.is_some(){
    let repair=env("IGOR_DNA_TEMPORAL_REPAIR",0.08f32).clamp(0.0,1.0);
    p.screen[3]=if repair==0.0{0.0}else{(native_budget as f32*repair).max(1.0).floor()};
@@ -1086,6 +1090,10 @@ impl PointRenderer{
   let pw=w+2*self.radius;let ph=h+2*self.radius;
   if self.compact{encoder.clear_buffer(&target.pixels,0,Some(16));}
   else{stage(encoder,"igor_clear",&[(0,0,0,pw.div_ceil(8),ph.div_ceil(8))]);}
+  if masked&&moving.is_some()&&p.screen[3]>0.0{
+   // Mask reuses the fine/coarse Hi-Z scratch; no extra allocation.
+   stage(encoder,"igor_repair_mask",&[(18,0,0,pw.div_ceil(16),ph.div_ceil(16))]);
+  }
   if fair_budget&&p.screen[3]>0.0{
    let demand:Vec<_>=batches.iter().enumerate().map(|(i,b)|
     (16,b.page,i+1,if b.band>=2{b.width.div_ceil(128)}else{b.width},b.len)).collect();
