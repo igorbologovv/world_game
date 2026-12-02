@@ -593,6 +593,186 @@ fn native_ring_walk(d:u32,c:TubeCurve,r:NativeRing,grid:vec2<u32>,row:u32,
   }
  }
 }
+// Experimental inverse projection of an actual curved tube.
+// No triangles: solve the two projected analytic surface coordinates
+// at a requested pixel center. Adjacent pixels reuse the previous root.
+struct DiffEval{
+ xy:vec2<f32>, z:f32, du:vec2<f32>, dv:vec2<f32>,
+ normal:vec3<f32>, facing:f32, valid:bool,
+}
+fn diff_cross(a:vec2<f32>,b:vec2<f32>)->f32{return a.x*b.y-a.y*b.x;}
+fn diff_eval(c:TubeCurve,d:u32,uv:vec2<f32>,job:Job)->DiffEval{
+ let poly=native_polynomial(c,d,uv.x);
+ let basis=native_basis(c,d,uv.x,true);
+ let angle=uv.y*6.28318530718;
+ let cs=vec2<f32>(cos(angle),sin(angle));
+ let radial=basis.ex*cs.x+basis.ey*cs.y;
+ let angular=basis.ey*cs.x-basis.ex*cs.y;
+ let radius=poly.value.w;
+ let pos=poly.value.xyz+radius*radial;
+ let tangent=poly.derivative.xyz+poly.derivative.w*radial+radius*(basis.dx*cs.x+basis.dy*cs.y);
+ let around=radius*6.28318530718*angular;
+ let rel=world_point(pos,job);
+ let q=native_camera_vector(rel);
+ let normal=cross(angular,tangent);
+ let n2=dot(normal,normal);
+ if q.z<=p.eye_near.w||n2<1e-14||radius<=1e-7{
+  return DiffEval(vec2<f32>(0.0),0.0,vec2<f32>(0.0),vec2<f32>(0.0),vec3<f32>(0.0),0.0,false);
+ }
+ let qu=native_camera_vector(rotate_point(tangent,job.rotation)*job.origin_scale.w);
+ let qv=native_camera_vector(rotate_point(around,job.rotation)*job.origin_scale.w);
+ let ratio=q.xy/q.z;
+ let du=(qu.xy-ratio*qu.z)/q.z;
+ let dv=(qv.xy-ratio*qv.z)/q.z;
+ let xy=p.screen.xy*0.5+p.atmosphere.zw+f32(p.flags.z)+ratio;
+ let n=normal*inverseSqrt(n2);
+ let facing=dot(rotate_point(n,job.rotation),-rel)*inverseSqrt(max(dot(rel,rel),1e-14));
+ return DiffEval(xy,q.z,du,dv,n,facing,true);
+}
+fn diff_well_conditioned(e:DiffEval,span:vec2<f32>)->bool{
+ if !e.valid{return false;}
+ let a=e.du*span.x;let b=e.dv*span.y;
+ let area=abs(diff_cross(a,b));
+ // Also reject nearly collapsed projected cells, not merely parallel axes.
+ return area>1.0&&area>0.15*length(a)*length(b)&&abs(e.facing)>0.12;
+}
+fn diff_inverse(e:DiffEval,delta:vec2<f32>)->vec2<f32>{
+ let det=diff_cross(e.du,e.dv);
+ return vec2<f32>(diff_cross(delta,e.dv),diff_cross(e.du,delta))/det;
+}
+fn diff_fallback(d:u32,job:Job,grid:vec2<u32>,first:vec2<u32>,last:vec2<u32>,uv0:vec2<f32>,uv1:vec2<f32>){
+ // Reproduce the original ring lattice over this cell, including its
+ // alternating angular phase. Never substitute a straight cylinder.
+ let c=tube_curve(d);
+ for(var a=first.x;a<last.x;a++){
+  let t=native_ring_t(a,grid.x,uv0,uv1);
+  let r=native_prepare_ring(c,d,t,job);
+  for(var b=first.y;b<last.y;b++){
+   let f=native_ring_f(b,grid.y,a,uv0,uv1);
+   native_paint_ring_site(d,c,r,f,job);
+  }
+ }
+}
+fn diff_supported(b:Block,job:Job,grid:vec2<u32>)->bool{
+ if !NATIVE_DIFFERENTIAL||palette[b.start+12u]!=4u||any(grid<vec2<u32>(8u)){return false;}
+ if any(job.wind.xy!=vec2<f32>(0.0))||job.wind.w!=0.0{return false;}
+ // Entire fork-influenced spans, cutout materials and near-plane
+ // crossings retain the existing evaluator.
+ let c=tube_curve(b.start);
+ if c.margin>0.0||near_depth(native_swept(b,job))<=p.eye_near.w+0.001{return false;}
+ let eye=native_local_eye(job);
+ if all(eye>=b.lo)&&all(eye<=b.hi){return false;}
+ return alpha_masks[1u+palette[b.start+13u]]==0xffffffffu;
+}
+fn diff_cell(d:u32,job:Job,grid:vec2<u32>,first:vec2<u32>,last:vec2<u32>,uv0:vec2<f32>,uv1:vec2<f32>,near:f32){
+ let c=tube_curve(d);
+ let a=mix(uv0,uv1,vec2<f32>(first)/vec2<f32>(grid));
+ let b=mix(uv0,uv1,vec2<f32>(last)/vec2<f32>(grid));
+ let span=b-a;
+ let center=(a+b)*0.5;
+ let seed=diff_eval(c,d,center,job);
+ let quota=(last.x-first.x)*(last.y-first.y);
+ if quota<24u||!diff_well_conditioned(seed,span){
+  diff_fallback(d,job,grid,first,last,uv0,uv1);return;
+ }
+ var lo=seed.xy;var hi=seed.xy;
+ var curvature=0.0;
+ var good=true;
+ let det=diff_cross(seed.du,seed.dv);
+ // Validate the local differential at corners and edge midpoints.
+ // This is a conservative experimental guard, not a proof of global
+ // injectivity; folded cells are left to the original point path.
+ for(var k=0u;k<8u;k++){
+  let offset=array<vec2<f32>,8>(vec2<f32>(0.0,0.0),vec2<f32>(1.0,0.0),
+    vec2<f32>(0.0,1.0),vec2<f32>(1.0,1.0),vec2<f32>(0.5,0.0),
+    vec2<f32>(0.5,1.0),vec2<f32>(0.0,0.5),vec2<f32>(1.0,0.5));
+  let uv=a+span*offset[k];
+  let e=diff_eval(c,d,uv,job);
+  if !diff_well_conditioned(e,span)||diff_cross(e.du,e.dv)*det<=0.0||e.facing*seed.facing<=0.0{
+   good=false;break;
+  }
+  let predicted=seed.xy+seed.du*(uv.x-center.x)+seed.dv*(uv.y-center.y);
+  curvature=max(curvature,length(e.xy-predicted));
+  lo=min(lo,e.xy);hi=max(hi,e.xy);
+ }
+ if !good||curvature>1.0{
+  diff_fallback(d,job,grid,first,last,uv0,uv1);return;
+ }
+ // Bounding rectangle of the projected smooth cell, with allowance
+ // for the measured nonlinear error. Only solve pixel centers within it.
+ let halo=1.0+curvature;
+ let limit=vec2<f32>(padded());
+ let lower=vec2<u32>(clamp(floor(lo-halo),vec2<f32>(0.0),limit));
+ let upper=vec2<u32>(clamp(ceil(hi+halo),vec2<f32>(0.0),limit));
+ if any(upper<=lower){return;}
+ let size=upper-lower;
+ let n=size.x*size.y;
+ // Charge candidate tests against the already reserved lattice budget.
+ // At most two corrections plus one final evaluation per candidate.
+ // This keeps the experimental path bounded even at extreme zoom.
+ if n>quota-9u||n>256u{
+  diff_fallback(d,job,grid,first,last,uv0,uv1);return;
+ }
+ let eps=vec2<f32>(0.000002);
+ let near_rank=winner_depth_rank(bitcast<u32>(max(p.eye_near.w,near-0.0001*max(near,1.0))));
+ for(var y=lower.y;y<upper.y;y++){
+  var previous_uv=center;
+  var previous=seed;
+  var have_previous=false;
+  for(var x=lower.x;x<upper.x;x++){
+   let q=vec2<u32>(x,y);
+   let pixel_center=vec2<f32>(q)+0.5;
+   // Early reject only when the entire domain is strictly behind the
+   // live winner. Works with or without the temporal dirty mask.
+   let old=atomicLoad(&fused_keys[index(q)]);
+   if winner_previous_rank(old)>near_rank{have_previous=false;continue;}
+   var uv=center+diff_inverse(seed,pixel_center-seed.xy);
+   if have_previous{
+    uv=previous_uv+diff_inverse(previous,pixel_center-previous.xy);
+   }
+   // The validated affine predictor rules out most rectangle pixels.
+   // Allow a curvature-dependent margin before rejecting a root.
+   let allowance=abs(diff_inverse(seed,vec2<f32>(halo,0.0)))+
+                 abs(diff_inverse(seed,vec2<f32>(0.0,halo)))+eps;
+   if any(uv<a-allowance)||any(uv>b+allowance){have_previous=false;continue;}
+   uv=clamp(uv,a,b);
+   var e=diff_eval(c,d,uv,job);
+   for(var it=0u;it<2u;it++){
+    if !diff_well_conditioned(e,span){break;}
+    let error=pixel_center-e.xy;
+    if dot(error,error)<=0.01{break;}
+    let correction=diff_inverse(e,error);
+    uv=clamp(uv+clamp(correction,-span*0.75,span*0.75),a-eps,b+eps);
+    // Never evaluate outside the actual domain.
+    uv=clamp(uv,vec2<f32>(0.0),vec2<f32>(1.0));
+    e=diff_eval(c,d,uv,job);
+   }
+   if !diff_well_conditioned(e,span)||e.facing*seed.facing<=0.0||
+      any(uv<a-eps)||any(uv>b+eps)||dot(e.xy-pixel_center,e.xy-pixel_center)>0.0225{
+    have_previous=false;continue;
+   }
+   // Retain the successful root even if another surface wins depth.
+   previous_uv=uv;previous=e;have_previous=true;
+   let hit=fused_project_xy(pixel_center,e.z);
+   if hit.valid{
+    let sample=LocalSample(vec3<f32>(0.0),0u,vec3<f32>(0.0),true,
+      d|(oct_encode(e.normal)<<16u),uv);
+    fused_write(sample,job,hit);
+   }
+  }
+ }
+}
+fn diff_grid(b:Block,job:Job,grid:vec2<u32>,uv0:vec2<f32>,uv1:vec2<f32>,lane:u32,width:u32){
+ // One lane owns a contiguous UV cell and follows neighboring roots
+ // along screen rows. No point list or extra global scratch.
+ let cells=(grid+vec2<u32>(11u))/12u;
+ let near=near_depth(native_swept(b,job));
+ for(var i=lane;i<cells.x*cells.y;i+=width){
+  let first=vec2<u32>(i%cells.x,i/cells.x)*12u;
+  let last=min(first+12u,grid);
+  diff_cell(b.start,job,grid,first,last,uv0,uv1,near);
+ }
+}
 var<workgroup> native_sectors:array<vec2<f32>,16>;
 fn native_paint_tube_grid(d:u32,grid:vec2<u32>,uv0:vec2<f32>,uv1:vec2<f32>,lane:u32,job:Job){
  let c=tube_curve(d);
@@ -653,7 +833,9 @@ fn native_near_paint(g:vec3<u32>,lane:u32,job:Job){
     }
    }
    let grid=workgroupUniformLoad(&native_grid);
-   if kind==4u&&NATIVE_RING_CACHE&&grid.y>=4u{
+   if diff_supported(local_block,job,grid){
+    diff_grid(local_block,job,grid,uv0,uv1,lane,128u);
+   }else if kind==4u&&NATIVE_RING_CACHE&&grid.y>=4u{
     native_paint_tube_grid(local_block.start,grid,uv0,uv1,lane,job);
    }else{
     for(var i=lane;i<grid.x*grid.y;i+=128u){
