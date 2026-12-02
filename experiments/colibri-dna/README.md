@@ -77,7 +77,7 @@ The first PROC4 run builds its recipe cache in `.igor-cache/colibri-dna-proc4`. 
 IGOR_DNA_NATIVE=1 IGOR_DNA_PIXEL_STEP=0.8 CARGO_TARGET_DIR=target/colibri-dna cargo run --release --locked --manifest-path experiments/colibri-dna/Cargo.toml
 ```
 
-Tab still switches between PROC4 and DNA. Unset the flag for the previous matched-count source experiment. Native mode stores only descriptors and one AABB/address per analytic domain, in a single compatibility binding; the legacy virtual sample-range buffer is a dummy word. There is no precomputed density pyramid. Region/tree culling and the shared fused point reduction, shading and composite are retained. The demo forces radius zero and disables coverage expansion in both sources. Near domains are split into parameter patches and culled before GPU sampling. Far domains use one lane per domain. Sampling grids are computed from projected dimensions with a configurable pixel step (smaller means denser). Shadow grids use shadow-map scale. No geometry draws or intermediate point buffers are added.
+Tab still switches between PROC4 and DNA. Unset the flag for the previous matched-count source experiment. Native mode stores only descriptors and one AABB/address per analytic domain, in a single compatibility binding; the former virtual sample-range buffer holds one spatial bound per 32 domains. There is no precomputed density pyramid. Region/tree culling and the shared fused point reduction, shading and composite are retained. The demo forces radius zero and disables coverage expansion in both sources. Near domains are split into parameter patches and culled before GPU sampling. Far domains use one lane per domain. Sampling grids are computed from projected dimensions with a configurable pixel step (smaller means denser). Shadow grids use shadow-map scale. No geometry draws or intermediate point buffers are added.
 
 The native overlay reports GPU-generated sites before per-point projection/depth rejection, and active analytic domains; it does not pretend these equal the legacy CPU selected-sample count. The old point-budget and LOD toggles do not set a native sample limit. A per-patch safety cap bounds the grid, but no global adaptive budget is implemented yet. Extreme near-plane crossings can still be undersampled; no watertight coverage is promised. The existing matched-count benchmark is intentionally disabled with the flag. This is an experimental path requiring local Vulkan/WGSL validation; the existing results above do not measure it.
 
@@ -274,5 +274,15 @@ locate the adjoining ring plane with bounded, bracketed interpolation. They
 project the smooth union of its tangent planes along their bisector, with
 the existing displacement and trim limits.
 
-The compact path builds Hi-Z between occupied depth bands. Temporal saves
-a full frame to history on its first moving reuse.
+The model groups 32 spatially adjacent domains under each 24-byte bound.
+For partially visible trees the CPU selects conservative domain ranges.
+Far workgroups test four group bounds before reading individual domains,
+then reserve the surviving sample grids together. Tiny domains can use
+exact winner depths from up to four pixels, including winners painted
+in the current band. A projected footprint bound also lets small domains
+take the existing LOD when the pixel-area cap provably cannot reduce it.
+
+The compact path builds Hi-Z between occupied depth bands. In crowded
+far views the nearer quarter can populate depth for the remaining trees.
+Temporal saves a full frame to history on its first moving reuse. Large
+repair frames build Hi-Z from reprojected winners before measuring demand.

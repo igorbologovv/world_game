@@ -327,12 +327,38 @@ pub(crate) fn source(
     })
 }
 
-// One compatibility binding, one record per analytic domain. No virtual
-// sampling ranges or density-dependent pages and no stored sample positions.
-fn native_source(domains: Vec<Domain>, recipes: Vec<u32>, area: f64) -> Source {
+// Consecutive sets of 32 domains share a conservative model-space AABB.
+pub(crate) const CLUSTER_SIZE: usize = 32;
+
+fn cluster_domains(domains: &mut [Domain], bounds: &mut Vec<u32>) {
+    let mut lo = Vec3::splat(f32::INFINITY);
+    let mut hi = Vec3::splat(f32::NEG_INFINITY);
+    for domain in domains.iter() {
+        lo = lo.min(domain.lo);
+        hi = hi.max(domain.hi);
+    }
+    if domains.len() <= CLUSTER_SIZE {
+        bounds.extend(lo.to_array().map(f32::to_bits));
+        bounds.extend(hi.to_array().map(f32::to_bits));
+        return;
+    }
+    let extent = hi-lo;
+    let axis = if extent.x >= extent.y && extent.x >= extent.z { 0 }
+               else if extent.y >= extent.z { 1 } else { 2 };
+    let mid = domains.len().div_ceil(CLUSTER_SIZE)/2 * CLUSTER_SIZE;
+    domains.select_nth_unstable_by(mid, |a,b| {
+        (a.lo[axis]+a.hi[axis]).total_cmp(&(b.lo[axis]+b.hi[axis]))
+            .then_with(|| a.offset.cmp(&b.offset))
+    });
+    let (left,right) = domains.split_at_mut(mid);
+    cluster_domains(left,bounds);
+    cluster_domains(right,bounds);
+}
+
+fn native_source(mut domains: Vec<Domain>, recipes: Vec<u32>, area: f64) -> Source {
     let count = domains.len();
     let mut page = Page::empty(0);
-    page.points.push(0); // dummy binding, never read by native sampling
+    cluster_domains(&mut domains, &mut page.points);
     page.blocks = domains.into_iter().map(|d| Block {
         lo: d.lo.to_array(), hi: d.hi.to_array(), start: d.offset, count: 1,
     }).collect();
@@ -346,6 +372,28 @@ fn native_source(domains: Vec<Domain>, recipes: Vec<u32>, area: f64) -> Source {
 mod native_tests {
     use super::*;
     #[test]
+    fn spatial_leaves_enclose_every_domain_once() {
+        for count in [1usize, 31, 32, 33, 127, 128, 129, 1731] {
+            let mut domains: Vec<_> = (0..count).map(|i| {
+                let lo = Vec3::new((i*71%113) as f32, (i%17) as f32, -(i as f32));
+                Domain { offset:i as u32, area:1.0, lo, hi:lo+Vec3::splat(1.0+(i%7) as f32) }
+            }).collect();
+            let mut words = Vec::new();
+            cluster_domains(&mut domains, &mut words);
+            assert_eq!(words.len(), 6 * count.div_ceil(CLUSTER_SIZE));
+            let mut seen = vec![false; count];
+            for (record, leaf) in words.chunks_exact(6).zip(domains.chunks(CLUSTER_SIZE)) {
+                let bounds: [f32;6] = std::array::from_fn(|i| f32::from_bits(record[i]));
+                for d in leaf {
+                    assert!(Vec3::from_slice(&bounds[..3]).cmple(d.lo).all());
+                    assert!(Vec3::from_slice(&bounds[3..]).cmpge(d.hi).all());
+                    assert!(!std::mem::replace(&mut seen[d.offset as usize], true));
+                }
+            }
+            assert!(seen.into_iter().all(|v| v));
+        }
+    }
+    #[test]
     fn native_domain_table_has_no_sample_ranges_or_lod_copies() {
         let d = Domain { offset: 256, area: 1.0, lo: Vec3::ZERO, hi: Vec3::ONE };
         let source = native_source(vec![d], vec![0; 280], 1.0);
@@ -353,7 +401,7 @@ mod native_tests {
         let (_, counts) = source.upload(|level, words, bounds, _| {
             uploads += 1;
             assert_eq!(level, 0);
-            assert_eq!(words, &[0]);
+            assert_eq!(words, &[0, 0, 0, 1f32.to_bits(), 1f32.to_bits(), 1f32.to_bits()]);
             assert_eq!(bounds.len(), 1);
             assert_eq!(bounds[0].start, 256);
             assert_eq!(bounds[0].count, 1);

@@ -60,7 +60,30 @@ struct Params{
 struct Job{
  origin_scale:[f32;4],lo:[f32;3],_pad0:u32,hi:[f32;3],n:u32,_pad1:u32,stride:u32,band:u32,pad:u32,wind:[f32;4],rotation:[f32;4],range_starts:[u32;4],range_ends:[u32;4],sector_lo:[f32;4],sector_hi:[f32;4],
 }
-struct Page{points:wgpu::Buffer,blocks:wgpu::Buffer,n:u32,model:usize,index:Option<DirectionalIndex>}
+struct Page{points:wgpu::Buffer,blocks:wgpu::Buffer,n:u32,model:usize,index:Option<DirectionalIndex>,native_leaves:Vec<(Vec3,Vec3)>}
+impl Page {
+ // For a partially visible tree select contiguous leaf ranges on the CPU.
+ // RangeSet fills gaps on overflow, so the four-range job layout stays conservative.
+ fn native_ranges(&self,t:&Candidate,planes:&[(Vec3,f32);5])->RangeSet{
+  let full=RangeSet::single(0,self.n);
+  if self.native_leaves.is_empty(){return full;}
+  let wind=Vec3::new(t.motion[0].abs()+t.motion[3],t.motion[3]*0.28,t.motion[1].abs()+t.motion[3]);
+  let center=(t.lo+t.hi)*0.5;
+  let extent=(t.hi-t.lo)*0.5+wind+Vec3::splat(0.02);
+  if planes.iter().all(|&(n,d)|center.dot(n)-extent.dot(n.abs())>=d){return full;}
+  let inv=t.rotation.conjugate();
+  let local=planes.map(|(n,d)|((inv*n)*t.scale,t.translation.dot(n)-d+(wind+Vec3::splat(0.02)).dot(n.abs())));
+  let mut ranges=RangeSet::EMPTY;
+  let width=crate::cylinder_points::CLUSTER_SIZE as u32;
+  for (i,&(center,extent)) in self.native_leaves.iter().enumerate(){
+   if local.iter().all(|&(n,d)|center.dot(n)+extent.dot(n.abs())+d>=0.0){
+    let start=i as u32*width;
+    ranges.push(start,(start+width).min(self.n));
+   }
+  }
+  ranges
+ }
+}
 struct Template{levels:Vec<Vec<usize>>,counts:Vec<usize>,spacing:f32,bounds:Bounds,sectors:Vec<spatial_lod::Sector>}
 struct Batch{page:usize,band:u32,start:u32,len:u32,width:u32,seed:bool}
 struct Candidate{model:usize,translation:Vec3,rotation:Quat,scale:f32,lo:Vec3,hi:Vec3,near:f32,motion:[f32;4],visible:bool,sector_lo:Vec3,sector_hi:Vec3}
@@ -390,7 +413,16 @@ impl PointRenderer{
      sector.bounds.merge(run.bounds);
      sector.levels[level].push(spatial_lod::Span{page,first:run.first,end:run.end,samples:run.samples});
     }
-    pages.push(Page{points:upload(d,"Igor XYZ8 palette8",bytemuck::cast_slice(pts)),blocks:upload(d,"Igor point blocks",bytemuck::cast_slice(blocks)),n:blocks.len() as u32,model:id,index});
+    if native_cylinders&&pts.len()!=6*blocks.len().div_ceil(crate::cylinder_points::CLUSTER_SIZE){
+     return Err("native DNA requires a clustered domain page".into());
+    }
+    let native_leaves=if native_cylinders&&index.is_none(){
+     bytemuck::cast_slice::<u32,[f32;6]>(pts).iter().map(|b|{
+      let lo=Vec3::from_slice(&b[..3]);let hi=Vec3::from_slice(&b[3..]);
+      ((lo+hi)*0.5,(hi-lo)*0.5)
+     }).collect()
+    }else{Vec::new()};
+    pages.push(Page{points:upload(d,"Igor XYZ8 palette8",bytemuck::cast_slice(pts)),blocks:upload(d,"Igor point blocks",bytemuck::cast_slice(blocks)),n:blocks.len() as u32,model:id,index,native_leaves});
     static_bytes+=bytes;Ok(())
     };
     if spatial&&level<spatial_lod::LEVELS{
@@ -650,6 +682,13 @@ impl PointRenderer{
   let far_bands=self.fused&&env("IGOR_FOREST_FAR_BANDS",0u32)!=0;
   let mut visible_ids:Vec<_>=candidates.iter().enumerate().filter_map(|(id,t)|t.visible.then_some(id)).collect();
   visible_ids.sort_unstable_by(|&a,&b|candidates[a].near.total_cmp(&candidates[b].near));
+  // In a crowded far band, paint the nearer quarter first so its depth can
+  // reject leaves in the remaining forest, including on a fresh keyframe.
+  let split_depth=if self.compact&&!far_bands{
+   let first=visible_ids.partition_point(|&id|candidates[id].near<48.0);
+   let count=visible_ids.len()-first;
+   (count>=32).then(||candidates[visible_ids[first+count/4]].near)
+  }else{None};
   let mut work=PointWork{index_mode:self.index_mode,workers:planner_workers(),cull_ms,sample_budget:if self.native_cylinders{native_budget}else{budget},radius:self.radius,smooth,..Default::default()};
   let mut plans=vec![None;candidates.len()];
   let mut spatial_plans:Vec<Option<Vec<(usize,RangeSet)>>>=vec![None;candidates.len()];
@@ -723,7 +762,9 @@ impl PointRenderer{
   let seed_mode=!self.native_cylinders&&(self.index_mode==3||self.adaptive);
   let shadow_index=env("IGOR_SHADOW_INDEX",1u32)!=0&&self.index_mode!=0;
   let pages=&self.pages;let templates=&self.templates;let dirs=&self.dirs;
-  let parts=parallel_chunks(&candidates,128,|offset,part|{
+  let native_planes=[(index_planes[0],0.0),(index_planes[1],0.0),(index_planes[2],0.0),
+                     (index_planes[3],0.0),(cam.forward,near_plane)];
+  let parts=parallel_chunks(&candidates,if self.native_cylinders{32}else{128},|offset,part|{
    let mut groups=BTreeMap::<(usize,u32,bool),Vec<Job>>::new();
    let mut shadows=BTreeMap::<(usize,u32,bool),Vec<Job>>::new();
    let mut work=PointWork::default();
@@ -736,7 +777,9 @@ impl PointRenderer{
    };
    if let Some((level,stride,band))=plans[id]{
     // Keep the 2-bit shader band unchanged; only the dispatch stage changes.
-    let stage_band=if far_bands&&band==3{if t.near>=1024.0{6}else if t.near>=512.0{5}else if t.near>=256.0{4}else{3}}else{band};
+    let stage_band=if far_bands&&band==3{if t.near>=1024.0{6}else if t.near>=512.0{5}else if t.near>=256.0{4}else{3}}else{
+     band+u32::from(band>=2&&split_depth.is_some_and(|depth|t.near>=depth))
+    };
     if let Some(spatial)=&spatial_plans[id]{
      let seed_dir=if seed_mode&&!dirs.is_empty(){Some(directional_index::nearest_direction(t.rotation.conjugate()*(-cam.forward),dirs))}else{None};
      for &(page,ranges) in spatial{
@@ -754,7 +797,7 @@ impl PointRenderer{
     let seed_dir=if indexed&&seed_mode{Some(directional_index::nearest_direction(t.rotation.conjugate()*(-cam.forward),dirs))}else{None};
     for &page in &m.levels[level]{
      let pg=&pages[page];work.baseline+=u64::from(pg.n);
-     let ranges=match (&pg.index,local.as_ref()){(Some(index),Some(local))=>index.select_ranges(local,dirs),_=>RangeSet::single(0,pg.n)};
+     let ranges=match (&pg.index,local.as_ref()){(Some(index),Some(local))=>index.select_ranges(local,dirs),_=>pg.native_ranges(t,&native_planes)};
      let (seed,rest)=match (&pg.index,seed_dir){(Some(index),Some(dir))=>index.split_seed(ranges,dir),_=>(RangeSet::EMPTY,ranges)};
      for (is_seed,ranges) in [(true,seed),(false,rest)]{
       let j=job(ranges,band,stride);if j.n==0{continue;}
@@ -955,6 +998,10 @@ impl PointRenderer{
   let mut uniforms=vec![0u8;if geometry{self.stride as usize*(n+1)}else{size_of::<Params>()}];
   uniforms[..size_of::<Params>()].copy_from_slice(bytemuck::bytes_of(&p));
   let has_seed=work.seed_blocks>0;
+  let fair_budget=self.native_cylinders&&self.compute.len()>16&&env("IGOR_DNA_FAIR_BUDGET",1u32)!=0;
+  // The reprojected winners are already in this camera's pixels. Only a
+  // populated repair frame can repay a screen-wide hierarchy build.
+  let repair_hiz=moving.is_some() && fair_budget && p.screen[3]>0.0 && work.scheduled>=4096;
   let first_depth_band=batches.iter().filter(|b|!b.seed).map(|b|b.band).min();
   for (i,b) in batches.iter().chain(shadow_batches.iter()).take(if geometry{n}else{0}).enumerate(){
    let mut bparams=p;
@@ -963,11 +1010,11 @@ impl PointRenderer{
    // Empty earlier bands leave Hi-Z from the previous frame. The first
    // depth stage can only read it if this frame already ran a seed pass.
    bparams.flags[1]=u32::from(!b.seed&&(has_seed||first_depth_band.is_some_and(|band|band<b.band)));
+   if repair_hiz{bparams.flags[1]|=2;}
    let offset=(i+1)*self.stride as usize;
    uniforms[offset..offset+size_of::<Params>()].copy_from_slice(bytemuck::bytes_of(&bparams));
   }
   q.write_buffer(&target.uniform,0,&uniforms);
-  let fair_budget=self.native_cylinders&&self.compute.len()>16&&env("IGOR_DNA_FAIR_BUDGET",1u32)!=0;
   // A stationary exact keyframe requires no GPU geometry work.
   if unchanged{
    encoder.clear_buffer(&target.pixels,0,Some(16));
@@ -1020,12 +1067,13 @@ impl PointRenderer{
   let pw=w+2*self.radius;let ph=h+2*self.radius;
   if self.compact{encoder.clear_buffer(&target.pixels,0,Some(16));}
   else{stage(encoder,"igor_clear",&[(0,0,0,pw.div_ceil(8),ph.div_ceil(8))]);}
+  let hiz=[(if self.compact{17}else{6},0,0,pw.div_ceil(32),ph.div_ceil(32)),(7,0,0,pw.div_ceil(128),ph.div_ceil(128))];
+  if repair_hiz{stage(encoder,"igor_hiz_reproject",&hiz);}
   if fair_budget&&p.screen[3]>0.0{
    let demand:Vec<_>=batches.iter().enumerate().map(|(i,b)|
     (16,b.page,i+1,if b.band>=2{b.width.div_ceil(128)}else{b.width},b.len)).collect();
    stage(encoder,"igor_native_demand",&demand);
   }
-  let hiz=[(if self.compact{17}else{6},0,0,pw.div_ceil(32),ph.div_ceil(32)),(7,0,0,pw.div_ceil(128),ph.div_ceil(128))];
   if has_seed{
    let commands:Vec<_>=batches.iter().enumerate().filter(|(_,b)|b.seed).map(|(i,b)|(if self.fused{13}else{1+b.band as usize},b.page,i+1,b.width,b.len)).collect();
    if hierarchy{let c:Vec<_>=commands.iter().map(|&(_,p,s,_,y)|(12,p,s,y.div_ceil(64),1)).collect();stage(encoder,"igor_cull_seed",&c);}
@@ -1036,7 +1084,8 @@ impl PointRenderer{
   let depth_names=["igor_depth_0","igor_depth_1","igor_depth_2","igor_depth_3","igor_depth_4","igor_depth_5","igor_depth_6"];
   let hiz_names=["igor_hiz_0","igor_hiz_1","igor_hiz_2","igor_hiz_3","igor_hiz_4","igor_hiz_5","igor_hiz_6"];
   let last_band=batches.iter().map(|b|b.band).max();
-  for band in 0..if moving.is_some()&&p.screen[3]==0.0{0}else if far_bands{7}else{4}{
+  let band_count=if geometry{last_band.map_or(0,|band|band+1)}else{0};
+  for band in 0..band_count{
    let commands:Vec<_>=batches.iter().enumerate().filter(|(_,b)|!b.seed&&b.band==band).map(|(i,b)|{
     let far=self.native_cylinders&&band>=2;
     

@@ -23,7 +23,7 @@ use glam::{Vec3,Quat};
          assert!(items.len()<=MAX_RANGES);
          let mut s=Self::EMPTY;for &(a,b) in items{s.push(a,b);}s
      }
-     fn push(&mut self,a:u32,b:u32){
+     pub(super) fn push(&mut self,a:u32,b:u32){
          if a>=b{return;}
          if self.len>0&&a<=self.items[self.len-1].1{
              self.items[self.len-1].1=self.items[self.len-1].1.max(b);return;

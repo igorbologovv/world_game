@@ -154,11 +154,30 @@ fn native_paint_ring_radial(d:u32,r:NativeRing,f:f32,cs:vec2<f32>,job:Job){
 }
 fn native_domain_visible(b:Block,job:Job)->bool{
  if hierarchy_on()&&atomicLoad(&pixels[marks_base()+job._pad1])==0u{return false;}
- // A nonempty cached grid already passed this frame's frustum test.
  let occlusion=p.up.w>0.5&&p.flags.y!=0u;
- if native_grid_cached(job)&&!occlusion{return true;}
+ let live=NATIVE_COMPACT&&job.band>=2u;
+ if native_grid_cached(job)&&!occlusion&&!live{return true;}
  let swept=native_swept(b,job);
  if !native_grid_cached(job)&&!visible(swept){return false;}
+ // Sparse wood often leaves holes elsewhere in a 4x4 Hi-Z tile. Test
+ // the actual covered pixels for tiny domains, including this paint band.
+ if live{
+  let near=near_depth(swept);
+  if native_small_candidate(swept,near){
+   let rect=native_footprint(swept,near);
+   let upper=vec2<f32>(padded()-1u);
+   let a=vec2<u32>(clamp(floor(rect.center-rect.outer),vec2<f32>(0.0),upper));
+   let e=vec2<u32>(clamp(floor(rect.center+rect.outer),vec2<f32>(0.0),upper));
+   if all(e-a<=vec2<u32>(1u)){
+    let depth=bitcast<u32>(near-0.0001*max(1.0,near));
+    for(var y=a.y;y<=e.y;y++){for(var x=a.x;x<=e.x;x++){
+     let key=atomicLoad(&fused_keys[index(vec2<u32>(x,y))]);
+     if ~u32(key>>32u)>=depth{return true;}
+    }}
+    return false;
+   }
+  }
+ }
  return !occlusion||!covered(swept);
 }
 // Measure potentially visible patch demand before painting. Native-only
@@ -178,12 +197,26 @@ fn native_grid_cached(job:Job)->bool{return NATIVE_FAST&&NATIVE_FAIR_BUDGET&&job
 fn native_grid_address(job:Job,i:u32)->u32{
  return normal_base()+job._pad1+i*select(129u,1u,job.band>=2u);
 }
+// A far workgroup traverses four spatial leaves. A packed visibility range
+// can straddle leaves; defer those lanes to the individual domain tests.
+var<workgroup> native_leaf_visible:array<u32,4>;
+fn native_test_leaf(job:Job,first:u32,occlusion:bool)->u32{
+ if first>=job.n{return 0u;}
+ let leaf=job_block_index(job,first)/32u;
+ if job_block_index(job,min(first+31u,job.n-1u))/32u!=leaf{return 1u;}
+ let at=leaf*6u;
+ let lo=bitcast<vec3<f32>>(vec3<u32>(points[at],points[at+1u],points[at+2u]));
+ let hi=bitcast<vec3<f32>>(vec3<u32>(points[at+3u],points[at+4u],points[at+5u]));
+ let swept=native_swept(Block(lo,0u,hi,0u),job);
+ if !visible(swept){return 0u;}
+ return u32(!occlusion||!covered(swept));
+}
 // Reduce local demand before touching the shared global counter. All
 // invocations reach the barriers even for empty or out-of-range domains.
 var<workgroup> native_demand_sites:atomic<u32>;
 var<workgroup> native_demand_patches:atomic<u32>;
 fn native_measure_patch(b:Block,job:Job,uv0:vec2<f32>,uv1:vec2<f32>)->vec2<u32>{
- let grid=native_camera_grid(b,job,uv0,uv1,false);
+ let grid=native_camera_grid(b,job,uv0,uv1,(p.flags.y&2u)!=0u);
  let n=grid.x*grid.y;
  if n!=0u{
   atomicAdd(&native_demand_sites,n);
@@ -194,6 +227,9 @@ fn native_measure_patch(b:Block,job:Job,uv0:vec2<f32>,uv1:vec2<f32>)->vec2<u32>{
 @compute @workgroup_size(128)
 fn fused_native_demand(@builtin(workgroup_id) g:vec3<u32>,@builtin(local_invocation_index) lane:u32){
  let job=jobs[p.flags.x+g.y];
+ if job.band>=2u&&lane<4u{
+  native_leaf_visible[lane]=native_test_leaf(job,g.x*128u+lane*32u,(p.flags.y&2u)!=0u);
+ }
  if lane==0u{
   atomicStore(&native_demand_sites,0u);
   atomicStore(&native_demand_patches,0u);
@@ -208,9 +244,13 @@ fn fused_native_demand(@builtin(workgroup_id) g:vec3<u32>,@builtin(local_invocat
  if job.band>=2u{
   let i=g.x*128u+lane;
   if i<job.n{
-   let b=blocks[job_block_index(job,i)];
    var grid=vec2<u32>(0u);
-   if visible(native_swept(b,job)){grid=native_measure_patch(b,job,vec2<f32>(0.0),vec2<f32>(1.0));}
+   if native_leaf_visible[lane/32u]!=0u{
+    let b=blocks[job_block_index(job,i)];
+    if visible(native_swept(b,job)){
+     grid=native_measure_patch(b,job,vec2<f32>(0.0),vec2<f32>(1.0));
+    }
+   }
    if native_grid_cached(job){atomicStore(&pixels[native_grid_address(job,i)],native_grid_pack(grid));}
   }
  }else if g.x<job.n{
@@ -247,9 +287,11 @@ fn native_fair_grid(requested:vec2<u32>)->vec2<u32>{
 // Reserve the actual number of generated sites before evaluating them.
 fn native_reserve_grid(requested_grid:vec2<u32>)->vec2<u32>{
  if any(requested_grid==vec2<u32>(0u)){return vec2<u32>(0u);}
+ return native_reserve_fair_grid(native_fair_grid(requested_grid));
+}
+fn native_reserve_fair_grid(fair_grid:vec2<u32>)->vec2<u32>{
  let at=counter_base()+1u;
  let budget=u32(p.screen.w);
- let fair_grid=native_fair_grid(requested_grid);
  loop{
   let used=atomicLoad(&pixels[at]);
   if used>=budget{return vec2<u32>(0u);}
@@ -425,26 +467,62 @@ fn native_near_paint(g:vec3<u32>,lane:u32,job:Job){
   }
  }
 }
-// One GPU lane per far domain, instead of an entire group per tiny branch.
+// Claim a whole workgroup's fair grids when they fit. At the budget
+// boundary individual grids still use the original bounded reservation.
+var<workgroup> far_sites:atomic<u32>;
+var<workgroup> far_domains:atomic<u32>;
+var<workgroup> far_reserved:u32;
+fn native_reserve_batch(sites:u32)->bool{
+ if sites==0u{return false;}
+ let at=counter_base()+1u;
+ let budget=u32(p.screen.w);
+ loop{
+  let used=atomicLoad(&pixels[at]);
+  if used>=budget||sites>budget-used{return false;}
+  if atomicCompareExchangeWeak(&pixels[at],used,used+sites).exchanged{return true;}
+ }
+ return false;
+}
 @compute @workgroup_size(128)
 fn fused_native_far(@builtin(workgroup_id) g:vec3<u32>,@builtin(local_invocation_index) lane:u32){
  let job=jobs[p.flags.x+g.y];
- let i=g.x*128u+lane;
- if i>=job.n{return;}
- if atomicLoad(&pixels[counter_base()+1u])>=u32(p.screen.w){return;}
- let cached=native_grid_cached(job);
- var requested=vec2<u32>(0u);
- if cached{
-  requested=native_grid_unpack(atomicLoad(&pixels[native_grid_address(job,i)]));
-  if requested.x==0u{return;}
+ let first=g.x*128u;
+ if lane<4u{
+  native_leaf_visible[lane]=native_test_leaf(job,first+lane*32u,p.up.w>0.5&&p.flags.y!=0u);
  }
- let b=blocks[job_block_index(job,i)];
- if !native_domain_visible(b,job){return;}
+ workgroupBarrier();
+ let i=first+lane;
  let uv0=vec2<f32>(0.0);let uv1=vec2<f32>(1.0);
- if !cached{requested=native_camera_grid(b,job,uv0,uv1,true);}
- let grid=native_reserve_grid(requested);
- if grid.x==0u||grid.y==0u{return;}
- atomicAdd(&pixels[counter_base()],1u);
+ var b:Block;
+ var grid=vec2<u32>(0u);
+ if i<job.n&&native_leaf_visible[lane/32u]!=0u&&atomicLoad(&pixels[counter_base()+1u])<u32(p.screen.w){
+  let cached=native_grid_cached(job);
+  var requested=vec2<u32>(0u);
+  if cached{requested=native_grid_unpack(atomicLoad(&pixels[native_grid_address(job,i)]));}
+  if !cached||requested.x!=0u{
+   b=blocks[job_block_index(job,i)];
+   if native_domain_visible(b,job){
+    if !cached{requested=native_camera_grid(b,job,uv0,uv1,true);}
+    grid=native_fair_grid(requested);
+   }
+  }
+ }
+ if grid.x!=0u{
+  atomicAdd(&far_sites,grid.x*grid.y);
+  atomicAdd(&far_domains,1u);
+ }
+ workgroupBarrier();
+ if lane==0u{
+  far_reserved=u32(native_reserve_batch(atomicLoad(&far_sites)));
+  if far_reserved!=0u{atomicAdd(&pixels[counter_base()],atomicLoad(&far_domains));}
+ }
+ let reserved=workgroupUniformLoad(&far_reserved);
+ if grid.x==0u{return;}
+ if reserved==0u{
+  grid=native_reserve_fair_grid(grid);
+  if grid.x==0u{return;}
+  atomicAdd(&pixels[counter_base()],1u);
+ }
  if NATIVE_RING_CACHE&&palette[b.start+12u]==4u{
   let at=native_surface_at(b.start);
   var surface:NativeSurface;

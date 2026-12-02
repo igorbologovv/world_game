@@ -651,6 +651,27 @@ fn native_surface_probes(surface:NativeSurface,uv0:vec2<f32>,uv1:vec2<f32>,job:J
  }
  return q;
 }
+// Bound the projected AABB about its projected center without projecting
+// eight corners. For an offset v, the horizontal screen displacement is
+// dot(fx*right - projected_x*forward, v) / (z + dot(forward,v)).
+// Both signs of the numerator's support are attained at box corners.
+struct NativeFootprint { center:vec2<f32>, inner:vec2<f32>, outer:vec2<f32> }
+fn native_footprint(b:Block,zmin:f32)->NativeFootprint{
+ let c=(b.lo+b.hi)*0.5;
+ let e=(b.hi-b.lo)*0.5;
+ let z=dot(c,p.forward.xyz);
+ let xy=vec2<f32>(dot(c,p.right.xyz)*p.right.w,-dot(c,p.up.xyz)*p.screen.z)/z;
+ let reach=vec2<f32>(dot(abs(p.right.xyz*p.right.w-p.forward.xyz*xy.x),e),
+                     dot(abs(-p.up.xyz*p.screen.z-p.forward.xyz*xy.y),e));
+ let zmax=z+dot(abs(p.forward.xyz),e);
+ let center=p.screen.xy*0.5+p.atmosphere.zw+f32(p.flags.z)+xy;
+ let slack=vec2<f32>(0.01)+4e-6*(abs(center)+abs(xy)+p.screen.xy);
+ return NativeFootprint(center,reach/zmax-slack,reach/zmin+slack);
+}
+fn native_small_candidate(b:Block,zmin:f32)->bool{
+ let e=b.hi-b.lo;
+ return zmin>p.eye_near.w+0.001&&max(max(e.x,e.y),e.z)*max(p.right.w,p.screen.z)<12.0*zmin;
+}
 fn native_rect(b:Block)->vec2<f32>{
  if near_depth(b)<=p.eye_near.w{return vec2<f32>(padded());}
  var lo=vec2<f32>(1e20);var hi=vec2<f32>(-1e20);
@@ -676,8 +697,23 @@ fn native_camera_grid(b:Block,job:Job,uv0:vec2<f32>,uv1:vec2<f32>,occlusion:bool
  let bound=native_swept(native_patch_bounds(b,uv0,uv1),job);
  if !visible(bound){return vec2<u32>(0u);}
  if occlusion&&p.up.w>0.5&&p.flags.y!=0u&&covered(bound){return vec2<u32>(0u);}
- let rect=native_rect(bound);
  let step=max(p.lighting.z,0.15);
+ let zmin=near_depth(bound);
+ if job.band>=2u&&native_small_candidate(bound,zmin){
+  let footprint=native_footprint(bound,zmin);
+  if all(footprint.outer<vec2<f32>(5.0)){
+   // The existing 12 px LOD test is certain. If even the inscribed
+   // rectangle accommodates the grid, its exact area cannot limit it.
+   let limit=vec2<f32>(padded());
+   let lower=max(clamp(footprint.center+footprint.inner+1.0,vec2<f32>(0.0),limit)-
+                 clamp(footprint.center-footprint.inner-1.0,vec2<f32>(0.0),limit),vec2<f32>(1.0));
+   let min_cap=u32(clamp(ceil(4.0*lower.x*lower.y/(step*step)),4.0,65536.0));
+   let lengths=native_lengths(b.start)*(uv1-uv0)*job.origin_scale.w;
+   let grid=native_grid_dims(lengths,1.5*max(p.right.w,p.screen.z)/max(zmin,0.0001),step);
+   if grid.x*grid.y<=min_cap{return grid;}
+  }
+ }
+ let rect=native_rect(bound);
  let cap=u32(clamp(ceil(4.0*rect.x*rect.y/(step*step)),4.0,65536.0));
  if max(rect.x,rect.y)<=12.0&&near_depth(bound)>p.eye_near.w{
   let lengths=native_lengths(b.start)*(uv1-uv0)*job.origin_scale.w;
