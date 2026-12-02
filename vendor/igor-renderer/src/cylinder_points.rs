@@ -570,9 +570,10 @@ mod baked_forks {
         let start=words.len();let data_base=start+table_words;
         for i in 0..domains {table[3*i]+=data_base as u32;}
         words[253]=start as u32;
+        let extra_bytes=(table_words+payload.len())*4;
         words.extend(table);words.extend(payload);
         eprintln!("Igor baked DNA forks: {} polynomial cells, {} identity cells, {} reference cells, {} bytes",
-                  fit_count,identity_count,unfit,(table_words+payload.len())*4);
+                  fit_count,identity_count,unfit,extra_bytes);
     }
     #[cfg(test)]
     mod tests {
