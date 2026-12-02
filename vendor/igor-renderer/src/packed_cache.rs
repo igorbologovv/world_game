@@ -7,15 +7,24 @@ type Error=Box<dyn std::error::Error>;
 /// Legacy packed files or in-memory upload pages, including restored PROC4 files.
 pub(crate) enum Source {
     Disk { path: PathBuf, count: usize, max_points: usize, max_blocks: usize },
-    Memory { spacing: f32, counts: Vec<usize>, pages: Vec<Page>, recipes: Vec<u32> },
+    Memory { spacing: f32, counts: Vec<usize>, pages: Vec<Page>, recipes: Vec<u32>, cylinders: bool },
 }
 pub(crate) struct Page {
-    level: usize,
-    points: Vec<u32>,
-    blocks: Vec<Block>,
+    pub(crate) level: usize,
+    pub(crate) points: Vec<u32>,
+    pub(crate) blocks: Vec<Block>,
     palette: [u32; 256],
 }
+impl Page {
+    pub(crate) fn empty(level: usize) -> Self {
+        Self { level, points: Vec::new(), blocks: Vec::new(), palette: [0; 256] }
+    }
+}
 impl Source {
+    pub(crate) fn cylinders(&self) -> bool {
+        matches!(self, Self::Memory { cylinders: true, .. })
+    }
+
     pub(crate) fn transient(geo: &TreeGeometry, model: usize, count: usize, lo: Vec3, hi: Vec3) -> Result<Self, Error> {
         Self::from_cloud(dense_points::generate_stratified_from_geometry(geo, model, count, lo, hi)?)
     }
@@ -26,7 +35,7 @@ impl Source {
             pages.push(Page { level, points: points.to_vec(), blocks: blocks.to_vec(), palette: *palette });
             Ok(())
         })?;
-        Ok(Self::Memory { spacing, counts, pages, recipes: Vec::new() })
+        Ok(Self::Memory { spacing, counts, pages, recipes: Vec::new(), cylinders: false })
     }
     /// PROC4: one descriptor table per model, shared by every page and LOD.
     /// Build shared recipes and virtual pages without materializing dense points.
@@ -42,7 +51,7 @@ impl Source {
         )?;
         let first = pages.first().ok_or("empty procedural pages")?;
         recipes[..256].copy_from_slice(&first.palette);
-        Ok(Self::Memory { spacing, counts, pages, recipes })
+        Ok(Self::Memory { spacing, counts, pages, recipes, cylinders: false })
     }
     /// Reuse a validated per-model PROC4 cache or regenerate just this model.
     pub(crate) fn procedural_cached(geo: &TreeGeometry, model: usize, count: usize) -> Result<Self, Error> {
@@ -91,8 +100,8 @@ impl Source {
 // Separate format from legacy dense IGP files. Raw Pod arrays use native
 // byte order; the key includes the target endianness and generator sources.
 const PROC_MAGIC:&[u8;8]=b"IGPROC01";
-const PROC_WORDS:usize=8_388_608;
-const PROC_BLOCKS:usize=16_384;
+pub(crate) const PROC_WORDS:usize=8_388_608;
+pub(crate) const PROC_BLOCKS:usize=16_384;
 const MAX_PROC_FILE:u64=1024*1024*1024;
 fn proc_path(geo:&TreeGeometry,model:usize,count:usize)->Result<PathBuf,Error>{
  let mut h=DefaultHasher::new();
@@ -129,7 +138,7 @@ impl<T:Read> Read for Digest<T>{
  fn read(&mut self,bytes:&mut [u8])->io::Result<usize>{let n=self.inner.read(bytes)?;self.add(&bytes[..n]);Ok(n)}
 }
 fn save_proc(path:&Path,count:usize,source:&Source)->Result<(),Error>{
- let Source::Memory{spacing,pages,recipes,..}=source else{return Err("not a PROC4 memory source".into());};
+ let Source::Memory{spacing,pages,recipes,cylinders:false,..}=source else{return Err("not a PROC4 memory source".into());};
  if source.bytes()?>MAX_PROC_FILE{return Err("PROC4 cache exceeds per-file limit".into());}
  let stamp=SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
  let temp=path.with_extension(format!("tmp-{}-{stamp}",std::process::id()));
@@ -245,7 +254,7 @@ fn load_proc(path:&Path,count:usize,materials:usize)->Result<Source,Error>{
  let checksum=r.hash;
  let mut tail=[0u8;8];r.inner.read_exact(&mut tail)?;
  if u64::from_le_bytes(tail)!=checksum{return Err("PROC4 cache checksum mismatch".into());}
- Ok(Source::Memory{spacing,counts,pages,recipes})
+ Ok(Source::Memory{spacing,counts,pages,recipes,cylinders:false})
 }
 
 const MAGIC:&[u8;8]=b"IGP00001";

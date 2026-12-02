@@ -5,6 +5,8 @@ mod dense_points;
 mod packed_points;
 mod packed_cache;
 mod procedural_points;
+mod cylinder_points;
+pub use cylinder_points::PointCylinder;
 mod directional_index;
 mod shadow_receiver;
 mod point_gpu;
@@ -186,8 +188,47 @@ impl Models {
 
     /// Import procedural geometry using the same mesh LOD and shadow builders.
     pub fn add(&mut self, parts: Vec<MeshPart>) -> Result<Model, Box<dyn Error>> {
-        let scale = self.geometry.add_mesh(parts)?;
+        let scale = self.geometry.add_mesh(parts, true)?;
         self.finish_model(scale, false)
+    }
+
+    /// Prepare the original PROC4 recipes from indexed input for point-only rendering.
+    pub fn add_point_mesh(&mut self, parts: Vec<MeshPart>) -> Result<Model, Box<dyn Error>> {
+        if !self.point_procedural || self.point_count == 0 { return Err("PROC4 is required".into()); }
+        let index = self.draws.len();
+        let scale = self.geometry.add_mesh(parts, false)?;
+        let mesh = self.geometry.mesh_models.pop().ok_or("point source mesh")?;
+        let source = packed_cache::Source::procedural_cached(&self.geometry, index, self.point_count)?;
+        self.geometry.patches.clear();
+        self.draws.push(0..0);
+        self.point_sources.push(source);
+        Ok(Model{index,scale,bounds:Bounds{lo:mesh.lo,hi:mesh.hi}})
+    }
+
+    /// Prepare virtual PROC4 pages from cylindrical domains without building a mesh or point cloud.
+    /// Source bounds select the same normalization as the indexed reference asset.
+    pub fn add_point_cylinders(
+        &mut self, cylinders: &[PointCylinder], source_bounds: [[f32;3];2],
+        color: image::RgbaImage, factor: [f32;4],
+    ) -> Result<Model, Box<dyn Error>> {
+        if !self.point_procedural || self.point_count == 0 { return Err("PROC4 is required".into()); }
+        let [lo,hi]=source_bounds.map(Vec3::from_array);
+        let scale=ModelDimensions::from_bounds(lo,hi)?.source_scale;
+        let center=(lo+hi)*0.5;
+        let root=center.with_y(lo.y);
+        let base=Vec3::new(8.0,0.0,8.0);
+        let index=self.draws.len();
+        let material=self.geometry.add_point_material(color,factor,None)?;
+        let source=cylinder_points::source(cylinders,root,scale,material,self.point_count)?;
+        self.draws.push(0..0);
+        self.point_sources.push(source);
+        Ok(Model{index,scale,bounds:Bounds{lo:(lo-root)*scale+base,hi:(hi-root)*scale+base}})
+    }
+
+    /// Bytes of point-source descriptors and virtual pages, before GPU packing.
+    pub fn point_source_bytes(&self, model: Model) -> Option<(u64,u64)> {
+        let source=self.point_sources.get(model.index)?;
+        Some((source.recipes().len() as u64*4,source.bytes().ok()?))
     }
 
     /// Whether the packed point assets were successfully prepared.
@@ -311,12 +352,30 @@ impl Region {
         effects: Effects,
         sun_direction: Vec3,
     ) -> Option<Self> {
+        let (mut placed,bounds)=Self::place(trees)?;
+        let ids=Self::model_ids(trees);
+        let shadow = shadow::field(&placed, &models.shadow_templates, bounds, sun_direction);
+        let canopy = Canopy::build(&placed, &models.templates, models.proxies.bytes())
+            .expect("bounded streamed canopy geometry");
+        for tree in &mut placed {
+            tree.model = ids.binary_search(&tree.model).unwrap();
+        }
+        let mid = ids.iter().map(|&id| models.mid[id]).collect();
+        Some(Self {
+            placed,
+            models: ids,
+            shadow,
+            canopy,
+            mid,
+            effects,
+            bounds,
+        })
+    }
+
+    fn place(trees:&[Tree])->Option<(Vec<Placed>,Bounds)> {
         if trees.is_empty() {
             return None;
         }
-        let mut ids: Vec<_> = trees.iter().map(|tree| tree.model.index).collect();
-        ids.sort_unstable();
-        ids.dedup();
         let mut placed = Vec::with_capacity(trees.len());
         let mut bounds = Bounds::empty();
         for tree in trees {
@@ -340,22 +399,23 @@ impl Region {
                 bounds: tree_bounds,
             });
         }
-        let shadow = shadow::field(&placed, &models.shadow_templates, bounds, sun_direction);
-        let canopy = Canopy::build(&placed, &models.templates, models.proxies.bytes())
-            .expect("bounded streamed canopy geometry");
-        for tree in &mut placed {
-            tree.model = ids.binary_search(&tree.model).unwrap();
-        }
-        let mid = ids.iter().map(|&id| models.mid[id]).collect();
-        Some(Self {
-            placed,
-            models: ids,
-            shadow,
-            canopy,
-            mid,
-            effects,
-            bounds,
-        })
+        Some((placed,bounds))
+    }
+
+    fn model_ids(trees:&[Tree])->Vec<usize>{
+        let mut ids:Vec<_>=trees.iter().map(|tree|tree.model.index).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
+    /// Build just the shared point-instance list. Use with PointRenderer.
+    pub fn for_points(trees:&[Tree],effects:Effects)->Option<Self>{
+        let (mut placed,bounds)=Self::place(trees)?;
+        let models=Self::model_ids(trees);
+        for tree in &mut placed { tree.model=models.binary_search(&tree.model).unwrap(); }
+        Some(Self{placed,models,shadow:shadow::ShadowField::default(),
+            canopy:Canopy::default(),mid:Vec::new(),effects,bounds})
     }
 
     /// Test whether the region intersects the view and its streaming distance.

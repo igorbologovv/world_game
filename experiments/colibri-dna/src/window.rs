@@ -36,7 +36,6 @@ struct Demo {
     average_frame_ms: f64,
     sample: Option<Sample>,
     error: Option<String>,
-    notice: Option<String>,
 }
 
 impl Context {
@@ -59,23 +58,13 @@ impl Context {
         let mut config = surface
             .get_default_config(&adapter, size[0], size[1])
             .ok_or_else(|| failure("no compatible Vulkan surface format"))?;
-        let caps = surface.get_capabilities(&adapter);
-        let copy_output = caps.usages.contains(wgpu::TextureUsages::COPY_DST);
-        config.format = caps
+        config.format = surface
+            .get_capabilities(&adapter)
             .formats
             .iter()
             .copied()
-            .find(|f| f.is_srgb() && crate::compute::color_format(*f).is_some())
-            .or_else(|| {
-                caps.formats
-                    .iter()
-                    .copied()
-                    .find(wgpu::TextureFormat::is_srgb)
-            })
+            .find(wgpu::TextureFormat::is_srgb)
             .unwrap_or(config.format);
-        if copy_output {
-            config.usage |= wgpu::TextureUsages::COPY_DST;
-        }
         config.present_mode = wgpu::PresentMode::AutoNoVsync;
         let gpu = Graphics::new(
             adapter,
@@ -83,9 +72,7 @@ impl Context {
             size,
             &options.tree,
             options.source.clone(),
-            &options.bark,
             true,
-            copy_output,
         )
         .await?;
         eprintln!(
@@ -132,29 +119,10 @@ impl Demo {
                     .unwrap();
                 s.count = COUNTS[i];
                 self.camera = Camera::overview(s.count);
-                self.notice = None;
             }
-            Tab => {
-                s.mode = s.mode.next();
-                self.notice = None;
-                if s.mode == Mode::DnaCompute
-                    && !self.context.as_ref().unwrap().gpu.compute_available()
-                {
-                    s.mode = s.mode.next();
-                    self.notice = Some("DNA compute unavailable on this adapter/surface.".into());
-                }
-            }
+            Tab => s.mode = s.mode.next(),
             KeyL => s.lod = !s.lod,
-            KeyC => s.culling = !s.culling,
-            KeyT => s.textures = !s.textures,
             KeyH => s.shadows = !s.shadows,
-            KeyR => s.roughness = !s.roughness,
-            KeyB => s.debug = if s.debug == 1 { 0 } else { 1 },
-            KeyP => s.debug = if s.debug == 2 { 0 } else { 2 },
-            Minus => s.axis = s.axis.saturating_sub(2).max(2),
-            Equal => s.axis = (s.axis + 2).min(32),
-            BracketLeft => s.radial = s.radial.saturating_sub(2).max(6),
-            BracketRight => s.radial = (s.radial + 2).min(64),
             Comma => s.budget = s.budget.saturating_sub(1),
             Period => s.budget = (s.budget + 1).min(BUDGETS.len() - 1),
             F1 => self.camera = Camera::overview(s.count),
@@ -191,116 +159,51 @@ impl Demo {
             .sample
             .filter(|t| t.mode == s.mode && t.count == s.count);
         let times = cpu.and_then(|sample| sample.gpu);
-        let name = match (s.mode, s.debug) {
-            (Mode::Proc4, _) => "Shared recipes",
-            (_, 1) => "Skeleton",
-            (_, 2) => "Point debug",
-            (Mode::DnaCompute, _) => "Compute splats",
-            (Mode::DnaHardware, _) => "Hardware splats",
-        };
         let ms = |value: Option<f64>| value.map_or_else(|| "--".into(), |v| format!("{v:.2}"));
         let val = |value: Option<u64>| value.map_or_else(|| "--".into(), |v| v.to_string());
-        let points = cpu.map(|t| t.points);
-        let info = match s.mode {
-            Mode::DnaCompute => format!(
-                "GPU plan {}  cast {}  splat {}  resolve {} ms",
-                ms(times.map(|t| t.schedule)),
-                ms(times.map(|t| t.shadow)),
-                ms(times.map(|t| t.raster)),
-                ms(times.map(|t| t.resolve))
-            ),
-            Mode::DnaHardware => format!(
-                "GPU cull {}  sun {}  gen+raster {} ms",
-                ms(times.map(|t| t.schedule)),
-                ms(times.map(|t| t.shadow)),
-                ms(times.map(|t| t.raster))
-            ),
-            Mode::Proc4 => format!(
-                "GPU PROC4 compute {}  composite {} ms",
-                ms(times.map(|t| t.schedule)),
-                ms(times.map(|t| t.raster))
-            ),
-        };
-        let geometry = if s.mode != Mode::Proc4 {
-            format!(
-                "Visible/queued trees {}/{}   segments {}",
-                val(cpu.map(|t| t.frustum_trees as u64)),
-                val(cpu.map(|t| t.scheduled_trees as u64)),
-                val(cpu.and_then(|t| t.segments))
-            )
-        } else {
-            format!(
-                "Visible trees {}   shared recipe LOD",
-                val(cpu.map(|t| t.frustum_trees as u64))
-            )
-        };
         let memory = gpu
-            .mode_bytes(s.mode)
+            .mode_bytes()
             .map_or_else(|| "--".into(), |bytes| format!("{:.1}", mib(bytes)));
-        let mem = format!(
-            "GPU {} MiB   DNA template {:.1} KiB",
-            memory,
-            gpu.asset.template_bytes() as f64 / 1024.0
-        );
-        let mut lines = vec![
-            format!(
-                "COLIBRI  /  {}  /  {name}  /  {} trees",
-                s.mode.label(),
-                s.count
-            ),
+        vec![
+            format!("COLIBRI / {} source / {} trees", s.mode.label(), s.count),
             format!(
                 "{:5.1} FPS  {:5.2} ms  CPU prep {} ms",
                 1000.0 / self.average_frame_ms,
                 self.average_frame_ms,
                 ms(cpu.map(|t| t.cpu_ms))
             ),
-            if times.is_some() {
-                info
-            } else {
-                "GPU timings unavailable or pending".into()
-            },
-            geometry,
             format!(
-                "{} samples {}   budget {}",
-                if s.mode != Mode::Proc4 {
-                    "Generated"
-                } else {
-                    "Selected"
-                },
-                val(points),
-                val(cpu.map(|t| t.budget).or(Some(u64::from(s.point_budget()))))
+                "GPU PROC4 compute {}  composite {} ms",
+                ms(times.map(|t| t.compute)),
+                ms(times.map(|t| t.composite))
             ),
-            mem,
-            if s.mode != Mode::Proc4 {
-                format!(
-                    "LOD {}  Cull {}  Tex {}  Sun {}  Normal {}",
-                    on(s.lod),
-                    on(s.culling),
-                    on(s.textures),
-                    on(s.shadows),
-                    on(s.roughness)
-                )
-            } else {
-                format!(
-                    "LOD {}  Sun {}   C/T/R and density apply to DNA",
-                    on(s.lod),
-                    on(s.shadows)
-                )
-            },
             format!(
-                "DNA density {} x {}   scene setup {} ms",
-                s.axis,
-                s.radial,
-                ms(cpu.map(|t| t.setup_ms))
+                "Visible trees {}   selected blocks {}",
+                val(cpu.map(|t| t.visible_trees as u64)),
+                val(cpu.map(|t| t.blocks))
             ),
-            "1-5 Trees | Tab Mode | L/C/T/H/R Features | B/P View".into(),
-            "-/+ Axis   [/] Around   ,/. Budget   F1/F2 Camera".into(),
+            format!(
+                "Selected samples {}   budget {}",
+                val(cpu.map(|t| t.points)),
+                s.point_budget()
+            ),
+            format!(
+                "GPU {} MiB   descriptors {} KiB",
+                memory,
+                val(gpu.source_bytes().map(|(n, _)| n / 1024))
+            ),
+            format!(
+                "LOD {}  Sun {}  Radius {} px  Smooth {}",
+                on(s.lod),
+                on(s.shadows),
+                val(cpu.map(|t| t.radius as u64)),
+                cpu.map_or("--", |t| on(t.smooth))
+            ),
+            format!("Source setup {} ms", ms(cpu.map(|t| t.setup_ms))),
+            "1-5 Trees | Tab Point source | L LOD | H Shadows".into(),
+            ",/. Budget    F1 Overview    F2 Bark".into(),
             "WASD/QE Fly  RMB/Arrows Look  Shift Boost  Wheel Dolly".into(),
-        ];
-        if let Some(notice) = &self.notice {
-            lines[10] = notice.clone();
-        }
-        lines
+        ]
     }
 
     fn redraw(&mut self) -> Result<()> {
@@ -341,18 +244,7 @@ impl Demo {
             }
             CurrentSurfaceTexture::Validation => return Err(failure("surface validation failed")),
         };
-        if let Err(error) = ctx.gpu.render(&frame.texture, self.camera, self.settings) {
-            if self.settings.mode == Mode::DnaHardware {
-                return Err(error);
-            }
-            eprintln!("{}: {error}", self.settings.mode.label());
-            self.notice = Some(format!(
-                "{} failed. Details in the terminal.",
-                self.settings.mode.label()
-            ));
-            self.settings.mode = Mode::DnaHardware;
-            return Ok(());
-        }
+        ctx.gpu.render(&frame.texture, self.camera, self.settings)?;
         ctx.window.pre_present_notify();
         ctx.gpu.queue.present(frame);
         Ok(())
@@ -379,10 +271,6 @@ impl ApplicationHandler for Demo {
         }
         match futures_lite::future::block_on(Context::new(event, &self.options)) {
             Ok(ctx) => {
-                if self.settings.mode == Mode::DnaCompute && !ctx.gpu.compute_available() {
-                    self.settings.mode = Mode::DnaHardware;
-                    self.notice = Some("DNA compute unavailable on this adapter/surface.".into());
-                }
                 self.context = Some(ctx);
                 self.last_frame = Instant::now();
             }
@@ -474,7 +362,7 @@ pub(crate) fn run(options: Options) -> Result<()> {
     events.set_control_flow(ControlFlow::Poll);
     let mut settings = options.settings;
     settings.count = options.count.unwrap_or(1);
-    settings.mode = options.mode.unwrap_or(Mode::DnaCompute);
+    settings.mode = options.mode.unwrap_or(Mode::Dna);
     let camera = if options.detail {
         Camera::detail()
     } else {
@@ -494,7 +382,6 @@ pub(crate) fn run(options: Options) -> Result<()> {
         average_frame_ms: 16.7,
         sample: None,
         error: None,
-        notice: None,
     };
     events.run_app(&mut demo)?;
     demo.error.map_or(Ok(()), |error| Err(failure(error)))

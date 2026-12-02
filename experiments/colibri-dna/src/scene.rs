@@ -1,39 +1,29 @@
-use bytemuck::{Pod, Zeroable};
-use igor_renderer::glam::{Mat4, Vec3, Vec4};
+use igor_renderer::glam::{Mat4, Vec3};
 
 pub(crate) const COUNTS: [usize; 5] = [1, 100, 1_000, 7_000, 10_000];
-pub(crate) const MAX_TREES: usize = COUNTS[4];
-pub(crate) const TIERS: usize = 5;
 pub(crate) const NEAR: f32 = 0.10;
 pub(crate) const FOV: f32 = 55.0 * std::f32::consts::PI / 180.0;
 pub(crate) const SPACING: f32 = 24.0;
 pub(crate) const BUDGETS: [u32; 5] = [500_000, 1_000_000, 2_000_000, 4_000_000, 8_000_000];
 pub(crate) const SUN: Vec3 = Vec3::new(-0.49, 0.77, -0.405);
-pub(crate) const MAX_JOBS: u64 = BUDGETS[4] as u64 / 6;
-pub(crate) const MAX_COMPUTE_JOBS: u64 = 1 << 20;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Mode {
     Proc4,
-    DnaHardware,
-    DnaCompute,
+    Dna,
 }
 impl Mode {
-    pub const ALL: [Self; 3] = [Self::Proc4, Self::DnaHardware, Self::DnaCompute];
-
+    pub const ALL: [Self; 2] = [Self::Proc4, Self::Dna];
     pub fn label(self) -> &'static str {
         match self {
             Self::Proc4 => "PROC4",
-            Self::DnaHardware => "DNA-HW",
-            Self::DnaCompute => "DNA-C",
+            Self::Dna => "DNA",
         }
     }
-
     pub fn next(self) -> Self {
         match self {
-            Self::Proc4 => Self::DnaHardware,
-            Self::DnaHardware => Self::DnaCompute,
-            Self::DnaCompute => Self::Proc4,
+            Self::Proc4 => Self::Dna,
+            Self::Dna => Self::Proc4,
         }
     }
 }
@@ -43,29 +33,17 @@ pub(crate) struct Settings {
     pub mode: Mode,
     pub count: usize,
     pub lod: bool,
-    pub culling: bool,
-    pub textures: bool,
     pub shadows: bool,
-    pub roughness: bool,
-    pub axis: u32,
-    pub radial: u32,
     pub budget: usize,
-    pub debug: u32,
 }
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            mode: Mode::DnaCompute,
+            mode: Mode::Dna,
             count: 1,
             lod: true,
-            culling: true,
-            textures: true,
             shadows: false,
-            roughness: true,
-            axis: 8,
-            radial: 16,
-            budget: 2,
-            debug: 0,
+            budget: 3,
         }
     }
 }
@@ -132,31 +110,8 @@ impl Camera {
     pub fn matrix(self, width: u32, height: u32) -> Mat4 {
         Self::projection(width, height) * Mat4::look_to_rh(self.eye, self.basis()[0], Vec3::Y)
     }
-
-    pub fn planes(self, width: u32, height: u32) -> [Vec4; 5] {
-        let matrix = self.matrix(width, height).transpose();
-        [
-            matrix.w_axis + matrix.x_axis,
-            matrix.w_axis - matrix.x_axis,
-            matrix.w_axis + matrix.y_axis,
-            matrix.w_axis - matrix.y_axis,
-            matrix.w_axis - matrix.z_axis,
-        ]
-        .map(|p| p / p.truncate().length())
-    }
-
-    pub fn light_matrix(self) -> Mat4 {
-        let extent = 150.0;
-        let ground = Vec3::new(self.eye.x, 0.0, self.eye.z);
-        let [forward, _, _] = self.basis();
-        let center = ground + forward.with_y(0.0) * 55.0 + Vec3::Y * 9.0;
-        Mat4::orthographic_rh(-extent, extent, -extent, extent, 10.0, 550.0)
-            * Mat4::look_to_rh(center + SUN.normalize() * 260.0, -SUN.normalize(), Vec3::Y)
-    }
 }
-
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
+#[derive(Clone, Copy)]
 pub(crate) struct Placement {
     pub offset: [f32; 4],
     pub rotation: [f32; 4],
@@ -229,220 +184,4 @@ pub(crate) fn placements(count: usize, floor: f32) -> Vec<Placement> {
             }
         })
         .collect()
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-pub(crate) struct Tier {
-    pub range: [u32; 4],   // first tree, tree count, segments per tree, first job
-    pub density: [u32; 4], // axial, radial, budgeted candidates, first candidate
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-pub(crate) struct Draw {
-    pub vertices: u32,
-    pub instances: u32,
-    pub first_vertex: u32,
-    pub first_instance: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-pub(crate) struct ScheduleOutput {
-    pub draws: [Draw; TIERS],
-    pub joint_jobs: u32,
-}
-
-pub(crate) struct Plan {
-    pub trees: Vec<Placement>,
-    pub tiers: [Tier; TIERS],
-    pub draws: [Draw; TIERS],
-    pub frustum_trees: usize,
-    pub scheduled_trees: usize,
-    pub candidates: u32,
-}
-
-impl Plan {
-    pub fn base_points(&self) -> u32 {
-        self.tiers
-            .iter()
-            .map(|t| t.density[0] * t.density[1] * t.density[2])
-            .sum()
-    }
-
-    pub fn near_candidates(&self) -> u32 {
-        self.tiers[..3].iter().map(|t| t.density[2]).sum()
-    }
-}
-
-pub(crate) fn plan(
-    placements: &[Placement],
-    camera: Camera,
-    size: [u32; 2],
-    bounds: [Vec3; 2],
-    template_count: u32,
-    settings: Settings,
-) -> Plan {
-    let [low, high] = bounds;
-    let center = (low + high) * 0.5;
-    let radius = (high - center).length();
-    let planes = camera.planes(size[0], size[1]);
-    let focal = size[1] as f32 / (2.0 * (FOV * 0.5).tan());
-    let forward = camera.basis()[0];
-    let mut buckets: [Vec<Placement>; TIERS] = std::array::from_fn(|_| Vec::new());
-    for tree in placements {
-        let p = tree.world(center);
-        // Keep a small margin for point splats extending beyond the physical rings.
-        if settings.culling
-            && planes
-                .iter()
-                .any(|plane| plane.dot(p.extend(1.0)) < -radius * tree.scale() - 0.2)
-        {
-            continue;
-        }
-        let pixels =
-            (high.y - low.y) * tree.scale() * focal / ((p - camera.eye).dot(forward).max(NEAR));
-        let level = if (!settings.lod && settings.mode != Mode::DnaCompute) || pixels >= 360.0 {
-            0
-        } else if pixels >= 145.0 {
-            1
-        } else if pixels >= 67.0 {
-            2
-        } else if pixels >= 30.0 {
-            3
-        } else {
-            4
-        };
-        buckets[level].push(*tree);
-    }
-
-    let frustum_trees: usize = buckets.iter().map(Vec::len).sum();
-    let mut result = Plan {
-        trees: Vec::with_capacity(frustum_trees),
-        tiers: [Tier::zeroed(); TIERS],
-        draws: [Draw::zeroed(); TIERS],
-        frustum_trees,
-        scheduled_trees: 0,
-        candidates: 0,
-    };
-    let lod = [
-        (template_count, settings.axis, settings.radial),
-        (
-            850,
-            (settings.axis / 2).max(2),
-            (settings.radial / 2).max(6),
-        ),
-        (
-            320,
-            (settings.axis / 3).max(2),
-            (settings.radial / 3).max(4),
-        ),
-        (96, (settings.axis / 4).max(2), (settings.radial / 4).max(3)),
-        (32, (settings.axis / 6).max(2), (settings.radial / 6).max(3)),
-    ];
-    let requested = if settings.lod { lod } else { [lod[0]; TIERS] };
-
-    // Reserve proportional point shares when needed, with a larger share per nearby tree.
-    let samples = |(limit, axis, radial): (u32, u32, u32)| {
-        let radial = if settings.debug == 1 { 1 } else { radial };
-        (limit.min(template_count), axis, radial)
-    };
-    let desired: [u64; TIERS] = std::array::from_fn(|i| {
-        let (segments, axis, radial) = samples(requested[i]);
-        buckets[i].len() as u64 * u64::from(segments * axis * radial)
-    });
-    let total: u64 = desired.iter().sum();
-    let budget = u64::from(settings.point_budget());
-    let max_jobs = if settings.mode == Mode::DnaCompute {
-        MAX_JOBS.min(MAX_COMPUTE_JOBS)
-    } else {
-        MAX_JOBS
-    };
-    let mut allocated = 0;
-    for (i, bucket) in buckets.iter().enumerate() {
-        if bucket.is_empty() {
-            continue;
-        }
-        let count = bucket.len() as u32;
-        let (segments, axis, radial) = samples(requested[i]);
-        let share = if total > budget {
-            desired[i] * budget / total
-        } else {
-            desired[i]
-        };
-        let point_cost = u64::from(axis * radial);
-        let available_jobs = (share / point_cost).min(max_jobs - allocated) as u32;
-        let active_trees = count.min(available_jobs);
-        if active_trees == 0 {
-            continue;
-        }
-        let active_segments = segments.min(available_jobs / active_trees);
-        let candidates = active_trees * active_segments;
-        let first = result.candidates;
-        result.tiers[i] = Tier {
-            range: [
-                result.trees.len() as u32,
-                active_trees,
-                active_segments,
-                first,
-            ],
-            density: [axis, radial, candidates, first],
-        };
-        result.draws[i] = Draw {
-            vertices: axis * radial * 6,
-            instances: 0,
-            first_vertex: 0,
-            first_instance: first,
-        };
-        result
-            .trees
-            .extend_from_slice(&bucket[..active_trees as usize]);
-        result.scheduled_trees += active_trees as usize;
-        result.candidates += candidates;
-        allocated += u64::from(candidates);
-    }
-    result
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn every_preset_stays_inside_the_point_and_job_budgets() {
-        for count in COUNTS {
-            let places = placements(count, -0.25);
-            for lod in [false, true] {
-                for debug in [0, 1, 2] {
-                    let settings = Settings {
-                        count,
-                        lod,
-                        debug,
-                        ..Default::default()
-                    };
-                    let plan = plan(
-                        &places,
-                        Camera::overview(count),
-                        [1280, 720],
-                        [Vec3::new(-10.0, -0.25, -10.0), Vec3::new(10.0, 20.25, 10.0)],
-                        1327,
-                        settings,
-                    );
-                    assert!(plan.frustum_trees > 0);
-                    assert!(plan.base_points() <= settings.point_budget());
-                    assert!(u64::from(plan.candidates) <= MAX_COMPUTE_JOBS);
-                    for pair in plan
-                        .tiers
-                        .iter()
-                        .filter(|t| t.range[1] != 0)
-                        .collect::<Vec<_>>()
-                        .windows(2)
-                    {
-                        assert_eq!(pair[0].range[3] + pair[0].density[2], pair[1].range[3]);
-                    }
-                }
-            }
-        }
-    }
 }

@@ -17,9 +17,5 @@ struct GroundPixel {
 @fragment
 fn fs_ground(input: GroundVertex) -> GroundPixel {
     let ground = ground_site(input.ndc);
-    var visibility = 1.;
-    if ground.depth > 0. {
-        visibility = sun_visibility(ground.world);
-    }
-    return GroundPixel(ground.depth, vec4(ground_color(ground, visibility), 1.));
+    return GroundPixel(ground.depth, vec4(ground_color(ground, 1.), 1.));
 }

@@ -1,17 +1,8 @@
 use crate::{failure, Result, ROOT};
-use bytemuck::{Pod, Zeroable};
 use igor_renderer::glam::{Mat3, Quat, Vec3};
 use std::path::Path;
 
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-pub(crate) struct Cylinder {
-    pub start: [f32; 4],
-    pub end: [f32; 4],
-    pub frames: [u32; 4],
-    pub uv: [f32; 4],
-    pub options: [u32; 4],
-}
+use igor_renderer::PointCylinder as Cylinder;
 
 struct Segment {
     start: Vec3,
@@ -234,8 +225,23 @@ impl Asset {
         })
     }
 
-    pub fn template_bytes(&self) -> u64 {
-        std::mem::size_of_val(self.cylinders.as_slice()) as u64
+    pub fn area(&self) -> f32 {
+        use std::f32::consts::PI;
+        self.cylinders
+            .iter()
+            .map(|s| {
+                let r0 = s.start[3];
+                let r1 = s.end[3];
+                if s.options[2] == 1 {
+                    return 4.0 * PI * r0 * r0;
+                }
+                let length = Vec3::from_slice(&s.start).distance_squared(Vec3::from_slice(&s.end));
+                let lateral = PI * (r0 + r1) * (length + (r1 - r0).powi(2)).sqrt();
+                lateral
+                    + PI * (r0 * r0 * f32::from(s.options[1] & 1 != 0)
+                        + r1 * r1 * f32::from(s.options[1] & 2 != 0))
+            })
+            .sum()
     }
 
     pub fn segment_count(&self) -> u32 {
@@ -256,7 +262,7 @@ mod tests {
         assert_eq!(asset.file_bytes, 79_584);
         assert_eq!(asset.segment_count(), 1326);
         assert_eq!(asset.cylinders.len(), 1327);
-        assert_eq!(asset.template_bytes(), 106_160);
+        assert!(asset.area() > 0.0);
     }
 
     #[test]

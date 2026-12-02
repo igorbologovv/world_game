@@ -234,26 +234,27 @@ impl TreeGeometry {
         for node in scene.nodes() {
             self.load_node(path, blob, node, Mat4::IDENTITY, &mut primitives)?;
         }
-        self.add_model(primitives)
+        self.add_model(primitives, true)
     }
 
-    pub(crate) fn add_mesh(&mut self, parts: Vec<crate::MeshPart>) -> Result<f32, Box<dyn Error>> {
+    pub(crate) fn add_point_material(
+        &mut self, color: image::RgbaImage, factor: [f32; 4], alpha: Option<f32>,
+    ) -> Result<u32, Box<dyn Error>> {
+        let material = self.materials.len() as u32;
+        let base = self.textures.add_pixels(
+            color, [gltf::texture::WrappingMode::Repeat.into(); 2],
+        )?;
+        self.materials.push(Material { factor, base, normal: [0; 4],
+            params: [alpha.unwrap_or(-1.0), 1.0, 0.0, 0.0] });
+        Ok(material)
+    }
+
+    pub(crate) fn add_mesh(
+        &mut self, parts: Vec<crate::MeshPart>, build_surfels: bool,
+    ) -> Result<f32, Box<dyn Error>> {
         let mut primitives = Vec::with_capacity(parts.len());
         for part in parts {
-            let material = self.materials.len() as u32;
-            let base = self.textures.add_pixels(
-                part.color,
-                [
-                    gltf::texture::WrappingMode::Repeat.into(),
-                    gltf::texture::WrappingMode::Repeat.into(),
-                ],
-            )?;
-            self.materials.push(Material {
-                factor: part.factor,
-                base,
-                normal: [0; 4],
-                params: [part.alpha_cutoff.unwrap_or(-1.0), 1.0, 0.0, 0.0],
-            });
+            let material = self.add_point_material(part.color, part.factor, part.alpha_cutoff)?;
             let vertices = part
                 .positions
                 .into_iter()
@@ -273,10 +274,12 @@ impl TreeGeometry {
                 foliage: part.alpha_cutoff.is_some(),
             });
         }
-        self.add_model(primitives)
+        self.add_model(primitives, build_surfels)
     }
 
-    fn add_model(&mut self, primitives: Vec<Primitive>) -> Result<f32, Box<dyn Error>> {
+    fn add_model(
+        &mut self, primitives: Vec<Primitive>, build_surfels: bool,
+    ) -> Result<f32, Box<dyn Error>> {
         let mut lo = Vec3::splat(f32::INFINITY);
         let mut hi = Vec3::splat(f32::NEG_INFINITY);
         for v in primitives.iter().flat_map(|p| &p.vertices) {
@@ -321,7 +324,8 @@ impl TreeGeometry {
                 let v =
                     [triangle[0], triangle[1], triangle[2]].map(|i| primitive.vertices[i as usize]);
                 let points = v.map(|v| (v.pos - root) * scale + Vec3::new(8.0, 0.0, 8.0));
-                self.add_triangle(v, points, primitive.material, edge_limit, &mut scratch);
+                let surfels = build_surfels.then_some((edge_limit, &mut scratch));
+                self.add_triangle(v, points, primitive.material, surfels);
             }
         }
         Ok(scale)
@@ -428,8 +432,7 @@ impl TreeGeometry {
         v: [Vertex; 3],
         p: [Vec3; 3],
         material: u32,
-        edge_limit: f32,
-        stack: &mut Vec<[Vec3; 3]>,
+        surfels: Option<(f32, &mut Vec<[Vec3; 3]>)>,
     ) {
         let e1 = p[1] - p[0];
         let e2 = p[2] - p[0];
@@ -473,6 +476,9 @@ impl TreeGeometry {
             },
             has_tangent: has_tangent as u32,
         });
+        let Some((edge_limit, stack)) = surfels else {
+            return;
+        };
         stack.push(p);
         while let Some(p) = stack.pop() {
             let [a, b, c] = p;

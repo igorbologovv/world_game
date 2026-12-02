@@ -205,6 +205,12 @@ fn native_scene(pixel:vec2<f32>,tree:vec4<f32>,tree_z:f32)->FragmentOut{
  return FragmentOut(vec4<f32>(linear*p.atmosphere.x,1.0),z);
 }
 "#;
+// The two geometry sources specialize only the shared input decoder.
+fn point_shader(source: &str, packed_jobs: bool, packed_segments: bool, cylinders: bool) -> String {
+ format!("const CYLINDER_POINTS: bool = {cylinders};\n{}\n{}",
+    bit_packed::shader(source,packed_jobs,packed_segments),include_str!("point_cylinders.wgsl"))
+}
+
 impl PointRenderer{
  pub fn new(d:&wgpu::Device,q:&wgpu::Queue,models:&Models)->Result<Self,Error>{
   let limits=d.limits();
@@ -221,6 +227,10 @@ impl PointRenderer{
   if normals_requested&&!stable_normals{eprintln!("Igor stable recipe normals unavailable: fused PROC4 required");}
   if stable_normals{eprintln!("Igor stable recipe normals active (oct16, independent depth/tree reduction)");}
   let spatial=procedural&&env("IGOR_FOREST_SPATIAL_LOD",0u32)!=0;
+  let cylinders=models.point_sources.iter().any(packed_cache::Source::cylinders);
+  if cylinders&&(!procedural||spatial||models.point_sources.iter().any(|source|!source.cylinders())){
+   return Err("cylindrical points require PROC4, a uniform source kind and tree-level LOD".into());
+  }
   let packed_jobs=procedural&&env("IGOR_FOREST_PACK_JOBS",0u32)!=0;
   let pack_requested=procedural&&env("IGOR_FOREST_PACK_SEGMENTS",0u32)!=0;
   let packed_segments=pack_requested&&models.point_sources.iter().all(|s|s.recipes().len()<=bit_packed::DESCRIPTOR_LIMIT);
@@ -255,7 +265,7 @@ impl PointRenderer{
    let mut sectors=BTreeMap::<spatial_lod::Cell,spatial_lod::Sector>::new();
    if procedural{
     let original=source.recipes();
-    let normal_words=if stable_normals{Some(recipe_normals::append(original)?)}else{None};
+    let normal_words=if stable_normals&&!cylinders{Some(recipe_normals::append(original)?)}else{None};
     let words=normal_words.as_deref().unwrap_or(original);let bytes=words.len() as u64*4;
     if words.len()<=256||bytes>binding||static_bytes+bytes>budget{return Err("PROC4 per-model shared descriptors exceed GPU binding or budget".into());}
     palettes.push(upload(d,"Igor PROC4 shared recipes and palette",bytemuck::cast_slice(words)));
@@ -323,7 +333,7 @@ impl PointRenderer{
    entry(9,c,storage(true)),entry(10,c,wgpu::BindingType::Texture{sample_type:wgpu::TextureSampleType::Float{filterable:true},view_dimension:wgpu::TextureViewDimension::D2Array,multisampled:false}),entry(11,c,wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)),entry(12,c,storage(true)),
   ]});
   let pl=d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor{label:Some("Igor point compute layout"),bind_group_layouts:&[Some(&layout)],immediate_size:0});
-  let shader=d.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("Igor packed point shader"),source:wgpu::ShaderSource::Wgsl(bit_packed::shader(include_str!("point_forest.wgsl"),packed_jobs,packed_segments).into())});
+  let shader=d.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("Igor packed point shader"),source:wgpu::ShaderSource::Wgsl(point_shader(include_str!("point_forest.wgsl"),packed_jobs,packed_segments,cylinders).into())});
   let mut compute:Vec<wgpu::ComputePipeline>=["clear","depth","depth1","depth2","depth3","owner","hiz_fine","hiz_coarse","resolve","resolve_smooth","shadow_clear","shadow_paint","cull_jobs"].into_iter().map(|name|d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor{label:Some(name),layout:Some(&pl),module:&shader,entry_point:Some(name),compilation_options:Default::default(),cache:None})).collect();
   // No unsupported shader is compiled on devices without the native feature.
   let requested=env("IGOR_FOREST_FUSED",0u32)!=0;
@@ -339,7 +349,7 @@ impl PointRenderer{
    let (density,_)=density.split_once("fn paint(").expect("camera paint");
    let prefix=prefix.replace("var<storage,read_write> sun_depth:array<atomic<u32>>;","var<storage,read_write> fused_keys:array<atomic<u64>>;");
    let source=format!("{prefix}fn near_density({density}\n{}",include_str!("point_fused.wgsl"));
-   let module=d.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("Igor fused depth owner"),source:wgpu::ShaderSource::Wgsl(bit_packed::shader(&source,packed_jobs,packed_segments).into())});
+   let module=d.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("Igor fused depth owner"),source:wgpu::ShaderSource::Wgsl(point_shader(&source,packed_jobs,packed_segments,cylinders).into())});
    for name in ["fused_paint","fused_unpack"]{
     compute.push(d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor{label:Some(name),layout:Some(&pl),module:&module,entry_point:Some(name),compilation_options:Default::default(),cache:None}));
    }
@@ -856,6 +866,23 @@ impl PointRenderer{
    self.receiver.set_frame((clip*view_from_eye).inverse(),p.sun,p.shadow0,p.shadow1,[w as f32,h as f32]);
   }
   Ok(stats)
+ }
+ /// Set common bounds for regions and the point planner in a one-template comparison.
+ /// Bounds and surface area are in normalized model space.
+ pub fn set_comparison_profile(
+  &mut self, model: &mut crate::Model, bounds: [[f32; 3]; 2], area: f32,
+ ) -> Result<(), Error> {
+  let [lo, hi] = bounds.map(Vec3::from_array);
+  if self.templates.len() != 1 || model.index != 0
+      || !lo.is_finite() || !hi.is_finite() || !lo.cmplt(hi).all()
+      || !area.is_finite() || area <= 0.0 {
+   return Err("invalid single-model point comparison profile".into());
+  }
+  let template = &mut self.templates[0];
+  model.bounds = Bounds { lo, hi };
+  template.bounds = model.bounds;
+  template.spacing = (area / template.counts[0] as f32).sqrt();
+  Ok(())
  }
  /// Selected camera-pass instances by model, before GPU block and pixel culling.
  pub fn work(&self)->PointWork{self.work}

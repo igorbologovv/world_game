@@ -1,4 +1,0 @@
-mode,trees,visible_trees,scheduled_trees,visible_segments,joint_jobs,points_or_selected,budget,setup_ms,cpu_p50_ms,gpu_schedule_p50_ms,gpu_shadow_p50_ms,gpu_raster_p50_ms,gpu_resolve_p50_ms,gpu_total_p50_ms,frame_p50_ms,frame_p95_ms,gpu_mode_bytes
-PROC4,1,1,1,-,0,305393,2000000,213.163,0.023,0.283,0.006,0.054,0.006,0.349,0.542,0.656,59286120
-DNA-HW,1,1,1,35,0,1120,2000000,0.000,0.006,0.009,0.004,0.134,0.007,0.154,0.315,0.397,32955692
-DNA-C,1,1,1,35,0,1780689,2000000,0.000,0.009,0.017,0.008,6.255,0.046,6.326,6.486,6.699,12917316

@@ -78,9 +78,7 @@ pub(crate) fn run(options: Options) -> Result<()> {
         size,
         &options.tree,
         options.source,
-        &options.bark,
         false,
-        true,
     ))?;
     let target = graphics::offscreen(&graphics.device, size);
     let modes = options
@@ -100,12 +98,9 @@ pub(crate) fn run(options: Options) -> Result<()> {
         options.frames
     );
     eprintln!(
-        "DNA {} segments, source {} B, template {} B, frame buffers {} B, depth textures {} B",
+        "DNA {} segments, source files {} B",
         graphics.asset.segment_count(),
-        graphics.asset.file_bytes,
-        graphics.asset.template_bytes(),
-        graphics.temp_bytes(),
-        graphics.depth_bytes()
+        graphics.asset.file_bytes
     );
     if let Some(path) = &options.capture {
         std::fs::create_dir_all(path)?;
@@ -115,7 +110,8 @@ pub(crate) fn run(options: Options) -> Result<()> {
         None => Box::new(std::io::stdout()),
     };
     let mut csv = BufWriter::new(output);
-    writeln!(csv, "mode,trees,visible_trees,scheduled_trees,visible_segments,joint_jobs,points_or_selected,budget,setup_ms,cpu_p50_ms,gpu_schedule_p50_ms,gpu_shadow_p50_ms,gpu_raster_p50_ms,gpu_resolve_p50_ms,gpu_total_p50_ms,frame_p50_ms,frame_p95_ms,gpu_mode_bytes")?;
+    writeln!(csv,"mode,trees,visible_trees,blocks,selected_samples,budget,radius,smooth,setup_ms,cpu_p50_ms,gpu_compute_ms,gpu_composite_ms,gpu_total_ms,wall_p50_ms,wall_p95_ms,descriptor_bytes,cpu_source_bytes,gpu_mode_bytes")?;
+    let mut matched = std::collections::BTreeMap::new();
     for mode in modes {
         for &count in &counts {
             let mut settings = options.settings;
@@ -147,36 +143,47 @@ pub(crate) fn run(options: Options) -> Result<()> {
                     format!("{:.3}", median(results.iter().map(|(s, _)| field(*s))))
                 }
             };
-            let segments = stats
-                .segments
-                .map(|n| n.to_string())
-                .unwrap_or_else(|| "-".to_owned());
-            writeln!(
-                csv,
-                "{},{},{},{},{},{},{},{},{:.3},{:.3},{},{},{},{},{},{:.3},{:.3},{}",
-                mode.label(),
-                count,
-                stats.frustum_trees,
-                stats.scheduled_trees,
-                segments,
-                stats.joint_jobs,
+            let (descriptors, source) = graphics
+                .source_bytes()
+                .ok_or_else(|| failure("missing source accounting"))?;
+            let work = (
+                stats.visible_trees,
                 stats.points,
                 stats.budget,
+                stats.radius,
+                stats.smooth,
+            );
+            if let Some(reference) = matched.insert(count, work) {
+                if reference != work {
+                    return Err(failure(format!("unequal source render settings or selected samples at {count} trees: {reference:?} vs {work:?}")));
+                }
+            }
+            writeln!(
+                csv,
+                "{},{},{},{},{},{},{},{},{:.3},{:.3},{},{},{},{:.3},{:.3},{},{},{}",
+                mode.label(),
+                count,
+                stats.visible_trees,
+                stats.blocks,
+                stats.points,
+                stats.budget,
+                stats.radius,
+                stats.smooth,
                 stats.setup_ms,
                 median(results.iter().map(|(s, _)| s.cpu_ms)),
-                gpu(|s| s.gpu.unwrap().schedule),
-                gpu(|s| s.gpu.unwrap().shadow),
-                gpu(|s| s.gpu.unwrap().raster),
-                gpu(|s| s.gpu.unwrap().resolve),
+                gpu(|s| s.gpu.unwrap().compute),
+                gpu(|s| s.gpu.unwrap().composite),
                 gpu(|s| {
                     let t = s.gpu.unwrap();
-                    t.schedule + t.shadow + t.raster + t.resolve
+                    t.compute + t.composite
                 }),
                 median(results.iter().map(|(_, f)| *f)),
                 percentile(results.iter().map(|(_, f)| *f), 0.95),
+                descriptors,
+                source,
                 graphics
-                    .mode_bytes(mode)
-                    .map_or_else(|| "-".into(), |bytes| bytes.to_string()),
+                    .mode_bytes()
+                    .map_or_else(|| "-".into(), |bytes| bytes.to_string())
             )?;
             csv.flush()?;
             if let Some(path) = &options.capture {
@@ -187,28 +194,6 @@ pub(crate) fn run(options: Options) -> Result<()> {
                     &path.join(format!("{}-{count}.png", mode.label().to_lowercase())),
                 )?;
             }
-        }
-    }
-    if let Some(path) = options.capture.filter(|_| graphics.compute_available()) {
-        for count in counts {
-            let settings = crate::scene::Settings {
-                mode: Mode::DnaCompute,
-                count: 0,
-                shadows: false,
-                ..options.settings
-            };
-            let camera = if options.detail {
-                Camera::detail()
-            } else {
-                Camera::overview(count)
-            };
-            graphics.render(&target, camera, settings)?;
-            capture(
-                &graphics,
-                &target,
-                size,
-                &path.join(format!("ground-{count}.png")),
-            )?;
         }
     }
     Ok(())

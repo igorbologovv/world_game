@@ -81,7 +81,7 @@ fn palette(rs:&[Recipe])->([u32;256],Vec<u8>){
  }
  (colors,lut)
 }
-fn sample_hash(mut h:u32)->u32{h=(h^(h>>16)).wrapping_mul(0x7feb352d);h=(h^(h>>15)).wrapping_mul(0x846ca68b);h^(h>>16)}
+pub(crate) fn sample_hash(mut h:u32)->u32{h=(h^(h>>16)).wrapping_mul(0x7feb352d);h=(h^(h>>15)).wrapping_mul(0x846ca68b);h^(h>>16)}
 // 9 float words, three precomputed sequence phases, cell count, cell/color pairs.
 fn descriptor(words:&mut Vec<u32>,r:&Recipe,lut:&[u8],textured:bool)->u32{
  let start=words.len() as u32;
@@ -94,7 +94,7 @@ fn descriptor(words:&mut Vec<u32>,r:&Recipe,lut:&[u8],textured:bool)->u32{
  }
  start
 }
-fn decimate(counts:&[usize],target:usize)->Vec<usize>{
+pub(crate) fn decimate(counts:&[usize],target:usize)->Vec<usize>{
  let total=counts.iter().sum::<usize>();let mut sum=0u128;let mut prev=0;
  counts.iter().map(|&n|{sum+=n as u128*target as u128;let end=(sum/total as u128) as usize;let q=end-prev;prev=end;q}).collect()
 }

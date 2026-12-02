@@ -1,0 +1,234 @@
+//! Cylindrical point domains stored in the existing PROC4 page contract.
+//! The CPU emits descriptor ranges and conservative bounds only.
+
+use crate::dense_points::Block;
+use crate::packed_cache::{Page, Source, PROC_BLOCKS, PROC_WORDS};
+use crate::procedural_points::{decimate, sample_hash};
+use glam::Vec3;
+use std::f32::consts::PI;
+
+type Error = Box<dyn std::error::Error>;
+
+/// Analytic wood surface with transported end frames and an authored UV phase.
+#[derive(Clone, Copy)]
+pub struct PointCylinder {
+    /// Start center and radius in source-space meters.
+    pub start: [f32; 4],
+    /// End center and radius in source-space meters.
+    pub end: [f32; 4],
+    /// Two quaternions packed as pairs of snorm16 words at each end.
+    pub frames: [u32; 4],
+    /// U phase at each end followed by axial V at each end.
+    pub uv: [f32; 4],
+    /// Signed U repeats as bits, cap mask, sphere flag and source material ID.
+    pub options: [u32; 4],
+}
+
+const PALETTE: usize = 256;
+const WORDS: usize = 24;
+const MAX_DESCRIPTOR_WORDS: usize = 1 << 16;
+const BLOCK: usize = 512;
+
+struct Domain {
+    offset: u32,
+    area: f64,
+    lo: Vec3,
+    hi: Vec3,
+}
+
+fn emit_page(pages: &mut Vec<Page>, page: &mut Page) {
+    if !page.blocks.is_empty() {
+        let level = page.level;
+        pages.push(std::mem::replace(page, Page::empty(level)));
+    }
+}
+
+#[derive(Default)]
+struct PendingBlock {
+    ranges: Vec<[u32; 3]>,
+    count: usize,
+    bounds: Option<[Vec3; 2]>,
+}
+
+impl PendingBlock {
+    fn push(&mut self, domain: &Domain, offset: usize, count: usize) {
+        self.count += count;
+        self.ranges
+            .push([domain.offset, offset as u32, self.count as u32]);
+        let [lo, hi] = self.bounds.unwrap_or([domain.lo, domain.hi]);
+        self.bounds = Some([lo.min(domain.lo), hi.max(domain.hi)]);
+    }
+
+    fn flush(&mut self, page: &mut Page) {
+        let Some([lo, hi]) = self.bounds.take() else {
+            return;
+        };
+        page.blocks.push(Block {
+            lo: lo.to_array(),
+            hi: hi.to_array(),
+            start: page.points.len() as u32,
+            count: self.count as u32,
+        });
+        page.points.push(self.ranges.len() as u32);
+        page.points.extend(self.ranges.drain(..).flatten());
+        self.count = 0;
+    }
+}
+
+pub(crate) fn source(
+    cylinders: &[PointCylinder],
+    root: Vec3,
+    scale: f32,
+    material: u32,
+    count: usize,
+) -> Result<Source, Error> {
+    let origin = Vec3::new(8.0, 0.0, 8.0);
+    let mut recipes = vec![0; PALETTE];
+    let mut domains = Vec::new();
+    for cylinder in cylinders {
+        let a = (Vec3::from_slice(&cylinder.start) - root) * scale + origin;
+        let b = (Vec3::from_slice(&cylinder.end) - root) * scale + origin;
+        let r0 = cylinder.start[3] * scale;
+        let r1 = cylinder.end[3] * scale;
+        if !a.is_finite()
+            || !b.is_finite()
+            || !r0.is_finite()
+            || !r1.is_finite()
+            || r0 < 0.0
+            || r1 < 0.0
+            || cylinder.uv.iter().any(|v| !v.is_finite())
+        {
+            return Err("non-finite or negative cylindrical domain".into());
+        }
+        let [u0, u1, v0, v1] = cylinder.uv;
+        let repeats = cylinder.options[0] as i32 as f32;
+        let mut add = |kind, area: f32, lo, hi| -> Result<(), Error> {
+            if area <= 0.0 {
+                return Ok(());
+            }
+            if !area.is_finite() || recipes.len() + WORDS > MAX_DESCRIPTOR_WORDS {
+                return Err(
+                    "cylindrical sample descriptors exceed the 16-bit address field".into(),
+                );
+            }
+            let offset = recipes.len() as u32;
+            let (uv, delta) = match kind {
+                1 => ([u0, v0], [0.0, 0.0]),
+                2 => ([u1, v1], [0.0, 0.0]),
+                _ => ([u0, v0], [u1 - u0, v1 - v0]),
+            };
+            recipes.extend(a.extend(r0).to_array().map(f32::to_bits));
+            recipes.extend(b.extend(r1).to_array().map(f32::to_bits));
+            recipes.extend(cylinder.frames);
+            recipes.extend([kind, material]);
+            // Same affine UV header as a PROC4 recipe, with axial and angular parameters.
+            recipes.extend(
+                uv.into_iter()
+                    .chain(delta)
+                    .chain([repeats, 0.0])
+                    .map(f32::to_bits),
+            );
+            // Word 20 is baked light in PROC4. In a cylindrical sample it is derived from the tagged normal.
+            recipes.extend([0, sample_hash(offset), sample_hash(offset ^ 0x87654321), 0]);
+            domains.push(Domain {
+                offset,
+                area: f64::from(area),
+                lo,
+                hi,
+            });
+            Ok(())
+        };
+
+        if cylinder.options[2] == 1 {
+            add(3, 4.0 * PI * r0 * r0, a - r0, a + r0)?;
+        } else {
+            let slant = (a.distance_squared(b) + (r1 - r0).powi(2)).sqrt();
+            add(
+                0,
+                PI * (r0 + r1) * slant,
+                (a - r0).min(b - r1),
+                (a + r0).max(b + r1),
+            )?;
+            if cylinder.options[1] & 1 != 0 {
+                add(1, PI * r0 * r0, a - r0, a + r0)?;
+            }
+            if cylinder.options[1] & 2 != 0 {
+                add(2, PI * r1 * r1, b - r1, b + r1)?;
+            }
+        }
+    }
+    let area: f64 = domains.iter().map(|d| d.area).sum();
+    if area <= 0.0 || count == 0 {
+        return Err("empty cylinder point source".into());
+    }
+    // PROC4 uses Morton ordering so adjacent domains share blocks.
+    domains.sort_unstable_by_key(|domain| {
+        let q = (((domain.lo + domain.hi) * 0.5) * 4.0)
+            .floor()
+            .max(Vec3::ZERO)
+            .as_uvec3();
+        let mut key = 0u64;
+        for bit in 0..16 {
+            key |= u64::from((q.x >> bit) & 1) << (3 * bit);
+            key |= u64::from((q.y >> bit) & 1) << (3 * bit + 1);
+            key |= u64::from((q.z >> bit) & 1) << (3 * bit + 2);
+        }
+        key
+    });
+    let mut cumulative = 0.0;
+    let mut previous = 0;
+    let mut quotas: Vec<_> = domains
+        .iter()
+        .enumerate()
+        .map(|(i, domain)| {
+            cumulative += domain.area;
+            let end = if i + 1 == domains.len() {
+                count
+            } else {
+                ((cumulative / area * count as f64) as usize).clamp(previous, count)
+            };
+            let quota = end - previous;
+            previous = end;
+            quota
+        })
+        .collect();
+    let mut pages = Vec::new();
+    let mut counts = Vec::new();
+    let mut total = count;
+    loop {
+        let mut page = Page::empty(counts.len());
+        counts.push(total);
+        let mut pending = PendingBlock::default();
+        for (domain, &quota) in domains.iter().zip(&quotas) {
+            let mut offset = 0;
+            while offset < quota {
+                if page.blocks.len() >= PROC_BLOCKS
+                    || page.points.len() + 1 + (pending.ranges.len() + 1) * 3 > PROC_WORDS
+                {
+                    pending.flush(&mut page);
+                    emit_page(&mut pages, &mut page);
+                }
+                let n = (quota - offset).min(BLOCK - pending.count);
+                pending.push(domain, offset, n);
+                offset += n;
+                if pending.count == BLOCK {
+                    pending.flush(&mut page);
+                }
+            }
+        }
+        pending.flush(&mut page);
+        emit_page(&mut pages, &mut page);
+        if total <= 256 {
+            break;
+        }
+        total = total.div_ceil(4);
+        quotas = decimate(&quotas, total);
+    }
+    Ok(Source::Memory {
+        spacing: (area / count as f64).sqrt() as f32,
+        counts,
+        pages,
+        recipes,
+        cylinders: true,
+    })
+}

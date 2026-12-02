@@ -170,10 +170,6 @@ impl Overlay {
         );
     }
 
-    pub fn image_view(&self) -> wgpu::TextureView {
-        self.image.create_view(&Default::default())
-    }
-
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.group, &[]);

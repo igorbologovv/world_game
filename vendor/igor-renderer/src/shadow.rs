@@ -119,6 +119,7 @@ fn point_radius(p: &Point) -> f32 {
 }
 /// Static directional shadow field, indexed by projection onto y=0.
 /// RGBA channels represent four height bands in the streamed region.
+#[derive(Default)]
 pub(crate) struct ShadowField {
     pub width: u32,
     pub height: u32,

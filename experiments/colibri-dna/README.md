@@ -1,100 +1,72 @@
-# Colibri DNA tree demo
+# Colibri DNA point-source experiment
 
-The standalone Vulkan window compares **PROC4**, **DNA-HW** hardware splats and **DNA-C** compute splats on the same wood-only Hero Oak asset. Press **Tab** to cycle through them with the camera and tree positions held in place.
+The standalone window compares two sources for the original Colibri PROC4 point renderer. **PROC4** evaluates surface recipes built from the authored oak. **DNA** evaluates tapered cylinders from the converted oak. Press **Tab** to change the source while keeping the camera, placements, and render settings.
 
-![DNA-C window with live segment, sample, and timing stats](benchmarks/compute-window.jpg)
+![DNA source selected in the standalone benchmark window](benchmarks/window.jpg)
 
 ## Run
 
-From the repository root, use a Vulkan driver and an X11 or XWayland session. DNA-C requires 64-bit shader atomics and an RGBA8 or BGRA8 presentation surface with copy support. The window uses DNA-HW if those features are unavailable. The overlay finds DejaVu Sans Mono in standard Arch and Debian locations. Set `COLIBRI_FONT` to use another TTF file.
+From the repository root, use a Vulkan driver and an X11 or XWayland session. `COLIBRI_FONT` can override the default DejaVu Sans Mono overlay font.
 
 ```bash
 cargo run --release --locked --manifest-path experiments/colibri-dna/Cargo.toml
 ```
 
-The window opens in DNA-C on one tree. Use `-- --mode proc4`, `-- --mode dna-hw` or `-- --mode dna-compute --count 10000` to select the initial mode and scene. The old `dna` option still selects DNA-HW. `--tree DIR` loads another pair of PTRE/PTUV files. `--source GLB` supplies the wood reference and `--bark DIR` supplies `albedo.png` and `normal.png`.
+The window opens in DNA mode on one tree. Use `-- --mode proc4` or `-- --mode dna --count 10000` to change the initial scene. `--tree DIR` selects the PTRE and PTUV pair. `--source GLB` selects the paired PROC4 geometry reference and the original bark albedo and color factor used by both sources. DNA reads reference bounds and material metadata from the GLB and uses the PTRE/PTUV data to evaluate all wood points.
 
 | Control | Action |
 | --- | --- |
-| `1`–`5` | 1, 100, 1,000, 7,000 or 10,000 trees, with the corresponding overview |
-| `Tab` | PROC4 → DNA-HW → DNA-C |
+| `Tab` | Switch between the PROC4 and DNA point sources |
+| `1`–`5` | Select 1, 100, 1,000, 7,000 or 10,000 trees |
 | `WASD`, `Q/E` | Fly forward, sideways or vertically |
 | Right mouse drag or arrows | Look around |
 | `Shift`, wheel | Move faster or dolly along the view |
 | `F1`, `F2` | Overview or close bark inspection |
-| `L`, `H` | LOD and directional shadows |
-| `C`, `T`, `R` | DNA frustum culling, bark textures and normal-map shading |
-| `-` / `=`, `[` / `]` | DNA axial and circumferential sampling. In DNA-C these are floors for close trees. |
-| `,` / `.` | Point budget preset from 0.5 to 8 million |
-| `B`, `P` | DNA skeleton or fixed-size point view |
+| `L`, `H` | Toggle common tree LOD or directional shadows |
+| `,` / `.` | Change the common point budget preset (0.5–8 million) |
 | `Esc` | Close |
 
-## Rendering paths
+## Verify the shared rendering path
 
-The CPU shares the same PTRE/PTUV loader, quantized joint frames, segment ranking and placement planner between the two DNA modes. The tree input is 79,584 bytes and the GPU template is 106,160 bytes, including the derived junction sphere. CPU frustum culling selects trees and reserves floor samples within the budget. The DNA shaders share the parametric surface, UV, normal-map shading and segment culling functions.
+1. `Forest::new` switches the model import between `add_point_mesh` and `add_point_cylinders`. Both use the same `PointRenderer`, placement code, and `prepare` and `draw` calls. They share the original camera, point budget, tree-level LOD, culling, near-density layers, and shadow settings. The demo supplies the same union bounds and nominal sample spacing to both planners. [Source selection and setup](src/baseline.rs) · [Shared frame](src/graphics.rs)
+2. The CPU builds cylinder domain descriptors and virtual sample ranges. Each GPU lane retrieves its range and sequence index through the existing `local_sample` function, then evaluates the surface position and UVs from the indexed recipe or the analytic domain. DNA carries the derived normal alongside its descriptor address in the per-lane sample. The cylindrical shader defines functions only, with no entry point, storage writes, geometry draw, or sample-position buffer. [Domain descriptors](../../vendor/igor-renderer/src/cylinder_points.rs) · [Source decoding](../../vendor/igor-renderer/src/point_forest.wgsl#L232) · [Cylindrical evaluator](../../vendor/igor-renderer/src/point_cylinders.wgsl)
+3. The original `fused_paint` projects the sample and reduces depth and owner with the same atomic key. The original texture lookup, mask, shading, shadow paint, `resolve` and `resolve_smooth` still run for both sources. The geometry path uses the original point footprint, with no triangle, quad or billboard generation. The original final screen composite presents the resolved pixels. The standalone ground and HUD are shared screen passes. [Original fused compute shader](../../vendor/igor-renderer/src/point_fused.wgsl) · [Shared shadow, shading and resolve](../../vendor/igor-renderer/src/point_forest.wgsl) · [Pipeline construction](../../vendor/igor-renderer/src/point_gpu.rs#L209)
 
-- **DNA-C** first computes a sampling grid for each visible segment from its projected axial length and projected circumference. The target spacing is 1.12 px. Available budget above the floor is split in proportion to each segment’s extra demand. A close trunk can use a finer grid than a distant tree because owner IDs assign the spare bits to site indices. The raster kernels evaluate positions directly from segments, project them and test round footprints between 0.86 and 1.55 px in radius. An atomic max packs reverse-Z depth and owner into each pixel’s 64-bit winner, following Colibri’s fused visibility reduction. The owner identifies a segment job and sample index. Color resolve re-evaluates the winning sample’s normal and UV, shades it, and writes the packed output color. It also shades the flat ground and blends the window HUD. Presentation is a buffer-to-texture copy. Shadow rendering uses a separate compute sun-depth buffer. The mode submits zero graphics draws and uses no point-position buffer. [Compute shader](src/dna_compute.wgsl) · [Compute passes](src/compute.rs)
-- **DNA-HW** retains the original density and rasterization. The vertex shader generates two triangles per sample, and the fragment shader masks each quad to a tangent-oriented disk. Its footprint follows the gap between samples, which can create elongated patches at low axial density. [Hardware shader](src/dna.wgsl)
-- **PROC4** uses the existing public `igor_renderer::PointRenderer` with the original GLB’s wood triangles, vertex normals, albedo and UVs. The demo undoes the GLB normalization in the placement transforms. PROC4’s recipe scheduling, Hi-Z buffers and resolve are tied to its internal input format. DNA-C adopts its fused pixel winner and resolve approach with a segment/sample owner and shares the demo’s camera and timing infrastructure. The reference recipe cache is under `.igor-cache/colibri-dna-proc4`. [PROC4 reference setup](src/baseline.rs) · [Colibri fused rasterizer](../../vendor/igor-renderer/src/point_fused.wgsl)
-
-The overlay shows FPS, CPU preparation, GPU stages, tree and GPU-accepted segment counts, sample sites, current budget and memory. DNA-C separates GPU scheduling, shadow, sample generation with rasterization, and color resolve with the final copy. PROC4’s reported samples are selected recipe samples before internal GPU rejection. Both DNA modes count scheduled surface sites before per-site clipping.
+`point_fused.wgsl` matched revision `b9339ce` byte for byte. Removing the three source-decoding guards in `recipe_word`, `recipe_normal`, and `local_sample` also reproduced that revision's `point_forest.wgsl` byte for byte.
 
 ## Matched-camera benchmark
 
-[Render comparison](benchmarks/compute-comparison.jpg) · [Overview CSV](benchmarks/compute-overview.csv) · [Close-up CSV](benchmarks/compute-close.csv) · [Silhouette measurements](benchmarks/compute-coverage.csv)
+[Render comparison](benchmarks/comparison.jpg) · [Overview CSV](benchmarks/rx6750xt.csv) · [Close-up CSV](benchmarks/close.csv) · [Shadow check CSV](benchmarks/shadows.csv)
 
-| View | PROC4 GPU / wall ms | DNA-HW GPU / wall ms | DNA-C GPU / wall ms |
-| --- | ---: | ---: | ---: |
-| 1 trees | 0.40 / 0.60 | 0.38 / 0.53 | 0.36 / 0.49 |
-| 100 trees | 0.58 / 0.96 | 2.04 / 2.20 | 0.47 / 0.60 |
-| 1,000 trees | 0.53 / 0.96 | 10.39 / 10.59 | 1.97 / 2.12 |
-| 7,000 trees | 1.74 / 3.17 | 10.47 / 10.81 | 1.52 / 1.74 |
-| 10,000 trees | 1.76 / 3.60 | 10.60 / 10.98 | 1.46 / 1.81 |
-| Bark close-up | 0.35 / 0.54 | 0.15 / 0.32 | 6.33 / 6.49 |
-
-| View | PROC4 selected | DNA-HW sites | DNA-C sites | PROC4 / DNA-HW / DNA-C MiB |
+| View | Selected samples per source | PROC4 GPU ms | DNA GPU ms | PROC4 / DNA GPU MiB |
 | --- | ---: | ---: | ---: | ---: |
-| 1 trees | 265,621 | 169,856 | 266,417 | 56.5 / 31.4 / 12.3 |
-| 100 trees | 522,526 | 1,592,400 | 1,717,884 | 56.5 / 31.4 / 16.3 |
-| 1,000 trees | 466,796 | 7,992,000 | 7,995,420 | 56.7 / 31.4 / 28.3 |
-| 7,000 trees | 434,000 | 7,980,000 | 7,980,990 | 57.4 / 31.4 / 28.3 |
-| 10,000 trees | 410,000 | 7,920,000 | 7,920,000 | 58.5 / 31.4 / 28.3 |
-| Bark close-up | 305,393 | 1,120 | 1,780,689 | 56.5 / 31.4 / 12.3 |
+| 1 tree | 1,000,000 | 0.441 | 0.503 | 56.6 / 44.5 |
+| 100 trees | 537,174 | 0.609 | 0.526 | 56.6 / 44.6 |
+| 1,000 trees | 500,468 | 0.591 | 0.619 | 56.7 / 44.6 |
+| 7,000 trees | 1,715,000 | 4.621 | 3.819 | 57.6 / 45.6 |
+| 10,000 trees | 2,450,000 | 5.579 | 4.723 | 58.7 / 46.6 |
+| Bark close-up | 1,000,000 | 0.462 | 0.488 | 56.6 / 44.6 |
 
-The tables show per-frame medians. At 10,000 trees, DNA-C spent 0.039 ms scheduling, 1.362 ms sampling and splatting, and 0.049 ms resolving and copying color. Its foreground covered 78,114 pixels, compared with 71,333 for DNA-HW and 94,543 for PROC4. DNA-C’s 10,000-tree silhouette IoU was 91% with DNA-HW and 63% with PROC4.
+The RX 6750 XT run used Mesa RADV 26.2.5 and a Ryzen 7 5700X, 1280 × 720, a one-million-site source template, and a four-million-site frame budget. Each mode used the same deterministic camera, placements, resolution, radius setting of 2 px, smooth resolve, tree LOD and culling. Shadows were off for the main runs. The harness checks visible tree counts, selected sample counts, footprint settings, and point budgets across both sources and fails on a mismatch. Selected samples count scheduled sites before GPU visibility tests. The CSV separates GPU compute (including on-demand geometry evaluation, culling, rasterization, and resolve) from ground and final composition. It records 120 measured frames after 24 warm-up frames for each main run, with completion of each offscreen submission before starting the next measurement.
 
-At the 2 × 16 bark close-up, DNA-C reached 97% silhouette IoU with DNA-HW and 89% with PROC4. It generated 1.78 million sites to fill the trunk with bounded footprints and took 6.33 ms GPU time. The hardware mode shaded 1,120 sites using much larger tangent-aligned patches. This close-up is the expensive case for adaptive sampling.
+The oak has 1,326 tapered segments. PTRE/PTUV occupy 79,584 bytes on disk. The CPU point-source data are 450,788 bytes for DNA and 13,293,428 bytes for PROC4, including runtime descriptors and virtual page metadata. Runtime descriptor bytes alone are 205,984 and 11,246,140 respectively. Allocated GPU memory in the CSV is the active `Igor` allocator usage plus the shared camera depth and timestamp readback. It includes the bark atlas, visibility and resolve resources and excludes the shared color target, HUD, allocator reserve, and CPU data. The conversion and source-size figures refer to wood only.
 
-Each case uses identical object placements, camera and 1280 × 720 output across modes. Shadows are off. Each row has 120 measured frames after 24 warm-up frames on an RX 6750 XT with Mesa RADV 26.2.5 and a Ryzen 7 5700X. The offscreen test waits for every submission, without display refresh, HUD or screenshot overhead in the reported times.
-
-For silhouette matching, the single-tree overview uses the default DNA 8 × 16 grid floor and a 2 million DNA budget. The close-up uses a 2 × 16 floor. The forest overviews keep higher DNA segment detail through the same 2 × 6 floor with LOD reductions off, a 2 million budget for 100 trees and an 8 million budget from 1,000 trees up. DNA-C still adapts its grid. PROC4 uses spatial LOD and the fused path, one million recipe points per template, and a one-pixel splat with smoothing disabled. For 7,000 and 10,000 trees it uses zero added splat radius and far/horizon strides of 4 and 6 respectively. This reduces the wide-view coverage gap while keeping the reference shader and LOD pipeline in use.
-
-Coverage measures how many pixels differ by more than 12 values in any 8-bit RGB channel from the matching ground-only image. Intersection over union (IoU) measures agreement between the foreground masks. This matches visible coverage approximately. It leaves differences in twig visibility, texture filtering, depth and the way points fill the silhouette. [Coverage script](benchmarks/coverage.py)
-
-### Memory accounting
-
-GPU bytes include the active backend’s template, textures, scheduling, visibility and output staging buffers, plus its depth resources and readback. DNA figures sum the resource sizes requested by the demo. PROC4 uses the native allocator’s live allocations labelled `Igor` plus camera depth and readback. They exclude the common presentation target, the UI texture, inactive mode allocations, allocator reserve and CPU memory. DNA-HW retains its 16 MiB sun texture even with shadows off. DNA-C allocates its sun buffer when shadows are enabled. DNA-C’s reusable segment-work buffer grows with candidate count and its per-pixel buffers scale with resolution.
+The one-tree images show similar silhouettes, with visible differences in bark UVs and branch junctions. The close-up resolves the cylindrical surface with the same footprint and budget as PROC4. The forest images retain differences in coverage and bark brightness from the evaluated geometry and normals. At very short camera distances or low budgets, the shared footprint can leave gaps. The original albedo, each source's UVs, and geometry normals feed the shared PROC4 shading. The sample uses one wood material and omits foliage and the GLB normal map. The experiment uses tree-level LOD because the optional PROC4 spatial repacker expects indexed-recipe headers. The current DNA descriptor address limits a template to 2,720 domains, including caps and junctions. The comparison profile is local to the standalone demo.
 
 ### Reproduce
 
 ```bash
 CARGO_TARGET_DIR=target/colibri-dna cargo build --release --locked \
   --manifest-path experiments/colibri-dna/Cargo.toml
-bash experiments/colibri-dna/benchmarks/run-compute.sh \
-  target/colibri-dna/release/colibri-dna target/colibri-captures
-python experiments/colibri-dna/benchmarks/coverage.py target/colibri-captures \
-  > target/colibri-captures/coverage.csv
-```
-
-The coverage script requires NumPy and Pillow. Use the binary’s `--bench --mode all` for a quick run with the interactive defaults. `--capture` also saves a ground-only reference for each camera. The [earlier two-mode measurements](benchmarks/rx6750xt.csv) used different forest coverage settings.
-
-### Limits
-
-- The hard budget and per-segment limits can leave gaps if the camera gets very close or a dense scene uses a small budget. The footprint stays round and bounded under that pressure.
-- Compute splats use center depth with nearest-winner visibility. Point sampling and depth ties can expose minor differences at fork seams and twig edges. The caps and local sun map use sampled approximations. The sun map uses the camera-scheduled segments.
-- The demo uses one wood material and omits foliage. The DNA modes use the original normal map. The material submitted through PROC4’s public mesh API uses albedo and vertex normals.
-- This is a standalone stress test on flat ground. The planet scene and its lighting, terrain, and forest systems have their own workload.
-
-```bash
+mkdir -p target/colibri-captures
+target/colibri-dna/release/colibri-dna --bench --mode all --frames 120 --warmup 24 \
+  --csv target/colibri-captures/overview.csv --capture target/colibri-captures/overview
+target/colibri-dna/release/colibri-dna --bench --mode all --count 1 --detail \
+  --frames 120 --warmup 24 --csv target/colibri-captures/detail.csv \
+  --capture target/colibri-captures/detail
+target/colibri-dna/release/colibri-dna --bench --mode all --count 1 --shadows \
+  --size 1361x769 --frames 20 --warmup 8 --csv target/colibri-captures/shadows.csv
 cargo test --release --locked --manifest-path experiments/colibri-dna/Cargo.toml
 ```
+
+The first PROC4 run builds its recipe cache in `.igor-cache/colibri-dna-proc4`. The window reports the active source's preparation and GPU stage times alongside the selected sample count and point budget.

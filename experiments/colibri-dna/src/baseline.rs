@@ -1,64 +1,115 @@
-use crate::{failure, scene, Result, ROOT_PATH};
+use crate::{asset::Asset, failure, scene, Result, ROOT_PATH};
 use igor_renderer::glam::{Vec3, Vec4};
 use igor_renderer::{
-    Camera, Effects, MeshPart, Model, Models, PipelineKey, PointRegion, PointRenderer, PointView,
-    Region, Tree,
+    Camera, Effects, MeshPart, Model, ModelDimensions, Models, PipelineKey, PointRegion,
+    PointRenderer, PointView, Region, Tree,
 };
 use std::collections::BTreeMap;
 use std::path::Path;
 
-pub(crate) struct Baseline {
+pub(crate) struct Forest {
     pub renderer: PointRenderer,
-    models: Models,
+    pub descriptor_bytes: u64,
+    pub source_bytes: u64,
     model: Model,
     source_root: Vec3,
     regions: Vec<Region>,
 }
 
-fn read_model(path: &Path, material: u32) -> Result<(Vec<MeshPart>, Vec3)> {
-    let source = gltf::Gltf::open(path)?;
-    let blob = source
+pub(crate) struct Reference {
+    pub bounds: [Vec3; 2],
+    pub root: Vec3,
+}
+
+impl Reference {
+    pub fn read(path: &Path, material: u32) -> Result<Self> {
+        let document = gltf::Gltf::open(path)?;
+        let scene = document
+            .default_scene()
+            .ok_or_else(|| failure("GLB scene missing"))?;
+        let mut bounds = [Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)];
+        for node in scene.nodes() {
+            reference_bounds(
+                node,
+                igor_renderer::glam::Mat4::IDENTITY,
+                material,
+                &mut bounds,
+            );
+        }
+        let [lo, hi] = bounds;
+        if !lo.is_finite() || !hi.is_finite() || !lo.cmplt(hi).all() {
+            return Err(failure(
+                "wood position accessor bounds are missing or invalid",
+            ));
+        }
+        Ok(Self {
+            bounds,
+            root: ((lo + hi) * 0.5).with_y(lo.y),
+        })
+    }
+}
+
+fn reference_bounds(
+    node: gltf::Node<'_>,
+    parent: igor_renderer::glam::Mat4,
+    wood: u32,
+    bounds: &mut [Vec3; 2],
+) {
+    use igor_renderer::glam::Mat4;
+    let world = parent * Mat4::from_cols_array_2d(&node.transform().matrix());
+    if let Some(mesh) = node.mesh() {
+        for p in mesh
+            .primitives()
+            .filter(|p| p.material().index() == Some(wood as usize))
+        {
+            let range = p.bounding_box();
+            for bits in 0..8 {
+                let p = Vec3::from_array(std::array::from_fn(|i| {
+                    if bits & (1 << i) == 0 {
+                        range.min[i]
+                    } else {
+                        range.max[i]
+                    }
+                }));
+                let p = world.transform_point3(p);
+                bounds[0] = bounds[0].min(p);
+                bounds[1] = bounds[1].max(p);
+            }
+        }
+    }
+    for child in node.children() {
+        reference_bounds(child, world, wood, bounds);
+    }
+}
+
+fn bark(
+    document: &gltf::Gltf,
+    path: &Path,
+    material: gltf::Material<'_>,
+) -> Result<(image::RgbaImage, [f32; 4])> {
+    let blob = document
         .blob
         .as_deref()
         .ok_or_else(|| failure("GLB buffer missing"))?;
-    let root = source
-        .default_scene()
-        .ok_or_else(|| failure("GLB scene missing"))?;
-    let mut parts = Vec::new();
-    for node in root.nodes() {
-        read_node(
-            path,
-            blob,
-            node,
-            igor_renderer::glam::Mat4::IDENTITY,
-            material,
-            &mut parts,
-        )?;
-    }
-    if parts.is_empty() {
-        return Err(failure(format!(
-            "wood material {material} missing from {}",
-            path.display()
-        )));
-    }
-
-    let mut low = Vec3::splat(f32::INFINITY);
-    let mut high = Vec3::splat(f32::NEG_INFINITY);
-    for p in parts
-        .iter()
-        .flat_map(|p| &p.positions)
-        .copied()
-        .map(Vec3::from_array)
+    let pbr = material.pbr_metallic_roughness();
+    let color = match pbr
+        .base_color_texture()
+        .map(|t| t.texture().source().source())
     {
-        low = low.min(p);
-        high = high.max(p);
-    }
-    Ok((parts, ((low + high) * 0.5).with_y(low.y)))
+        Some(gltf::image::Source::View { view, .. }) => {
+            image::load_from_memory(&blob[view.offset()..view.offset() + view.length()])?.to_rgba8()
+        }
+        Some(gltf::image::Source::Uri { uri, .. }) => {
+            image::open(path.with_file_name(uri))?.to_rgba8()
+        }
+        None => image::RgbaImage::from_pixel(1, 1, image::Rgba([255; 4])),
+    };
+    Ok((color, pbr.base_color_factor()))
 }
 
 fn read_node(
     path: &Path,
-    blob: &[u8],
+    document: &gltf::Gltf,
     node: gltf::Node<'_>,
     parent: igor_renderer::glam::Mat4,
     wood: u32,
@@ -67,6 +118,10 @@ fn read_node(
     use igor_renderer::glam::Mat4;
     let world = parent * Mat4::from_cols_array_2d(&node.transform().matrix());
     let normals = world.inverse().transpose();
+    let blob = document
+        .blob
+        .as_deref()
+        .ok_or_else(|| failure("GLB buffer missing"))?;
     if let Some(mesh) = node.mesh() {
         for p in mesh.primitives() {
             let material = p.material();
@@ -111,29 +166,20 @@ fn read_node(
                     triangle.swap(1, 2);
                 }
             }
-            let color = match base.map(|t| t.texture().source().source()) {
-                Some(gltf::image::Source::View { view, .. }) => {
-                    image::load_from_memory(&blob[view.offset()..view.offset() + view.length()])?
-                        .to_rgba8()
-                }
-                Some(gltf::image::Source::Uri { uri, .. }) => {
-                    image::open(path.with_file_name(uri))?.to_rgba8()
-                }
-                None => image::RgbaImage::from_pixel(1, 1, image::Rgba([255; 4])),
-            };
+            let (color, factor) = bark(document, path, material)?;
             parts.push(MeshPart {
                 positions,
                 normals,
                 uvs,
                 indices,
                 color,
-                factor: pbr.base_color_factor(),
+                factor,
                 alpha_cutoff: None,
             });
         }
     }
     for child in node.children() {
-        read_node(path, blob, child, world, wood, parts)?;
+        read_node(path, document, child, world, wood, parts)?;
     }
     Ok(())
 }
@@ -151,7 +197,6 @@ pub(crate) fn configure() {
         ("IGOR_PROCEDURAL_POINTS", "4"),
         ("IGOR_DENSE_POINTS", "1000000"),
         ("IGOR_FOREST_FUSED", "1"),
-        ("IGOR_FOREST_SPATIAL_LOD", "1"),
         ("IGOR_FOREST_PACK_JOBS", "1"),
         ("IGOR_FOREST_PACK_SEGMENTS", "1"),
         ("IGOR_FOREST_HIERARCHY", "1"),
@@ -162,33 +207,76 @@ pub(crate) fn configure() {
         ("IGOR_WIND", "0"),
         ("IGOR_AO", "0"),
         ("IGOR_FOG_DENSITY", "0"),
-        ("IGOR_SHADOW_METERS", "4"),
     ] {
         if std::env::var_os(name).is_none() {
             std::env::set_var(name, value);
         }
     }
+    // Source-independent planning. Both sources use the original tree/block planner.
+    std::env::set_var("IGOR_FOREST_SPATIAL_LOD", "0");
+    std::env::set_var("IGOR_SUPERSORTED_BLOCKS", "0");
 }
 
-impl Baseline {
+impl Forest {
     pub fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        source: &Path,
-        material: u32,
+        path: &Path,
+        asset: &Asset,
+        reference: &Reference,
+        mode: scene::Mode,
     ) -> Result<Self> {
-        let (parts, source_root) = read_model(source, material)?;
+        let glb = gltf::Gltf::open(path)?;
         let mut models = Models::new(1);
-        let model = models.add(parts)?;
-        let renderer = PointRenderer::new(device, queue, &models)?;
-        if renderer.procedural_mode() != 4 {
-            return Err(failure("PROC4 reference requires IGOR_PROCEDURAL_POINTS=4"));
+        let source_bounds = reference.bounds.map(|p| p.to_array());
+        let mut model = match mode {
+            scene::Mode::Proc4 => {
+                let mut parts = Vec::new();
+                for node in glb
+                    .default_scene()
+                    .ok_or_else(|| failure("GLB scene missing"))?
+                    .nodes()
+                {
+                    read_node(
+                        path,
+                        &glb,
+                        node,
+                        igor_renderer::glam::Mat4::IDENTITY,
+                        asset.material,
+                        &mut parts,
+                    )?;
+                }
+                models.add_point_mesh(parts)?
+            }
+            scene::Mode::Dna => {
+                let material = glb
+                    .materials()
+                    .nth(asset.material as usize)
+                    .ok_or_else(|| failure("wood material missing"))?;
+                let (color, factor) = bark(&glb, path, material)?;
+                models.add_point_cylinders(&asset.cylinders, source_bounds, color, factor)?
+            }
+        };
+        let (descriptor_bytes, source_bytes) = models
+            .point_source_bytes(model)
+            .ok_or_else(|| failure("point source counts unavailable"))?;
+        let mut renderer = PointRenderer::new(device, queue, &models)?;
+        let scale = ModelDimensions::measure_positions(source_bounds)?.source_scale;
+        if renderer.procedural_mode() != 4 || scale != model.dimensions().source_scale {
+            return Err(failure("shared PROC4 source normalization differs"));
         }
+        let normalized = [
+            reference.bounds[0].min(asset.low),
+            reference.bounds[1].max(asset.high),
+        ]
+        .map(|p| ((p - reference.root) * scale + Vec3::new(8.0, 0.0, 8.0)).to_array());
+        renderer.set_comparison_profile(&mut model, normalized, asset.area() * scale * scale)?;
         Ok(Self {
             renderer,
-            models,
+            descriptor_bytes,
+            source_bytes,
             model,
-            source_root,
+            source_root: reference.root,
             regions: Vec::new(),
         })
     }
@@ -214,9 +302,7 @@ impl Baseline {
         self.regions = tiles
             .values()
             .map(|trees| {
-                // Skip the separate hybrid-canopy shadow bake. The public point path
-                // builds its own sun depth map from the camera light at runtime.
-                Region::new(trees, &self.models, Effects::default(), -Vec3::Y)
+                Region::for_points(trees, Effects::default())
                     .ok_or_else(|| failure("cannot create PROC4 region"))
             })
             .collect::<Result<Vec<_>>>()?;

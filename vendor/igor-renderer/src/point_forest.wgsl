@@ -230,6 +230,7 @@ fn wrap_uv(t:f32,mode:u32)->f32{
 // Mode 4 segment offsets address the shared descriptor tail of binding 3.
 // Old modes keep their page-local descriptors and unchanged sampling math.
 fn recipe_word(i:u32)->u32{
+ if CYLINDER_POINTS{return cylinder_word(i);}
  if p.lighting.w>3.5{return palette[i];}
  return points[i];
 }
@@ -252,6 +253,7 @@ fn oct_encode(n:vec3<f32>)->u32{
  return q.x|(q.y<<8u);
 }
 fn recipe_normal(d:u32,job:Job)->u32{
+ if CYLINDER_POINTS{return oct_encode(rotate_point(oct_decode(d>>16u),job.rotation));}
  let base=palette[arrayLength(&palette)-1u];
  let word=palette[base+d/32u];
  let code=(word>>(((d/16u)&1u)*16u))&65535u;
@@ -308,6 +310,7 @@ fn local_sample(b:Block,j:u32,check_mask:bool,layer:u32)->LocalSample{
   // sequence windows for the normal 60M-point model configuration.
   let id=seg.y+j-first+layer*0x10123457u;
   let d=seg.x;
+  if CYLINDER_POINTS{return cylinder_sample(d,id,check_mask);}
   let a=bitcast<vec3<f32>>(vec3<u32>(header_word(d,lo,0u),header_word(d,lo,1u),header_word(d,lo,2u)));
   let e1=bitcast<vec3<f32>>(vec3<u32>(header_word(d,lo,3u),header_word(d,lo,4u),header_word(d,lo,5u)));
   let e2=bitcast<vec3<f32>>(vec3<u32>(header_word(d,lo,6u),header_word(d,lo,7u),header_word(d,lo,8u)));

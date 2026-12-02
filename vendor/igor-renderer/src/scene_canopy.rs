@@ -419,6 +419,7 @@ struct Cell {
     draw: Draw,
 }
 
+#[derive(Default)]
 pub(super) struct Canopy {
     cells: Vec<Cell>,
     pub geometry: Geometry,
