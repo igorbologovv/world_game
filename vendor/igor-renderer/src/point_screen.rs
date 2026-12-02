@@ -48,8 +48,7 @@ fn build(nodes:&mut Vec<Node>,leaves:&mut [Node])->u32{
  root
 }
 // Conservative projection of the eight corners of a model-space AABB.
-// Bounds crossing the near plane cover the whole viewport rather than
-// disappearing or clipping a valid hit.
+// Clip crossing box edges against the near plane before projection.
 struct Projection{origin:Vec3,axis:[Vec3;3]}
 impl Projection{
  fn new(instance:&Candidate,p:&Params)->Self{
@@ -64,17 +63,28 @@ fn project(node:Node,projection:&Projection,p:&Params)->Option<Span>{
  let mut zmin=f32::INFINITY;let mut zmax=f32::NEG_INFINITY;
  let base=projection.origin+projection.axis[0]*node.lo[0]+projection.axis[1]*node.lo[1]+projection.axis[2]*node.lo[2];
  let delta=[projection.axis[0]*(node.hi[0]-node.lo[0]),projection.axis[1]*(node.hi[1]-node.lo[1]),projection.axis[2]*(node.hi[2]-node.lo[2])];
- for i in 0..8{
-  let v=base+(if i&1!=0{delta[0]}else{Vec3::ZERO})+(if i&2!=0{delta[1]}else{Vec3::ZERO})+(if i&4!=0{delta[2]}else{Vec3::ZERO});
-  let z=v.z;zmin=zmin.min(z);zmax=zmax.max(z);
-  if z>near{
-   let x=w*0.5+v.x*p.right[3]/z+p.atmosphere[2];
-   let y=h*0.5+v.y*p.screen[2]/z+p.atmosphere[3];
-   lo[0]=lo[0].min(x);lo[1]=lo[1].min(y);hi[0]=hi[0].max(x);hi[1]=hi[1].max(y);
+ let corners:[Vec3;8]=std::array::from_fn(|i|base+(if i&1!=0{delta[0]}else{Vec3::ZERO})+(if i&2!=0{delta[1]}else{Vec3::ZERO})+(if i&4!=0{delta[2]}else{Vec3::ZERO}));
+ let clip=(near*0.9999).max(f32::MIN_POSITIVE);
+ let mut include=|v:Vec3|{
+  let x=w*0.5+v.x*p.right[3]/v.z+p.atmosphere[2];
+  let y=h*0.5+v.y*p.screen[2]/v.z+p.atmosphere[3];
+  lo[0]=lo[0].min(x);lo[1]=lo[1].min(y);hi[0]=hi[0].max(x);hi[1]=hi[1].max(y);
+ };
+ for v in corners{
+  zmin=zmin.min(v.z);zmax=zmax.max(v.z);
+  if v.z>=clip{include(v);}
+ }
+ if zmax<clip{return None;}
+ if zmin<clip{
+  for i in 0..8{
+   for axis in [1usize,2,4]{
+    if i&axis!=0{continue;}
+    let a=corners[i];let b=corners[i|axis];
+    if (a.z<clip)==(b.z<clip){continue;}
+    let mut v=a.lerp(b,((clip-a.z)/(b.z-a.z)).clamp(0.0,1.0));v.z=clip;include(v);
+   }
   }
  }
- if zmax<near{return None;}
- if zmin<=near{lo=[0.0;2];hi=[w,h];}
  // One-pixel safety padding also covers CPU/GPU rounding differences.
  let lower=[(lo[0]-1.0).floor().max(0.0),(lo[1]-1.0).floor().max(0.0)];
  let upper=[(hi[0]+1.0).ceil().min(w),(hi[1]+1.0).ceil().min(h)];
@@ -114,7 +124,7 @@ impl ScreenRenderer{
   let pl=d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor{label:None,bind_group_layouts:&[Some(&layout)],immediate_size:0});
   // Reuse the native cylinder / fork evaluator and material ABI; only
   // substitute the per-instance palette base in the shared recipe array.
-  let cylinders=include_str!("point_cylinders.wgsl").split_once("// Center, frame and differential are shared by angular sites.").expect("DNA cylinder evaluator").0.replace("palette[","palette[recipe_base+");
+  let cylinders=include_str!("point_cylinders.wgsl").split_once("fn native_ring(c:TubeCurve").expect("DNA optimized coefficient evaluator").0.replace("palette[","palette[recipe_base+");
   let source=format!("{}\n{}\n{}",include_str!("point_screen_common.wgsl"),cylinders,include_str!("point_screen.wgsl"));
   let module=d.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("DNA screen analytic intersections"),source:wgpu::ShaderSource::Wgsl(source.into())});
   let pipe=d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor{label:Some("DNA screen-owned pixels"),layout:Some(&pl),module:&module,entry_point:Some(if env("IGOR_DNA_SCREEN_PACKET",1u32)!=0{"screen_packet"}else{"screen_render"}),compilation_options:Default::default(),cache:None});

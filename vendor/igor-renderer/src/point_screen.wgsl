@@ -32,34 +32,68 @@ fn angle(v:vec3<f32>,q:vec4<f32>)->f32{
  return fract(atan2(local.y,local.x)/TAU+1.0);
 }
 struct Surface{sample_result:LocalSample,dt:vec3<f32>,df:vec3<f32>}
+// Same baked polynomial and rational frame basis as the native point
+// renderer. Compute position and both derivatives in one evaluation.
+// The fork correction remains the original validated function.
+fn smooth_base(d:u32,c:TubeCurve,t:f32,f:f32)->Surface{
+ let poly=native_polynomial(c,d,t);
+ let basis=native_basis(c,d,t,true);
+ let sn=sin(f*TAU);let cs=cos(f*TAU);
+ let radial=basis.ex*cs+basis.ey*sn;
+ let tangent=basis.ey*cs-basis.ex*sn;
+ let radius=poly.value.w;
+ let dt=poly.derivative.xyz+poly.derivative.w*radial+radius*(basis.dx*cs+basis.dy*sn);
+ let df=tangent*(radius*TAU);
+ let n=cross(tangent,dt);
+ var normal=radial;
+ if dot(n,n)>1e-14{normal=normalize(n);}
+ let pos=poly.value.xyz+radius*radial;
+ return Surface(LocalSample(pos,0u,vec3<f32>(0.0),true,d|(oct_encode(normal)<<16u),vec2<f32>(t,f)),dt,df);
+}
+fn smooth_join(d:u32,c:TubeCurve,t:f32,f:f32)->LocalSample{
+ return finish_cylinder(d,smooth_base(d,c,t,f).sample_result);
+}
 fn surface_eval(d:u32,uv:vec2<f32>)->Surface{
  let t=uv.x;let f=fract(uv.y);
+ if palette[recipe_base+d+12u]==4u{
+  let c=tube_curve(d);
+  var s=smooth_base(d,c,t,f);
+  // Only genuinely linked rings need the expensive corrected derivative.
+  let poly=native_polynomial(c,d,t);
+  if c.margin>0.0&&fork_ring_near(d,poly.value.xyz,poly.value.w,c.margin){
+   s.sample_result=finish_cylinder(d,s.sample_result);
+   let a_t=max(0.0,t-0.001);let b_t=min(1.0,t+0.001);
+   let x=smooth_join(d,c,a_t,f);let y=smooth_join(d,c,b_t,f);
+   s.dt=(y.pos-x.pos)/max(b_t-a_t,1e-5);
+   let u=smooth_join(d,c,t,fract(f-0.001));let v=smooth_join(d,c,t,fract(f+0.001));
+   s.df=(v.pos-u.pos)*500.0;
+  }
+  return s;
+ }
  let a=cylinder_end(d);let b=cylinder_end(d+4u);
  let sn=sin(f*TAU);let cs=cos(f*TAU);
  let ring=vec3<f32>(cs,sn,0.0);let angular=vec3<f32>(-sn,cs,0.0);
- var dt=vec3<f32>(0.0);var df=vec3<f32>(0.0);
- var s=cylinder_base_at(d,t,f,false,false);
+ let q0=cylinder_frame(d+8u);let q1=cylinder_frame(d+10u);
+ let p0=a.xyz+rotate_point(ring,q0)*a.w;
+ let p1=b.xyz+rotate_point(ring,q1)*b.w;
+ let dt=p1-p0;let tangent=mix(rotate_point(angular,q0)*a.w,rotate_point(angular,q1)*b.w,t);
+ let n=cross(tangent,dt);
+ var normal=rotate_point(ring,q0);
+ if dot(n,n)>1e-14{normal=normalize(n);}
+ let s=LocalSample(mix(p0,p1,t),0u,vec3<f32>(0.0),true,d|(oct_encode(normal)<<16u),vec2<f32>(t,f));
+ return Surface(s,dt,tangent*TAU);
+}
+fn final_sample(d:u32,uv:vec2<f32>)->LocalSample{
  if palette[recipe_base+d+12u]==4u{
-  let c=tube_curve(d);let frame=tube_frame(c,t);
-  let radial=rotate_point(ring,frame.q);let r=tube_radius(c,t);
-  dt=cubic_derivative(tube_center(c),t)+r.y*radial+r.x*cross(frame.omega,radial);
-  df=rotate_point(angular,frame.q)*(r.x*TAU);
-  if fork_ring_near(d,cubic_value(tube_center(c),t),r.x,c.margin){
-   // Use the same joined surface as native DNA. Finite differences
-   // only in the fork neighbourhood, not on ordinary bark.
-   s=finish_cylinder(d,s);
-   let a_t=max(0.0,t-0.001);let b_t=min(1.0,t+0.001);
-   let x=cylinder_at(d,a_t,f,false,false);let y=cylinder_at(d,b_t,f,false,false);
-   dt=(y.pos-x.pos)/max(b_t-a_t,1e-5);
-   let u=cylinder_at(d,t,fract(f-0.001),false,false);let v=cylinder_at(d,t,fract(f+0.001),false,false);
-   df=(v.pos-u.pos)*500.0;
-  }
- }else{
-  let q0=cylinder_frame(d+8u);let q1=cylinder_frame(d+10u);
-  dt=b.xyz+rotate_point(ring,q1)*b.w-a.xyz-rotate_point(ring,q0)*a.w;
-  df=mix(rotate_point(angular,q0)*a.w,rotate_point(angular,q1)*b.w,t)*TAU;
+  let c=tube_curve(d);
+  return smooth_join(d,c,uv.x,fract(uv.y));
  }
- return Surface(s,dt,df);
+ return cylinder_at(d,uv.x,uv.y,false,false);
+}
+fn smooth_seed(d:u32,c:TubeCurve,t:f32,pos:vec3<f32>)->f32{
+ let poly=native_polynomial(c,d,t);let basis=native_basis(c,d,t,true);
+ let delta=pos-poly.value.xyz;
+ return fract(atan2(dot(delta,basis.ey),dot(delta,basis.ex))/TAU+1.0);
 }
 fn accept(d:u32,r:Ray,s:LocalSample,limit:f32)->Hit{
  let z=dot(s.pos-r.origin,r.dir)/dot(r.dir,r.dir);
@@ -77,6 +111,13 @@ fn refine(d:u32,r:Ray,uv0:vec2<f32>,limit:f32)->Hit{
   let s=surface_eval(d,uv);
   let v=s.sample_result.pos-r.origin;
   let residual=vec2<f32>(dot(v,r.ex),dot(v,r.ey));
+  // Return an already converged accepted sample without another decode.
+  let z=dot(v,r.dir)/dot(r.dir,r.dir);
+  let tol=max(0.000001,0.025*z*length(r.dir)/max(p.right.w,p.screen.z));
+  if dot(residual,residual)<=tol*tol{
+   let hit=accept(d,r,s.sample_result,limit);
+   if hit.z<MISS{return hit;}
+  }
   let a=vec2<f32>(dot(s.dt,r.ex),dot(s.dt,r.ey));
   let b=vec2<f32>(dot(s.df,r.ex),dot(s.df,r.ey));
   let det=a.x*b.y-a.y*b.x;
@@ -85,7 +126,7 @@ fn refine(d:u32,r:Ray,uv0:vec2<f32>,limit:f32)->Hit{
   if dot(delta,delta)<1e-12{break;}
   uv=vec2<f32>(clamp(uv.x-clamp(delta.x,-0.4,0.4),0.0,1.0),fract(uv.y-clamp(delta.y,-0.20,0.20)));
  }
- return accept(d,r,cylinder_at(d,uv.x,uv.y,false,false),limit);
+ return accept(d,r,final_sample(d,uv),limit);
 }
 // Chord-frustum roots seed the bounded inverse solve on the original
 // Hermite surface. Split the chord on curved spans if the coarse seed
@@ -102,10 +143,15 @@ fn chord_hits(d:u32,r:Ray,a:vec4<f32>,b:vec4<f32>,t0:f32,t1:f32,limit:f32)->Hit{
   if !(z>=p.eye_near.w&&z<min(limit,best.z)&&s>=-0.3&&s<=1.3){continue;}
   let t=mix(t0,t1,clamp(s,0.0,1.0));
   let pos=r.origin+r.dir*z;
-  var center=mix(cylinder_end(d).xyz,cylinder_end(d+4u).xyz,t);
-  var q=normalize(mix(cylinder_frame(d+8u),cylinder_frame(d+10u),t));
-  if palette[recipe_base+d+12u]==4u{let c=tube_curve(d);center=cubic_value(tube_center(c),t);q=tube_frame(c,t).q;}
-  let hit=refine(d,r,vec2<f32>(t,angle(pos-center,q)),min(limit,best.z));
+  var f=0.0;
+  if palette[recipe_base+d+12u]==4u{
+   f=smooth_seed(d,tube_curve(d),t,pos);
+  }else{
+   let center=mix(cylinder_end(d).xyz,cylinder_end(d+4u).xyz,t);
+   let q=normalize(mix(cylinder_frame(d+8u),cylinder_frame(d+10u),t));
+   f=angle(pos-center,q);
+  }
+  let hit=refine(d,r,vec2<f32>(t,f),min(limit,best.z));
   if hit.z<best.z{best=hit;}
  }
  return best;
@@ -136,8 +182,8 @@ fn intersect(d:u32,r:Ray,interval:vec2<f32>,limit:f32)->Hit{
  }
  best=chord_hits(d,r,a,b,0.0,1.0,limit);
  if kind==4u&&best.z==MISS{
-  let c=tube_curve(d);let center=tube_center(c);
-  let mid=vec4<f32>(cubic_value(center,0.5),tube_radius(c,0.5).x);
+  let c=tube_curve(d);
+  let mid=native_polynomial(c,d,0.5).value;
   best=chord_hits(d,r,a,mid,0.0,0.5,limit);
   let other=chord_hits(d,r,mid,b,0.5,1.0,min(limit,best.z));if other.z<best.z{best=other;}
   // Near tangent/fork bulges can have no chord root. Try a local seed
@@ -145,7 +191,7 @@ fn intersect(d:u32,r:Ray,interval:vec2<f32>,limit:f32)->Hit{
   if best.z==MISS{
    let pos=r.origin+r.dir*((interval.x+interval.y)*0.5);
    let chord=b.xyz-a.xyz;let t=clamp(dot(pos-a.xyz,chord)/max(dot(chord,chord),1e-14),0.0,1.0);
-   best=refine(d,r,vec2<f32>(t,angle(pos-cubic_value(center,t),tube_frame(c,t).q)),limit);
+   best=refine(d,r,vec2<f32>(t,smooth_seed(d,c,t,pos)),limit);
   }
  }
  return best;
@@ -277,12 +323,12 @@ fn screen_packet(@builtin(global_invocation_id) id:vec3<u32>,
      packet_meta=vec2<u32>(packet_node.escape,packet_node.descriptor);
     }
    }else if lane==0u{packet_meta=state.yz;}
-   let meta=workgroupUniformLoad(&packet_meta);
+   let node_info=workgroupUniformLoad(&packet_meta);
    let n=packet_node;
    var interval=vec2<f32>(MISS,-MISS);
    if active_lane{interval=box_interval(n,r,best.z);}
    let relevant=active_lane&&interval.x<=interval.y&&interval.x<best.z;
-   if meta.y==0xffffffffu{
+   if node_info.y==0xffffffffu{
     // Eight row-local vote words rather than contending on one word.
     if lane<8u{atomicStore(&packet_vote[lane],0u);}
     workgroupBarrier();
@@ -291,12 +337,12 @@ fn screen_packet(@builtin(global_invocation_id) id:vec3<u32>,
     if lane==0u{
      var any_hit=0u;
      for(var row=0u;row<8u;row++){any_hit|=atomicLoad(&packet_vote[row]);}
-     packet_next=select(meta.x,i+1u,any_hit!=0u);
+     packet_next=select(node_info.x,i+1u,any_hit!=0u);
     }
     i=workgroupUniformLoad(&packet_next);
    }else{
     if relevant{
-     let h=intersect(meta.y,r,interval,best.z);
+     let h=intersect(node_info.y,r,interval,best.z);
      if h.z<best.z{best=h;winner=reference.x;}
     }
     // Complete all reads before lane zero replaces the shared node.

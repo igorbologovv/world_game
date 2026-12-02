@@ -9,6 +9,8 @@ struct Instance{origin_scale:vec4<f32>,inverse:vec4<f32>,info:vec4<u32>}
 @group(0) @binding(5) var<storage,read_write> output_keys:array<u64>;
 var<private> recipe_base:u32;
 const NATIVE_CYLINDERS:bool=true;
+const NATIVE_FAST:bool=true;
+const NATIVE_SURFACE:bool=true;
 fn rotate_point(q:vec3<f32>,rotation:vec4<f32>)->vec3<f32>{
  let t=2.0*cross(rotation.xyz,q);return q+rotation.w*t+cross(rotation.xyz,t);
 }
