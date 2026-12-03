@@ -809,6 +809,38 @@ fn fragment(input: VertexOutput) -> FragmentOutput {
         }
     }
 
+    // Orbital water is part of the continuous terrain material: the same
+    // interpolated elevation that defines land also defines every wet pixel.
+    // No separate sphere depth test, atlas-mask disagreement or point gaps.
+    // Reconstruct the camera in planet coordinates (floating-origin
+    // translation cancels between the two render-space positions).
+    let eye = position + (view.world_position.xyz - input.world_position.xyz);
+    let sea_level = point_transition.w;
+    let orbit_altitude = length(eye) - planet_radius - sea_level;
+    if sea_level > -10000.0 && orbit_altitude >= 12000.0 && height <= sea_level {
+        let water_depth = max(sea_level - height, 0.0);
+        let shallow = exp(-water_depth / 85.0);
+        let body = mix(vec3<f32>(0.012, 0.085, 0.145),
+                       vec3<f32>(0.035, 0.23, 0.23), shallow);
+        let toward_eye = normalize(eye - position);
+        let cos_view = clamp(dot(direction, toward_eye), 0.0, 1.0);
+        let fresnel = 0.0204 + 0.9796 * pow(1.0 - cos_view, 5.0);
+        var sun = vec3<f32>(-0.57735, 0.57735, -0.57735);
+        if lights.n_directional_lights > 0u {
+            sun = normalize(lights.directional_lights[0].direction_to_light);
+        }
+        let ndl = max(dot(direction, sun), 0.0);
+        let daylight = smoothstep(-0.09, 0.13, dot(direction, sun));
+        let sky = mix(vec3<f32>(0.28, 0.37, 0.48),
+                      vec3<f32>(0.10, 0.18, 0.29), sqrt(cos_view));
+        let half_vector = normalize(sun + toward_eye + vec3<f32>(0.000001));
+        let glint = pow(max(dot(direction, half_vector), 0.0), 96.0) * 0.32;
+        let water = (mix(body * (0.50 + 0.50 * ndl), sky, fresnel)
+            + vec3<f32>(1.0, 0.86, 0.70) * glint)
+            * point_transition.y * mix(0.055, 1.0, daylight);
+        final_color = vec4<f32>(water, 1.0);
+    }
+
     if terrain_debug_mode != 0u {
         // Preserve detailed terrain within 650 m even while inspecting
         // the planet-wide map. Fade the diagnostic in gradually rather

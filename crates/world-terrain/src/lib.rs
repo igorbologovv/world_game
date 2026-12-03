@@ -25,7 +25,7 @@ pub use terrain_surface::TerrainResidency;
 use surface_materials::SurfaceTextures;
 use world_core::{
     canopy::{CanopyLayout, ForestCanopy, GroundCoverAtlas, GroundCoverLayout},
-    planet::RADIUS,
+    planet::{RADIUS, WATER_SURFACE_ELEVATION},
     runtime::{PlanetRoot, WorldMovement, WorldReady},
 };
 
@@ -134,7 +134,16 @@ impl TerrainMaterial {
             biome_albedo_height: albedo.clone(),
             biome_normal_roughness: normal_roughness.clone(),
             biome_enabled: 0,
-            point_transition: Vec4::new(point_surface::range(), 1.0, u32::from(point_surface::enabled()) as f32, 0.0),
+            // The fourth lane carries the actual sea datum for orbital terrain
+            // shading, or an unreachable elevation when ocean is disabled.
+            point_transition: Vec4::new(
+                point_surface::range(), 1.0, u32::from(point_surface::enabled()) as f32,
+                if std::env::var("IGOR_OCEAN_DISABLE").as_deref() == Ok("1") {
+                    -1.0e9
+                } else {
+                    WATER_SURFACE_ELEVATION as f32
+                },
+            ),
             albedo,
             normal_roughness,
             detail_enabled: 0,
@@ -173,7 +182,7 @@ fn sync_point_exposure(
     cameras: Query<&bevy::camera::Exposure, With<world_core::runtime::WorldCamera>>,
     mut materials: ResMut<Assets<TerrainMaterial>>,
 ) {
-    if !point_surface::enabled() { return; }
+    // Orbital terrain water uses the same exposure scale even in mesh mode.
     let Some(terrain) = terrain else { return; };
     let Ok(exposure) = cameras.single() else { return; };
     let scale = exposure.exposure() / (bevy::camera::Exposure { ev100: 13.0 }).exposure();

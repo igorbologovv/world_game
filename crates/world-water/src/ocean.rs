@@ -450,6 +450,14 @@ fn draw(
     if frame.camera != Some(view.entity()) {
         return;
     }
+    // At altitude the regular terrain material already shades all sea-level
+    // pixels as continuous water. Do not cover it with a second ocean pass.
+    // Preserve the standalone orbital path for experimental point terrain.
+    if frame.eye.length() - SEA_RADIUS >= 12_000.0
+        && std::env::var("IGOR_TERRAIN_POINTS").as_deref() != Ok("1")
+    {
+        return;
+    }
     let Some(atlas) = &frame.atlas else { return };
     let (camera, view, color, depth, msaa, jitter, resolution) = view.into_inner();
     let viewport = Viewport::from_viewport_and_override(camera.viewport.as_ref(), resolution);
