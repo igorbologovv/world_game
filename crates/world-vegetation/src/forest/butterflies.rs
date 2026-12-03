@@ -36,7 +36,12 @@ fn encode(samples: Vec<Sample>, area: f32) -> Arc<PlantGeometry> {
             q8(n.x)|(q8(n.y)<<8)|(q8(n.z)<<16),
             q8(s.c.x)|(q8(s.c.y)<<8)|(q8(s.c.z)<<16)|0xff000000])
     }).collect();
-    Arc::new(PlantGeometry { points, min:lo, extent, area })
+    Arc::new(PlantGeometry {
+        points,
+        min: igor_renderer::glam::Vec3::from_array(lo.to_array()),
+        extent: igor_renderer::glam::Vec3::from_array(extent.to_array()),
+        area,
+    })
 }
 
 fn palette(v: usize) -> (Vec3,Vec3,Vec3) {
