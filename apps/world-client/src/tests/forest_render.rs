@@ -32,6 +32,37 @@ use world_vegetation::ForestRenderStats;
 use super::*;
 
 #[test]
+#[ignore = "requires a Vulkan adapter and Colibri insect inspection flags"]
+fn colibri_insect_inspection() {
+    let enabled = |flag| std::env::var(flag).as_deref() == Ok("1");
+    let label = match (enabled("IGOR_BEES"), enabled("IGOR_DRAGONFLIES")) {
+        (true, true) => "inspect",
+        (true, false) => "bees",
+        (false, true) => "dragonflies",
+        (false, false) => panic!("enable IGOR_BEES or IGOR_DRAGONFLIES"),
+    };
+    assert!(enabled("IGOR_INSECT_INSPECT"));
+    let output = Path::new(WORKSPACE_ROOT).join("target/insect-validation");
+    fs::create_dir_all(&output).unwrap();
+    let (mut app, target) = render_app_with_size(1440, 900);
+    let up = terrain_aligned_direction(PALM_COAST_REGION.spawn.direction);
+    set_camera(app.world_mut(), up, 1.9, 0.07);
+    for mut node in app
+        .world_mut()
+        .query_filtered::<&mut Node, Without<ChildOf>>()
+        .iter_mut(app.world_mut())
+    {
+        node.display = Display::None;
+    }
+    for _ in 0..110 {
+        render_frame(&mut app);
+    }
+    let path = DiagnosticPath::const_new("render/igor_plant_material/elapsed_gpu");
+    assert!(app.world().resource::<DiagnosticsStore>().get(&path).is_some());
+    capture(&mut app, &target, &output, label);
+}
+
+#[test]
 #[ignore = "requires a GPU adapter and writes gameplay screenshots"]
 fn tree_library_pilot() {
     let output = std::env::var_os("FOREST_CAPTURE_DIR")
@@ -418,6 +449,10 @@ fn aim_at_tree(world: &mut World, eye: DVec3, focus: DVec3, up: DVec3) {
 }
 
 fn render_app() -> (App, Handle<Image>) {
+    render_app_with_size(832, 468)
+}
+
+fn render_app_with_size(width: u32, height: u32) -> (App, Handle<Image>) {
     let override_root = std::env::var_os("BEVY_ASSET_ROOT").map(PathBuf::from);
     let assets = client_assets(Path::new(WORKSPACE_ROOT), None, override_root.as_deref());
     let mut app = App::new();
@@ -450,8 +485,8 @@ fn render_app() -> (App, Handle<Image>) {
         .world_mut()
         .resource_mut::<Assets<Image>>()
         .add(Image::new_target_texture(
-            832,
-            468,
+            width,
+            height,
             TextureFormat::Rgba8UnormSrgb,
             None,
         ));

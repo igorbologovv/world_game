@@ -39,6 +39,7 @@ pub(super) struct Model {
     pub(super) compact: Geometry,
     pub(super) detail: Geometry,
     pub(super) cloud: Option<Arc<igor_renderer::plant_gpu::PlantGeometry>>,
+    pub(super) bloom: Option<Vec3>,
 }
 
 pub(super) struct Geometry {
@@ -49,6 +50,25 @@ pub(super) struct Geometry {
 }
 
 impl Geometry {
+    // Imported packs store the petals in the same mesh as the stems. Choose an
+    // upward-facing flower surface using the baked linear vertex colors.
+    fn bloom(&self) -> Option<Vec3> {
+        self.indices.chunks_exact(3).filter_map(|face| {
+            let mut center = Vec3::ZERO;
+            let mut up = 0.0;
+            for &i in face {
+                let i = i as usize;
+                let [r, g, b, _] = self.colors[i];
+                if r.max(b) < 0.056 || r.max(b) < g * 0.96 {
+                    return None;
+                }
+                center += Vec3::from_array(self.positions[i]) / 3.0;
+                up += self.normals[i][1] / 3.0;
+            }
+            (up > 0.24).then_some((center.y + up * 0.028, center))
+        }).max_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, center)| center)
+    }
+
     pub(super) fn triangles(&self) -> usize {
         self.indices.len() / 3
     }
@@ -146,7 +166,15 @@ pub(super) fn finish(
                                     }).collect();
                                     Arc::new(igor_renderer::plant_gpu::bake(&vertices,&detail.indices,0.002,1_000_000))
                                 });
-                                library.0[index][variant] = Some(Model { detail, compact, cloud })
+                                let flowering = family == Family::Flower || matches!(species.name,
+                                    "flowering_heather" | "sea_lavender" | "beach_morning_glory"
+                                    | "sea_rocket" | "beach_pea" | "sea_thrift");
+                                let bloom = if flowering && crate::forest::insects::bees_enabled() {
+                                    detail.bloom()
+                                } else {
+                                    None
+                                };
+                                library.0[index][variant] = Some(Model { detail, compact, cloud, bloom })
                             }
                             _ => warn!(
                                 "Missing or invalid ground plant mesh {stem} in {}",

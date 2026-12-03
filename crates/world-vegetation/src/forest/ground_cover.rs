@@ -44,6 +44,10 @@ const FADE_START: f32 = 44.0;
 const FADE_END: f32 = 62.0;
 const PRELOAD: f64 = 82.0;
 const MAX_PATCHES: usize = 78;
+const POINT_FADE_START: f32 = 88.0;
+const POINT_FADE_END: f32 = 120.0;
+const POINT_PRELOAD: f64 = 144.0;
+const MAX_POINT_PATCHES: usize = 104;
 const PATCHES_PER_TICK: usize = 2;
 const PATCH_JOBS: usize = 4;
 const PATCH_UPLOADS_PER_FRAME: usize = 2;
@@ -102,11 +106,34 @@ enum PatchState {
 }
 
 struct PatchMeshes {
-    compact: Mesh,
+    compact: Option<Mesh>,
     detail: Option<Mesh>,
     origin: DVec3,
     rotation: Quat,
     point_plants: Vec<igor_renderer::plant_gpu::PlantPatch>,
+    blooms: Vec<Bloom>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Bloom {
+    pub(super) position: DVec3,
+    rotation: Quat,
+    weight: f32,
+    phase: f32,
+}
+
+impl Bloom {
+    pub(super) fn new(position: DVec3, rotation: Quat, weight: f32, phase: f32) -> Self {
+        Self { position, rotation, weight, phase }
+    }
+
+    pub(super) fn wind_offset(self, time: f32) -> DVec3 {
+        let gust = 0.64 * (time * 1.3 + self.phase).sin()
+            + 0.36 * (time * 2.8 + self.phase * 1.6).sin();
+        let flutter = (time * 4.4 + self.phase * 2.1).sin();
+        (self.rotation * Vec3::new(gust, 0.0, gust * 0.43 + flutter * 0.27)).as_dvec3()
+            * f64::from(self.weight)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -116,7 +143,7 @@ enum Level {
 }
 
 struct GroundPatch {
-    compact: Entity,
+    compact: Option<Entity>,
     detail: Option<Entity>,
     detail_mesh: Option<Mesh>,
     origin: DVec3,
@@ -126,6 +153,7 @@ struct GroundPatch {
     center: DVec3,
     radius: f64,
     point_plants: Vec<igor_renderer::plant_gpu::PlantPatch>,
+    blooms: Vec<Bloom>,
 }
 
 #[derive(Resource)]
@@ -198,9 +226,8 @@ fn stream(
         cover.construction_revision = heights.construction_revision();
         for state in cover.patches.drain().map(|(_, state)| state) {
             if let PatchState::Resident(patch) = state {
-                commands.entity(patch.compact).despawn();
-                if let Some(detail) = patch.detail {
-                    commands.entity(detail).despawn();
+                for entity in [patch.compact, patch.detail].into_iter().flatten() {
+                    commands.entity(entity).despawn();
                 }
             }
         }
@@ -209,6 +236,9 @@ fn stream(
     }
     let now = time.elapsed_secs_f64();
     let discover = now >= cover.next_tick;
+    let point_mode = super::plant_points::enabled();
+    let preload = if point_mode { POINT_PRELOAD } else { PRELOAD };
+    let patch_limit = if point_mode { MAX_POINT_PATCHES } else { MAX_PATCHES };
     let GroundCover {
         patches,
         order,
@@ -220,9 +250,9 @@ fn stream(
         *order = eye
             .try_normalize()
             .filter(|&up| {
-                eye.length() - RADIUS - heights.sample(up).unwrap_or(0.0) <= PRELOAD + 22.0
+                eye.length() - RADIUS - heights.sample(up).unwrap_or(0.0) <= preload + 22.0
             })
-            .map_or_else(Vec::new, visible_patches);
+            .map_or_else(Vec::new, |up| visible_patches(up, preload, patch_limit));
         let wanted: HashSet<_> = order.iter().copied().collect();
         let retiring: Vec<_> = patches
             .keys()
@@ -232,9 +262,8 @@ fn stream(
             .collect();
         for key in retiring {
             if let Some(PatchState::Resident(old)) = patches.remove(&key) {
-                commands.entity(old.compact).despawn();
-                if let Some(detail) = old.detail {
-                    commands.entity(detail).despawn();
+                for entity in [old.compact, old.detail].into_iter().flatten() {
+                    commands.entity(entity).despawn();
                 }
             }
         }
@@ -266,8 +295,8 @@ fn stream(
                 patch.lod = LodState::default();
                 details -= 1;
             }
-            if distance > FADE_END + patch.radius as f32 {
-                if let Ok((_, mut visibility)) = renderables.get_mut(patch.compact) {
+            if let Some(compact) = patch.compact.filter(|_| distance > FADE_END + patch.radius as f32) {
+                if let Ok((_, mut visibility)) = renderables.get_mut(compact) {
                     visibility.set_if_neq(Visibility::Hidden);
                 }
             }
@@ -289,6 +318,9 @@ fn stream(
                     };
                 }
             }
+            PatchState::Resident(patch) if point_mode => {
+                patch.arrival = (patch.arrival + dt * 3.5).min(1.0);
+            }
             PatchState::Resident(patch) => {
                 let admit = details < MAX_DETAIL_PATCHES && detail_loads > 0;
                 let delta = update.select_lod(patch, eye, dt, admit, &mut renderables);
@@ -307,7 +339,7 @@ fn stream(
         .values()
         .filter(|state| matches!(state, PatchState::Queued(_)))
         .count();
-    let available = MAX_PATCHES
+    let available = patch_limit
         .saturating_sub(patches.len())
         .min(PATCH_JOBS.saturating_sub(queued))
         .min(PATCHES_PER_TICK);
@@ -362,11 +394,15 @@ impl PatchUpdate<'_, '_, '_> {
             origin,
             rotation,
             point_plants,
+            blooms,
         } = patch;
-        let mut bounds = compact.get_aabb().expect("nonempty compact plant patch");
-        bounds.half_extents += WIND_MARGIN;
-        let center = origin + (rotation * Vec3::from(bounds.center)).as_dvec3();
-        let compact = self.spawn(compact, origin, rotation, bounds);
+        let (compact, center, radius) = compact.map_or((None, origin, 0.0), |mesh| {
+            let mut bounds = mesh.get_aabb().expect("nonempty compact plant patch");
+            bounds.half_extents += WIND_MARGIN;
+            let center = origin + (rotation * Vec3::from(bounds.center)).as_dvec3();
+            let radius = f64::from(bounds.half_extents.length());
+            (Some(self.spawn(mesh, origin, rotation, bounds)), center, radius)
+        });
         GroundPatch {
             compact,
             detail: None,
@@ -376,8 +412,9 @@ impl PatchUpdate<'_, '_, '_> {
             arrival: 0.0,
             lod: LodState::default(),
             center,
-            radius: f64::from(bounds.half_extents.length()),
+            radius,
             point_plants,
+            blooms,
         }
     }
 
@@ -418,7 +455,7 @@ impl PatchUpdate<'_, '_, '_> {
             .slots(arrival)
             .expect("ground patch has a current LOD");
         for (level, entity) in [
-            (Level::Compact, Some(patch.compact)),
+            (Level::Compact, patch.compact),
             (Level::Detail, patch.detail),
         ] {
             let Some(entity) = entity else {
@@ -444,7 +481,7 @@ impl PatchUpdate<'_, '_, '_> {
             // A newly admitted batch is still in Commands until the deferred flush.
             if let Ok((mut handle, mut visibility)) = renderables.get_mut(entity) {
                 handle.set_if_neq(MeshMaterial3d(material.clone()));
-                visibility.set_if_neq(if super::plant_points::enabled(){Visibility::Hidden}else{Visibility::Inherited});
+                visibility.set_if_neq(Visibility::Inherited);
             }
         }
         if target == Level::Compact
@@ -460,12 +497,13 @@ impl PatchUpdate<'_, '_, '_> {
     }
 }
 
-fn visible_patches(up: DVec3) -> Vec<Patch> {
+fn visible_patches(up: DVec3, preload: f64, limit: usize) -> Vec<Patch> {
     let (east, north) = tangent_basis(up);
     let spacing = 13.0 / RADIUS;
+    let reach = (preload / 13.0).ceil() as i32;
     let mut candidates = HashSet::new();
-    for y in -7..=7 {
-        for x in -7..=7 {
+    for y in -reach..=reach {
+        for x in -reach..=reach {
             candidates.insert(Patch::at(
                 up + spacing * (east * f64::from(x) + north * f64::from(y)),
             ));
@@ -475,13 +513,13 @@ fn visible_patches(up: DVec3) -> Vec<Patch> {
         .into_iter()
         .filter_map(|key| {
             let distance = key.direction(DVec2::splat(0.5)).distance_squared(up) * RADIUS.powi(2);
-            (distance <= PRELOAD * PRELOAD).then_some((distance, key))
+            (distance <= preload * preload).then_some((distance, key))
         })
         .collect();
     sorted.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
     sorted
         .into_iter()
-        .take(MAX_PATCHES)
+        .take(limit)
         .map(|(_, key)| key)
         .collect()
 }
@@ -496,7 +534,26 @@ fn load_patch(key: Patch, heights: &SurfaceHeights, library: &Library) -> Option
         .into_iter()
         .filter_map(|site| library.get(site).map(|model| (site, model)))
         .collect();
-    let background = background(key, heights, origin, inverse, &sites);
+    let mut background_blooms = Vec::new();
+    let background = background(key, heights, origin, inverse, &sites, &mut background_blooms);
+    let mut blooms = Vec::new();
+    if super::insects::bees_enabled() {
+        blooms.extend(background_blooms.into_iter().map(|(point, weight, phase)| {
+            Bloom::new(origin + (rotation * point).as_dvec3(), rotation, weight, phase)
+        }));
+        for (site, model) in &sites {
+            if let Some(point) = model.bloom {
+                let point = point * site.scale;
+                let anchor = site.position - site.position.normalize() * 0.045;
+                blooms.push(Bloom::new(
+                    anchor + (site.rotation * point).as_dvec3(),
+                    site.rotation,
+                    (point.y * 0.095).clamp(0.0, 0.17),
+                    site.phase,
+                ));
+            }
+        }
+    }
     let mut point_plants=Vec::new();
     if super::plant_points::enabled(){
         if !background.indices.is_empty(){
@@ -515,6 +572,14 @@ fn load_patch(key: Patch, heights: &SurfaceHeights, library: &Library) -> Option
                 });
             }
         }
+        return (!point_plants.is_empty()).then_some(PatchMeshes {
+            point_plants,
+            blooms,
+            compact: None,
+            detail: None,
+            origin,
+            rotation,
+        });
     }
     let mut compact = background.clone();
     let mut detail = background;
@@ -547,7 +612,8 @@ fn load_patch(key: Patch, heights: &SurfaceHeights, library: &Library) -> Option
     }
     Some(PatchMeshes {
         point_plants,
-        compact: finish_patch(compact),
+        blooms,
+        compact: Some(finish_patch(compact)),
         detail: (upgrades > 0).then(|| finish_patch(detail)),
         origin,
         rotation,
@@ -573,6 +639,7 @@ fn background(
     origin: DVec3,
     inverse: Quat,
     sites: &[(Site, &plant_assets::Model)],
+    blooms: &mut Vec<(Vec3, f32, f32)>,
 ) -> MeshBuilder {
     let up = origin.normalize();
     let patch_height = origin.length() - RADIUS;
@@ -638,7 +705,9 @@ fn background(
             } else if sites.is_empty() && temperature > 0.33 && wet > 0.43 && choice < 0.18 {
                 plant.fern(&mut mesh, &mut rng);
             } else if sites.is_empty() && temperature > 0.24 && choice < 0.27 {
-                plant.flowers(&mut mesh, &mut rng);
+                blooms.extend(plant.flowers(&mut mesh, &mut rng).map(|point| {
+                    (plant.root + point, (point.y * 0.11).clamp(0.0, 0.17), plant.phase)
+                }));
             } else {
                 plant.grass(&mut mesh, &mut rng, false, wet);
             }
@@ -779,7 +848,7 @@ impl Plant {
         }
     }
 
-    fn flowers(&self, mesh: &mut MeshBuilder, rng: &mut Random) {
+    fn flowers(&self, mesh: &mut MeshBuilder, rng: &mut Random) -> [Vec3; 4] {
         let color = match rng.next_u32() % 4 {
             0 => Vec3::new(0.72, 0.53, 0.13),
             1 => Vec3::new(0.48, 0.21, 0.64),
@@ -787,7 +856,7 @@ impl Plant {
             _ => Vec3::new(0.63, 0.26, 0.35),
         };
         let green = Vec3::new(0.084, 0.23, 0.032);
-        for stem in 0..4 {
+        std::array::from_fn(|stem| {
             let angle = self.phase + stem as f32 * 2.4;
             let (sin, cos) = angle.sin_cos();
             let side = Vec3::new(cos, 0.0, sin);
@@ -802,12 +871,8 @@ impl Plant {
                 Vec3::Y.cross(side) * 0.042,
                 green,
             );
-            let center = self.vertex(
-                mesh,
-                bloom + Vec3::Y * 0.027,
-                Vec3::Y,
-                Vec3::new(0.65, 0.33, 0.055),
-            );
+            let crown = bloom + Vec3::Y * 0.027;
+            let center = self.vertex(mesh, crown, Vec3::Y, Vec3::new(0.65, 0.33, 0.055));
             for petal in 0..5 {
                 let angle = self.phase + petal as f32 * std::f32::consts::TAU / 5.0;
                 let (sin, cos) = angle.sin_cos();
@@ -819,7 +884,8 @@ impl Plant {
                 mesh.triangle(center, tip, left);
                 mesh.triangle(center, right, tip);
             }
-        }
+            crown
+        })
     }
 }
 
@@ -832,7 +898,7 @@ mod tests {
         let meters = 2.0 * RADIUS / CELLS;
         assert!((meters - PATCH_SIZE_METERS).abs() < 0.0001);
         let up = DVec3::new(0.2, 0.92, -0.3).normalize();
-        let patches = visible_patches(up);
+        let patches = visible_patches(up, PRELOAD, MAX_PATCHES);
         assert!(
             !patches.is_empty(),
             "ground cover must stream near any camera location"
@@ -843,11 +909,16 @@ mod tests {
     #[test]
     fn cover_patches_are_bounded_deterministic_and_cross_cube_seams() {
         let eye = DVec3::new(1.0, 0.82, 1.0).normalize();
-        let patches = visible_patches(eye);
-        assert_eq!(patches, visible_patches(eye));
+        let patches = visible_patches(eye, PRELOAD, MAX_PATCHES);
+        assert_eq!(patches, visible_patches(eye, PRELOAD, MAX_PATCHES));
         assert!(patches.len() <= MAX_PATCHES);
         assert!(patches.iter().any(|patch| patch.face == 1));
         assert!(patches.iter().any(|patch| patch.face == 3));
+        let extended = visible_patches(eye, POINT_PRELOAD, MAX_POINT_PATCHES);
+        assert!(extended.starts_with(&patches));
+        assert!(extended.iter().any(|key| {
+            key.direction(DVec2::splat(0.5)).distance(eye) * RADIUS > f64::from(FADE_END)
+        }));
     }
 
     #[test]
@@ -859,7 +930,7 @@ mod tests {
         let up = world_core::coordinates::terrain_aligned_direction(
             world_regions::STARTER_REGION.spawn.direction,
         );
-        assert!(visible_patches(up)
+        assert!(visible_patches(up, PRELOAD, MAX_PATCHES)
             .into_iter()
             .take(8)
             .any(|patch| load_patch(patch, &heights, &Library::default()).is_some()));
@@ -994,7 +1065,7 @@ mod tests {
                 if let Some(mesh) = &patch.detail_mesh {
                     assert!(mesh.indices().unwrap().len() / 3 <= MAX_DETAIL_TRIANGLES);
                 }
-                Some([Some(patch.compact), patch.detail])
+                Some([patch.compact, patch.detail])
             })
             .flatten()
             .flatten()
@@ -1034,7 +1105,7 @@ mod tests {
         assert!(patch.lod.current == Some(Level::Compact) && patch.detail.is_none());
         assert_eq!(patch.compact, compact);
         assert_eq!(
-            world.get::<Visibility>(compact),
+            world.get::<Visibility>(compact.expect("mesh mode has a compact batch")),
             Some(&Visibility::Inherited)
         );
         assert!(world.get_entity(detail).is_err());
@@ -1056,12 +1127,22 @@ mod tests {
     }
 }
 
+pub(super) fn blooms_near(cover: &GroundCover, eye: DVec3, radius: f64) -> Vec<Bloom> {
+    let radius = if super::plant_points::enabled() { radius } else { radius.min(f64::from(FADE_START)) };
+    let mut patches: Vec<_> = cover.patches.iter().collect();
+    patches.sort_unstable_by_key(|(key, _)| **key);
+    patches.into_iter().flat_map(|(_, state)| match state {
+        PatchState::Resident(patch) if patch.arrival > 0.65 => patch.blooms.as_slice(),
+        _ => &[],
+    }).copied().filter(|bloom| eye.distance_squared(bloom.position) <= radius * radius).collect()
+}
+
 pub(super) fn point_patches(cover:&GroundCover,eye:DVec3,out:&mut Vec<igor_renderer::plant_gpu::PlantPatch>){
  let mut patches:Vec<_>=cover.patches.iter().collect();patches.sort_unstable_by_key(|(key,_)|**key);
  for (_,state) in patches{
   let PatchState::Resident(p)=state else{continue;};
   let distance=eye.distance(p.center) as f32;
-  let coverage=p.arrival*(1.0-super::lod::smoothstep(FADE_START,FADE_END,distance));
+  let coverage=p.arrival*(1.0-super::lod::smoothstep(POINT_FADE_START,POINT_FADE_END,distance));
   if coverage<=0.0{continue;}
   for instance in &p.point_plants{
    let mut instance=instance.clone();

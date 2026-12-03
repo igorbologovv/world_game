@@ -9,7 +9,7 @@ const VARIANTS: usize = 6;
 const COUNT: usize = 24;
 const WING_POINTS: usize = 16_384;
 const BODY_POINTS: usize = 4_096;
-const RANGE: f64 = 28.0;
+const RANGE: f64 = 55.0;
 
 #[derive(Clone, Copy)]
 struct Sample { p: Vec3, n: Vec3, c: Vec3 }
@@ -173,8 +173,12 @@ impl Butterflies {
             if self.sites.len()>=COUNT {break;}
             let key=seed.wrapping_add((i as u32).wrapping_mul(0x9e3779b9));
             let angle=f64::from(unit(key^5))*std::f64::consts::TAU;
-            let radius=if i<6 {3.0+f64::from(unit(key^7))*6.0}
-                else {8.0+f64::from(unit(key^7))*14.0};
+            let r=f64::from(unit(key^7));
+            let radius=match self.sites.len() {
+                0..=7=>3.0+r*6.0,
+                8..=15=>8.0+r*14.0,
+                _=>22.0+r*25.0,
+            };
             let dir=(center+east*(angle.cos()*radius)+north*(angle.sin()*radius)).normalize();
             let Some(h)=heights.sample(dir) else {continue;};
             if h<WATER_SURFACE_ELEVATION+0.4 || h>3000.0
@@ -189,9 +193,9 @@ impl Butterflies {
     pub(super) fn append(&mut self,eye:DVec3,time:f64,heights:&SurfaceHeights,out:&mut Vec<PlantPatch>) {
         let Some(up)=eye.try_normalize() else {return;};
         let Some(ground)=heights.sample(up) else {return;};
-        if eye.length()-RADIUS-ground>17.0 || ground>3000.0 {return;}
+        if eye.length()-RADIUS-ground>34.0 || ground>3000.0 {return;}
         let center=up*(RADIUS+ground);
-        if self.center.is_none_or(|old|old.distance(center)>40.0) {
+        if self.center.is_none_or(|old|old.distance(center)>26.0) {
             self.populate(eye,up,ground,heights);
         }
         for site in &self.sites {
@@ -209,7 +213,7 @@ impl Butterflies {
             let height=0.78+0.48*(t*1.1).sin()+0.12*(t*5.2).sin();
             let pos=dir*(RADIUS+floor+height);
             let distance=eye.distance(pos);
-            let coverage=(1.0-((distance-20.0)/(RANGE-20.0)).clamp(0.0,1.0)) as f32;
+            let coverage=(1.0-((distance-39.0)/(RANGE-39.0)).clamp(0.0,1.0)) as f32;
             if coverage<=0.0 {continue;}
             let tangent=east*(-site.radius*0.66*a.sin())+north*(site.radius*0.72*0.92*b.cos());
             let forward=(tangent-dir*tangent.dot(dir)).normalize_or_zero().as_vec3();

@@ -538,7 +538,8 @@ mod tests {
             let mut families = HashSet::new();
             let mut models = HashSet::new();
             let mut clustered = false;
-            for patch in super::super::visible_patches(up) {
+            use super::super::{visible_patches, MAX_PATCHES, PRELOAD};
+            for patch in visible_patches(up, PRELOAD, MAX_PATCHES) {
                 let center = patch.direction(DVec2::splat(0.5));
                 let origin = center * (RADIUS + heights.sample(center).unwrap());
                 let sites = layout(patch, &heights, origin);

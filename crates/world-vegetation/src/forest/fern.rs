@@ -441,7 +441,11 @@ fn stream(
         world.order.clear();
         world.last_eye = None;
     }
-    let bands = settings.distances();
+    let point_mode = super::plant_points::enabled();
+    let mut bands = settings.distances();
+    if point_mode {
+        bands[FAR] = (bands[FAR] * 1.30).min(195.0);
+    }
     let outer = bands[FAR];
     let reach = f64::from(outer + settings.preload_margin.clamp(10.0, 65.0)) + PATCH_ALLOWANCE;
     world.plan(&mut commands, eye, reach, &heights, time.elapsed_secs_f64());
@@ -460,7 +464,7 @@ fn stream(
         commands.entity(entity).despawn();
     }
 
-    if super::plant_points::enabled(){
+    if point_mode{
         world.point_patches.clear();
         let Some(lods)=&models.point_lods else{return;};
         let step=time.delta_secs().min(0.075)/settings.transition_seconds.clamp(0.10,2.0);

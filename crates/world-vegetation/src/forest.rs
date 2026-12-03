@@ -6,6 +6,7 @@ mod ground_cover;
 mod plant_points;
 mod butterflies;
 mod hybrid;
+mod insects;
 mod library;
 mod lod;
 mod packed_models;
