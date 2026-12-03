@@ -19,6 +19,9 @@ impl Plugin for FrameStatsPlugin {
         app.add_plugins(FrameTimeDiagnosticsPlugin::default())
             .add_systems(Startup, spawn_stats)
             .add_systems(Update, update_stats);
+        if std::env::var("IGOR_FRAME_PACING").as_deref() == Ok("1") {
+            app.add_systems(Update, log_frame_pacing);
+        }
     }
 }
 
@@ -62,6 +65,34 @@ fn update_stats(
     if let Ok(mut text) = readout.single_mut() {
         text.0 = format!("FPS: {:.0}   Frame: {:.1} ms", fps, ms);
     }
+}
+
+// Opt-in unsmoothed frame-loop statistics. Real time is not affected by
+// virtual time scaling or clamping. This is not GPU/presentation telemetry.
+fn log_frame_pacing(
+    time: Res<Time<bevy::time::Real>>,
+    mut samples: Local<Vec<f32>>,
+    mut elapsed: Local<f32>,
+) {
+    let ms = time.delta_secs() * 1000.0;
+    if ms <= 0.0 || !ms.is_finite() { return; }
+    samples.push(ms);
+    *elapsed += ms;
+    if *elapsed < 5000.0 { return; }
+    samples.sort_unstable_by(f32::total_cmp);
+    let n = samples.len();
+    let percentile = |p: f32| samples[((n - 1) as f32 * p).ceil() as usize];
+    let median = percentile(0.50);
+    let p95 = percentile(0.95);
+    let p99 = percentile(0.99);
+    let worst = samples[n - 1];
+    let spikes = samples.iter().filter(|&&v| v > median * 1.5).count();
+    info!(
+        "Colibri pacing: frames={} median={:.2}ms p95={:.2}ms p99={:.2}ms max={:.2}ms spikes_1.5x={}",
+        n, median, p95, p99, worst, spikes
+    );
+    samples.clear();
+    *elapsed = 0.0;
 }
 
 #[cfg(test)]

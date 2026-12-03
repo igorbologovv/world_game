@@ -421,6 +421,8 @@ struct RenderOcean {
     renderer: Option<OceanRenderer>,
     shelf: Option<Arc<Shelf>>,
     unsupported_size: Option<[u32; 2]>,
+    // Reference eye and conservative distance for the currently uploaded shelf.
+    water_distance: Option<(DVec3, f32)>,
 }
 
 fn draw(
@@ -463,6 +465,7 @@ fn draw(
     }
     let gpu = device.wgpu_device();
     let mut state_shelf = state.shelf.take();
+    let mut water_distance = state.water_distance.take();
     let renderer = state.renderer.get_or_insert_with(|| {
         OceanRenderer::new(
             gpu,
@@ -487,6 +490,7 @@ fn draw(
                 },
             );
             state_shelf = Some(Arc::clone(shelf));
+            water_distance = None;
         }
     }
     renderer.set_local_surf_possible(
@@ -497,7 +501,20 @@ fn draw(
         if std::env::var("IGOR_WATER_OCCLUSION").as_deref()==Ok("0") {
             0.0
         } else {
-            state_shelf.as_ref().map_or(0.0,|shelf| min_water_distance(shelf,frame.eye))
+            state_shelf.as_ref().map_or(0.0, |shelf| {
+                // A distance lower bound remains safe after subtracting the
+                // camera displacement (triangle inequality). Refresh only
+                // after 2 m of motion or a new shelf, not on camera rotation.
+                let (eye, distance) = match water_distance {
+                    Some(cached) if cached.0.distance_squared(frame.eye) < 4.0 => cached,
+                    _ => {
+                        let cached = (frame.eye, min_water_distance(shelf, frame.eye));
+                        water_distance = Some(cached);
+                        cached
+                    }
+                };
+                (distance - eye.distance(frame.eye) as f32 - 0.001).max(0.0)
+            })
         },
     );
     let rotation = view.world_from_view.rotation();
@@ -542,6 +559,7 @@ fn draw(
             state.unsupported_size = Some(size.to_array());
         }
         state.shelf = state_shelf;
+        state.water_distance = water_distance;
         return;
     }
     let mut pass = ctx.command_encoder().begin_render_pass(
@@ -565,4 +583,5 @@ fn draw(
     renderer.draw(&mut pass, key);
     drop(pass);
     state.shelf = state_shelf;
+    state.water_distance = water_distance;
 }

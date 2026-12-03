@@ -1726,6 +1726,16 @@ fn surf_intersection(at: vec3<f32>, q: vec2<i32>) -> vec2<f32> {
     return vec2<f32>(z,k*k);
 }
 
+// Identical mode-4 deposits, with 64 independent particles per group.
+@compute @workgroup_size(64)
+fn deposit_foam_particles(@builtin(global_invocation_id) id: vec3<u32>) {
+    if id.x >= SURF_COUNT { return; }
+    let item=surf_particles[surf_destination()+id.x];
+    if item.position.w>0.0 && item.velocity.w>=0.75 {
+        deposit_surf_foam(item);
+    }
+}
+
 @compute @workgroup_size(64)
 fn project_surf_particles(@builtin(workgroup_id) group: vec3<u32>,
     @builtin(local_invocation_index) lane: u32) {

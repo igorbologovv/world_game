@@ -376,6 +376,7 @@ struct Compute {
     surf_density: wgpu::ComputePipeline,
     surf_step: wgpu::ComputePipeline,
     surf_project: wgpu::ComputePipeline,
+    foam_deposit: wgpu::ComputePipeline,
     surf_blend: wgpu::ComputePipeline,
     foam_advect: wgpu::ComputePipeline,
     surface: wgpu::ComputePipeline,
@@ -547,6 +548,7 @@ impl OceanRenderer {
         let surf_density = make("density_surf_particles");
         let surf_step = make("step_surf_particles");
         let surf_project = make("project_surf_particles");
+        let foam_deposit = make("deposit_foam_particles");
         let surf_blend = make("blend_surf_particles");
         let foam_advect = make("advect_foam");
         let surface = make("generate_ocean");
@@ -560,6 +562,7 @@ impl OceanRenderer {
             surf_density,
             surf_step,
             surf_project,
+            foam_deposit,
             surf_blend,
             foam_advect,
             surface,
@@ -776,12 +779,17 @@ impl OceanRenderer {
                 }
                 pass.set_pipeline(&compute.surf_step);
                 pass.dispatch_workgroups(SURF_COUNT.div_ceil(64), 1, 1);
-                pass.set_pipeline(&compute.surf_project);
-                pass.dispatch_workgroups(SURF_COUNT, 1, 1);
                 if real_v4 {
+                    // Mode 4 only deposits landed foam. No sphere rasterization
+                    // is performed, so use one invocation instead of a whole
+                    // workgroup per particle.
+                    pass.set_pipeline(&compute.foam_deposit);
+                    pass.dispatch_workgroups(SURF_COUNT.div_ceil(64), 1, 1);
                     pass.set_pipeline(&compute.foam_advect);
                     pass.dispatch_workgroups(8, 8, 1);
                 } else {
+                    pass.set_pipeline(&compute.surf_project);
+                    pass.dispatch_workgroups(SURF_COUNT, 1, 1);
                     pass.set_pipeline(&compute.surf_blend);
                     pass.dispatch_workgroups(SURF_COUNT, 1, 1);
                 }
