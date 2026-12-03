@@ -25,10 +25,8 @@ pub(super) fn model_path(species: Species, variant: usize) -> Option<PathBuf> {
         return None;
     }
     let file = match (species, variant) {
-        (Species::Palm, 0) => "coconut.glb",
         (Species::Jungle, 1) => "island-tree.glb",
         _ => match library::asset(species, variant)?.path {
-            "library/bigleaf-mahogany/tree_0" => "banyan.glb",
             "library/breadfruit/tree_0" => "pachira.glb",
             "library/kapok/tree_0" => "banana.glb",
             _ => return None,
