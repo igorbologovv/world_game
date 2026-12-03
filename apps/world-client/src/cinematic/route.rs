@@ -318,61 +318,104 @@ impl Route {
             }
         }
 
-        // Prefer a continuous descent and a genuine walking corridor.
-        // If that fails, retain the first locally safe walk as an intentional
-        // cinematic cut. Search locally before accepting a shorter walk.
-        let mut separate_walk = None;
-        for ring in 0_i32..=15 {
-            for dx in -ring..=ring {
-                for dz in -ring..=ring {
-                    if dx.abs().max(dz.abs()) != ring { continue; }
-                    let cx = -215.0 + f64::from(dx) * 8.0;
-                    let cz = -350.0 + f64::from(dz) * 8.0;
-                    let up = self.coast.direction(cx, cz);
-                    let Some(h) = heights.sample(up) else { continue; };
-                    if h < WATER_SURFACE_ELEVATION + 0.35
-                        || heights.water_at(up, h).is_some()
-                        || trees.iter().any(|tree| tree.intersects(up * (RADIUS + h + WALK_EYE), WALK_MARGIN))
-                    { continue; }
-                    for length in [26.0, 16.0, 8.0, 3.0] {
-                        for heading in [0.0_f64, -45.0, 45.0, -90.0, 90.0, -135.0, 135.0, 180.0] {
-                            let Some(keys) = self.walk_keys(&original, heights, trees, cx, cz, heading, length) else {
-                                continue;
-                            };
-                            // Validate only the pedestrian segment first.
-                            self.keys.clone_from(&aerial);
-                            self.ground_insert = Some(keys.iter().copied().filter(|key| key.ground).collect());
-                            if self.check_clearance_range(heights, trees, WALK_START, WALK_END, 20.0).is_err() {
-                                self.ground_insert = None;
-                                continue;
-                            }
-                            if separate_walk.is_none() {
-                                separate_walk = self.ground_insert.take();
-                            } else {
-                                self.ground_insert = None;
-                            }
-                            self.keys = keys;
-                            if self.check_clearance_range(heights, trees, 56.0, 105.5, 10.0).is_ok()
-                                && self.check_clearance(heights, trees).is_ok() {
-                                info!("Cinematic first-person forest walk: {:.0} m over 27 s; continuous descent", length);
-                                return Ok(());
-                            }
-                            // Do not spend minutes searching for an air
-                            // corridor once we have a good walking scene.
-                            if let Some(walk) = separate_walk.take() {
-                                self.keys.clone_from(&aerial);
-                                self.ground_insert = Some(walk);
-                                self.check_clearance(heights, trees)?;
-                                info!("Cinematic first-person forest walk: {:.0} m over 27 s; cut at 70 and 97 s to avoid blocked aerial descent", length);
-                                return Ok(());
-                            }
-                        }
+        // Choose an actual coastal clearing. Use a small, bounded survey
+        // inside the existing tree-clearance region, rather than starting
+        // 350 m inland or scanning thousands of candidate corridors.
+        let sun = sun_direction_at(self.sample(82.0).sun);
+        let mut sites = Vec::new();
+        for cx in [-215.0_f64, -175.0, -255.0, -135.0, -295.0, -95.0, -335.0, -55.0, 0.0, 55.0] {
+            for cz in [-25.0_f64, -45.0, -65.0, -85.0, -110.0, -140.0, -170.0, 0.0, 25.0] {
+                let up = self.coast.direction(cx, cz);
+                let Some(h) = heights.sample(up) else { continue; };
+                if h < WATER_SURFACE_ELEVATION + 0.35
+                    || h > WATER_SURFACE_ELEVATION + 18.0
+                    || heights.water_at(up, h).is_some()
+                { continue; }
+                let eye = up * (RADIUS + h + WALK_EYE);
+                if trees.iter().any(|tree| tree.intersects(eye, 1.5)) { continue; }
+                // Distance to real sea, not the authored shoreline axis.
+                // Keep the entire scene in dragonfly-sized coastal habitat.
+                let mut wet_distance = f64::INFINITY;
+                for d in [15.0_f64, 30.0, 50.0, 75.0, 100.0] {
+                    let wet = [(0.0, d), (d, 0.0), (-d, 0.0), (0.0, -d),
+                        (d*0.707, d*0.707), (-d*0.707, d*0.707),
+                        (d*0.707, -d*0.707), (-d*0.707, -d*0.707)]
+                        .into_iter().any(|(dx, dz)| {
+                            let p = self.coast.direction(cx + dx, cz + dz);
+                            heights.sample(p).is_some_and(|bed| {
+                                bed < WATER_SURFACE_ELEVATION && heights.ocean_near_direction(p)
+                            })
+                        });
+                    if wet { wet_distance = d; break; }
+                }
+                if !wet_distance.is_finite() { continue; }
+                let shadow = [3.0_f64, 8.0, 15.0, 25.0]
+                    .into_iter().filter(|d| {
+                        trees.iter().any(|tree| tree.intersects(eye + sun * *d, 0.5))
+                    }).count() as f64;
+                // Prefer a sunny opening next to vegetation, rather than a
+                // completely empty beach or a closed canopy.
+                let foliage = [(-12.0, -14.0), (0.0, -14.0), (12.0, -14.0),
+                    (-16.0, 0.0), (16.0, 0.0)]
+                    .into_iter().filter(|(dx, dz)| {
+                        let p = self.coast.direction(cx + *dx, cz + *dz);
+                        heights.sample(p).is_some_and(|g| trees.iter().any(|tree| {
+                            tree.intersects(p * (RADIUS + g + 4.0), 3.0)
+                        }))
+                    }).count() as f64;
+                let score = (wet_distance - 30.0).abs() + 22.0 * shadow
+                    + (h - WATER_SURFACE_ELEVATION - 3.0).abs() * 2.0
+                    - 5.0 * foliage + (cx + 215.0).abs() * 0.025;
+                sites.push((score, cx, cz, wet_distance));
+            }
+        }
+        sites.sort_by(|a, b| a.0.total_cmp(&b.0));
+        info!("Cinematic coastal clearing survey: {} candidates", sites.len());
+
+        // The aerial path is independent of the pedestrian insert. Validate
+        // it once, not for every coastal clearing. A safe cut is preferable
+        // to an unsafe descent through a tree.
+        self.keys.clone_from(&aerial);
+        let aerial_safe = self.check_clearance_range(heights, trees, 0.0, WALK_START - 0.025, 40.0).is_ok()
+            && self.check_clearance_range(heights, trees, WALK_END + 0.025, END, 40.0).is_ok();
+        let mut attempts = 0;
+        let mut full_checks = 0;
+        'sites: for (_, cx, cz, wet_distance) in sites {
+            for length in [20.0, 12.0, 6.0, 3.0] {
+                for heading in [0.0_f64, 180.0, 25.0, 155.0, -25.0, -155.0] {
+                    attempts += 1;
+                    if attempts > 160 { break 'sites; }
+                    let Some(keys) = self.walk_keys(&original, heights, trees, cx, cz, heading, length) else {
+                        continue;
+                    };
+                    let ground: Vec<Key> = keys.iter().copied().filter(|key| key.ground).collect();
+                    self.keys.clone_from(&aerial);
+                    self.ground_insert = Some(ground.clone());
+                    if self.check_clearance_range(heights, trees, WALK_START, WALK_END, 40.0).is_err() {
+                        self.ground_insert = None;
+                        continue;
                     }
+                    // Try a continuous descent first, but bound the number
+                    // of expensive complete-route checks during warm-up.
+                    self.ground_insert = None;
+                    self.keys = keys;
+                    full_checks += 1;
+                    if self.check_clearance(heights, trees).is_ok() {
+                        info!("Cinematic coastal clearing: walk {:.0} m, sea within {:.0} m; continuous descent", length, wet_distance);
+                        return Ok(());
+                    }
+                    if aerial_safe {
+                        self.keys.clone_from(&aerial);
+                        self.ground_insert = Some(ground);
+                        info!("Cinematic coastal clearing: walk {:.0} m, sea within {:.0} m; first-person insert", length, wet_distance);
+                        return Ok(());
+                    }
+                    if full_checks >= 8 { break 'sites; }
                 }
             }
         }
         // Never silently replace the wildlife scene with another flyover.
-        Err("No safe pedestrian corridor found near the saved island; forest walk is required".into())
+        Err(format!("No safe coastal clearing found after {attempts} corridor checks; no inland fallback"))
     }
 
     pub(super) fn is_walking(&self, t: f64) -> bool {
@@ -419,8 +462,10 @@ impl Route {
                 || trees.iter().any(|tree| tree.intersects(up * (RADIUS + h + WALK_EYE), WALK_MARGIN))
             { return None; }
             // Small, slow look-around; no close-up tracking or camera shake.
-            let yaw = heading + 13.0 * (fraction * std::f64::consts::TAU).sin();
-            let pitch = -5.0 + 4.0 * (fraction * std::f64::consts::TAU).sin();
+            let toward_sea = (90.0 - heading + 180.0).rem_euclid(360.0) - 180.0;
+            let yaw = heading + toward_sea.clamp(-28.0, 28.0)
+                + 20.0 * (fraction * std::f64::consts::TAU).sin();
+            let pitch = -9.0 + 5.0 * (fraction * std::f64::consts::TAU).sin();
             keys.push(Key { ground: true, ..key(seconds, x, z, h + WALK_EYE, yaw, pitch) });
         }
         let (x, z) = at(last + 5.0);
@@ -534,25 +579,42 @@ impl Route {
                 .ln()
         })
         .exp();
-        let orbit = 1.0 - smooth((t / 19.0).clamp(0.0, 1.0));
+        // Finish the large lateral orbit before entering the low-altitude
+        // streaming region, so the reserved terrain stays under the camera.
+        let orbit = 1.0 - smooth((t / 15.0).clamp(0.0, 1.0));
         let landing = 1.0 - smooth(((t - 17.0) / (APPROACH_END - 17.0)).clamp(0.0, 1.0));
         let up = (up
             + self.coast.along * (0.21 * orbit)
             + self.coast.offshore * (0.09 * orbit + 0.00005 * landing))
             .normalize();
-        let orbit_rotation = rotation(-up, DVec3::Y);
+        // Interpolate local heading and pitch explicitly instead of
+        // slerping unrelated orbit/north-up and low-altitude orientations.
+        // Keep the center ray intersecting the planet for the entire descent.
+        let north = (DVec3::Y - up * up.y).normalize_or_zero();
+        let local_heading = (heading - up * heading.dot(up)).normalize();
+        let north = if north.length_squared() > 0.5 { north } else { local_heading };
+        let turn = up.dot(north.cross(local_heading)).atan2(north.dot(local_heading));
+        let roll = smooth(((t - 9.0) / 12.0).clamp(0.0, 1.0));
+        let angle = turn * roll;
+        let tangent = (north * angle.cos() + up.cross(north) * angle.sin()).normalize();
+        let blend = smooth(((t - 16.0) / 9.0).clamp(0.0, 1.0));
+        let target_pitch = local(|k| k.pitch).to_radians();
+        let horizon = (RADIUS / (RADIUS + altitude)).clamp(0.0, 1.0).acos();
+        let pitch = (-std::f64::consts::FRAC_PI_2
+            + (target_pitch + std::f64::consts::FRAC_PI_2) * blend)
+            .min(-horizon - 2.0_f64.to_radians());
+        let (sin, cos) = pitch.sin_cos();
+        let forward = tangent * cos + up * sin;
+        let view_up = up * cos - tangent * sin;
         Pose {
             eye: up * (RADIUS + altitude),
-            rotation: orbit_rotation.slerp(
-                local_rotation,
-                smooth(((t - 16.0) / 9.0).clamp(0.0, 1.0)) as f32,
-            ),
+            rotation: rotation(forward, view_up),
             sun,
         }
     }
 
     pub(super) fn preload(&self) -> [Option<DVec3>; 3] {
-        [36.0, 82.0, 114.0].map(|t| Some(self.sample(t).eye))
+        [25.0, 82.0, 114.0].map(|t| Some(self.sample(t).eye))
     }
 
     pub(super) fn forest_eye(&self) -> DVec3 {

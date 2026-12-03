@@ -149,6 +149,7 @@ struct Director {
     route: Route,
     saved_spawn: Option<ExplorerSpawn>,
     prepared: bool,
+    route_ready_at: Option<Instant>,
     ground_ready: bool,
     survey: Option<Task<Result<Route, String>>>,
     route_error: Option<String>,
@@ -184,6 +185,7 @@ impl Director {
             coast,
             saved_spawn: None,
             prepared: false,
+            route_ready_at: None,
             ground_ready: false,
             survey: None,
             route_error: None,
@@ -266,6 +268,7 @@ fn plan(mut director: ResMut<Director>, forest: PresentationForest, heights: Res
                 Ok(route) => {
                     director.route = route;
                     director.prepared = true;
+                    director.route_ready_at = Some(Instant::now());
                 }
                 Err(error) => {
                     error!("Cinematic route could not be cleared: {error}");
@@ -335,8 +338,11 @@ fn update(world: &mut World) {
                     reveal_window(world, &director);
                     return;
                 }
-                let ready =
-                    director.prepared && mesh_ready && gpu && forest_ready && director.ground_ready;
+                // The selected clearing may contain no plants in its
+                // immediate patch. Do not deadlock on an empty patch.
+                let cover_waited = director.route_ready_at.is_some_and(|at| at.elapsed() >= Duration::from_secs(15));
+                let ready = director.prepared && mesh_ready && gpu && forest_ready
+                    && (director.ground_ready || cover_waited);
                 if director.stable(ready, 16) {
                     director.set_stage(Stage::WarmCoast);
                     info!("Cinematic forest and nearby terrain ready");
@@ -425,6 +431,7 @@ fn enter(world: &mut World, director: &mut Director) -> bool {
                 director.route = Route::preview(coast);
                 director.saved_spawn = None;
                 director.prepared = false;
+                director.route_ready_at = None;
                 director.ground_ready = false;
                 director.route_error = None;
                 director.survey = None;
