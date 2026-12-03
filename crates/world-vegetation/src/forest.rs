@@ -4,6 +4,7 @@ mod debug;
 mod fern;
 mod ground_cover;
 mod plant_points;
+mod butterflies;
 mod hybrid;
 mod library;
 mod lod;

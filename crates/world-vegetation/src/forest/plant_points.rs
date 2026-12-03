@@ -9,7 +9,7 @@ use bevy::{
  view::{ExtractedView,ViewDepthStencilTexture,ViewTarget},Extract,ExtractSchedule,RenderApp},
 };
 use igor_renderer::{PipelineKey,terrain::TerrainView,plant_gpu::{PlantRenderer,PlantGeometry,SourceVertex,PlantPatch}};
-use world_core::{planet::RADIUS,runtime::{GridCell,OpaquePointRendering,ReferenceFrames,WorldCamera}};
+use world_core::{planet::RADIUS,runtime::{GridCell,OpaquePointRendering,ReferenceFrames,WorldCamera},SurfaceHeights};
 use super::{MeshBuilder,ground_cover::{self,GroundCover},fern::{self,FernWorld}};
 pub(super) fn enabled()->bool{std::env::var("IGOR_PLANT_POINTS").as_deref()==Ok("1")}
 pub(super) fn geometry(mesh:&MeshBuilder,spacing:f32,max_points:usize)->Arc<PlantGeometry>{
@@ -30,13 +30,18 @@ pub(super) fn install(app:&mut App){
 fn extract(mut frame:ResMut<Frame>,
  cover:Extract<Res<GroundCover>>,ferns:Extract<Res<FernWorld>>,
  cameras:Extract<Query<(Entity,RenderEntity,&GridCell,&Transform),With<WorldCamera>>>,
- frames:Extract<ReferenceFrames>,lights:Extract<Query<(&DirectionalLight,&GlobalTransform)>>,time:Extract<Res<Time>>){
+ frames:Extract<ReferenceFrames>,lights:Extract<Query<(&DirectionalLight,&GlobalTransform)>>,time:Extract<Res<Time>>,
+ heights:Extract<Res<SurfaceHeights>>,mut butterflies:Local<Option<super::butterflies::Butterflies>>){
  frame.camera=None;frame.patches.clear();
  let Ok((entity,render_entity,cell,transform))=cameras.single() else{return;};
  let Some(grid)=frames.parent_frame(entity) else{return;};
  let eye=grid.grid_position_double(cell,transform);frame.eye=eye;
  ground_cover::point_patches(&cover,eye,&mut frame.patches);
  fern::point_patches(&ferns,&mut frame.patches);
+ if std::env::var("IGOR_BUTTERFLIES").as_deref()==Ok("1"){
+  butterflies.get_or_insert_with(super::butterflies::Butterflies::new)
+   .append(eye,time.elapsed_secs_f64(),&heights,&mut frame.patches);
+ }
  frame.camera=Some(render_entity);frame.time=time.elapsed_secs();
  frame.debug=std::env::var("IGOR_PLANT_POINT_DEBUG").as_deref()==Ok("1");
  frame.sun=lights.iter().max_by(|(a,_),(b,_)|a.illuminance.total_cmp(&b.illuminance))
