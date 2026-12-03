@@ -362,6 +362,7 @@ impl SurfSimulation {
 struct Compute {
     layout: wgpu::BindGroupLayout,
     samples: wgpu::ComputePipeline,
+    ocean_occlusion: wgpu::ComputePipeline,
     spray: wgpu::ComputePipeline,
     breaker: wgpu::ComputePipeline,
     surf_bin: wgpu::ComputePipeline,
@@ -379,7 +380,7 @@ fn ocean_sample_bytes(size: [u32; 2], planes: u64) -> u64 {
     // Mode 4 keeps the full-resolution lip plane separate from the four
     // quarter-resolution surf accumulators, including odd viewport sizes.
     let words = match planes {
-        4 => 3 * pixels + 4 * reduced,
+        4 => 3 * pixels + 4 * reduced + u64::from(size[0].div_ceil(32)) * u64::from(size[1].div_ceil(32)),
         3 => (3 * pixels).max(2 * pixels + 4 * reduced),
         _ => 2 * pixels,
     };
@@ -408,6 +409,7 @@ pub struct OceanRenderer {
     draws: HashMap<PipelineKey, wgpu::RenderPipeline>,
     targets: Option<Targets>,
     surf: Option<SurfSimulation>,
+    local_surf_possible: bool,
 }
 
 impl OceanRenderer {
@@ -447,7 +449,13 @@ impl OceanRenderer {
             draws: HashMap::new(),
             targets: None,
             surf: None,
+            local_surf_possible: true,
         }
+    }
+
+    /// A conservative host-side dry-domain test. Does not affect ocean geometry.
+    pub fn set_local_surf_possible(&mut self, possible: bool) {
+        self.local_surf_possible = possible;
     }
 
     /// Replace the local, two-resolution coastal bathymetry grids.
@@ -518,6 +526,7 @@ impl OceanRenderer {
             })
         };
         let samples = make("generate_surface_points");
+        let ocean_occlusion = make("ocean_occlusion_tiles");
         let spray = make("generate_surf_spray");
         let breaker = make("generate_breaker_lip");
         let surf_bin = make("bin_surf_particles");
@@ -530,6 +539,7 @@ impl OceanRenderer {
         Compute {
             layout,
             samples,
+            ocean_occlusion,
             spray,
             breaker,
             surf_bin,
@@ -658,7 +668,14 @@ impl OceanRenderer {
         // camera orientation and of the graphics sampling density.
         // OceanView is consumed by Params::new, so update with its values first.
         let mut params = Params::new(&view, angular, water_mode);
-        let simulate = surf.prepare(&view, &mut params, encoder);
+        let simulate = if real_v4 && !self.local_surf_possible {
+            // Do not advance or allocate work for an entirely dry local domain.
+            surf.anchor = None;
+            surf.last_time = None;
+            false
+        } else {
+            surf.prepare(&view, &mut params, encoder)
+        };
         queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
         let compute = self
             .compute
@@ -726,6 +743,10 @@ impl OceanRenderer {
                 timestamp_writes: None,
             });
             pass.set_bind_group(0, &bindings, &[]);
+            if real_v4 && std::env::var("IGOR_WATER_OCCLUSION").as_deref() != Ok("0") {
+                pass.set_pipeline(&compute.ocean_occlusion);
+                pass.dispatch_workgroups(size[0].div_ceil(32), size[1].div_ceil(32), 1);
+            }
             pass.set_pipeline(&compute.samples);
             // Density follows screen resolution, without storing a mesh or a point cloud.
             pass.dispatch_workgroups(angular.div_ceil(64), radial, 1);

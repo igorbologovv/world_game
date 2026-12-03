@@ -252,6 +252,7 @@ fn wave_displacement_at(base: vec3<f32>, up: vec3<f32>, bed: Bed, age: f32) -> D
         let skew = shape.x;
         let lean = shape.y;
         let amplitude = w.phase.x * wave_band(base,w.direction.w);
+        if amplitude == 0.0 { continue; }
         let phase = dot(base, w.direction.xyz) * w.direction.w + w.phase.y + w.phase.z * age;
         let c = cos(phase);
         let sn = sin(phase);
@@ -295,9 +296,11 @@ fn inverse_material_position(spatial: vec3<f32>, up: vec3<f32>, bed: Bed) -> vec
     var offset = vec3<f32>(0.0);
     for (var i = 0u; i < geometry_wave_count(); i++) {
         let w = p.waves[i];
+        let amplitude=w.phase.x*wave_band(spatial,w.direction.w);
+        if amplitude==0.0 { continue; }
         let phase = dot(spatial, w.direction.xyz) * w.direction.w + w.phase.y;
         let travel = w.direction.xyz - up * dot(w.direction.xyz, up);
-        offset -= travel * (w.phase.x * wave_band(spatial,w.direction.w) * sin(phase));
+        offset -= travel * (amplitude * sin(phase));
     }
     return spatial - offset * scale;
 }
@@ -342,7 +345,7 @@ fn optical_surface(base: vec3<f32>, up: vec3<f32>, bed: Bed, surface_height: f32
         let k = w.direction.w;
         var band = 1.0 - smoothstep(0.65, 2.0, k * footprint);
         if p.sun.w > 3.5 && i < geometry_count { band=wave_band(base,k); }
-        if band <= 0.0 && (i >= geometry_count || orbit <= 0.0) { continue; }
+        if band <= 0.0 && (p.sun.w>3.5 || i >= geometry_count || orbit <= 0.0) { continue; }
         let phase = dot(base, w.direction.xyz) * k + w.phase.y;
         let travel = w.direction.xyz - up * dot(w.direction.xyz, up);
         let c = cos(phase);
@@ -462,6 +465,65 @@ struct RingSegment {
 }
 var<workgroup> ring_segment: RingSegment;
 
+fn ocean_occlusion_dims() -> vec2<u32> { return (p.viewport.xy+31u)/32u; }
+fn ocean_occlusion_base() -> u32 {
+    let reduced=(p.viewport.xy+3u)/4u;
+    return 3u*p.viewport.x*p.viewport.y+4u*reduced.x*reduced.y;
+}
+var<workgroup> ocean_far_depth: atomic<u32>;
+// Max forward depth across all 1024 pixels of a tile. Zero is reserved
+// for disabled/uninitialized data; sky has the existing far depth sentinel.
+@compute @workgroup_size(8,8)
+fn ocean_occlusion_tiles(@builtin(workgroup_id) group: vec3<u32>,
+    @builtin(local_invocation_id) lane: vec3<u32>,
+    @builtin(local_invocation_index) index: u32) {
+    if index==0u { atomicStore(&ocean_far_depth,0u); }
+    workgroupBarrier();
+    var far_z=0.0;
+    for (var y=0u;y<4u;y++) {
+        for (var x=0u;x<4u;x++) {
+            let pix=group.xy*32u+lane.xy*4u+vec2<u32>(x,y);
+            if all(pix<p.viewport.xy) {
+                far_z=max(far_z,scene_z(vec2<i32>(pix+p.viewport.zw)));
+            }
+        }
+    }
+    atomicMax(&ocean_far_depth,bitcast<u32>(far_z));
+    workgroupBarrier();
+    if index==0u {
+        let dims=ocean_occlusion_dims();
+        atomicStore(&surface_samples[ocean_occlusion_base()+group.x+group.y*dims.x],atomicLoad(&ocean_far_depth));
+    }
+}
+fn ocean_tile_blocks(q: vec2<i32>, near_z: f32) -> bool {
+    let dims=ocean_occlusion_dims();
+    let raw=atomicLoad(&surface_samples[ocean_occlusion_base()+u32(q.x)+u32(q.y)*dims.x]);
+    return raw!=0u && bitcast<f32>(raw)+0.05<near_z;
+}
+fn sphere_occluded(center: vec3<f32>, radius: f32) -> bool {
+    if p.sun.w<=3.5 { return false; }
+    let z=dot(center,p.forward.xyz);
+    let near_z=z-radius;
+    if near_z<=p.forward.w { return false; }
+    let v=vec2<f32>(dot(center,p.right.xyz),dot(center,p.up.xyz));
+    let screen=project(center,z);
+    let extent=abs(p.projection.xy)*radius*(vec2<f32>(1.0)+abs(v)/z)/near_z
+        *0.5*vec2<f32>(p.viewport.xy)+vec2<f32>(4.0);
+    let dims=vec2<i32>(ocean_occlusion_dims());
+    let lo=clamp(vec2<i32>(floor((screen-extent)/32.0)),vec2<i32>(0),dims-1);
+    let hi=clamp(vec2<i32>(floor((screen+extent)/32.0)),vec2<i32>(0),dims-1);
+    let span=hi-lo+1;
+    // Keep the test bounded and skip immediately for an open center tile.
+    if span.x*span.y>16 { return false; }
+    let mid=(lo+hi)/2;
+    if !ocean_tile_blocks(mid,near_z) { return false; }
+    for (var y=lo.y;y<=hi.y;y++) {
+        for (var x=lo.x;x<=hi.x;x++) {
+            if !ocean_tile_blocks(vec2<i32>(x,y),near_z) { return false; }
+        }
+    }
+    return true;
+}
 fn sphere_outside_view(center: vec3<f32>, radius: f32) -> bool {
     let z = dot(center, p.forward.xyz);
     if z + radius <= p.forward.w { return true; }
@@ -514,7 +576,7 @@ fn generate_surface_points(
             let half_angle = 0.5 * TAU * f32(last - first) / f32(angular_count);
             let radius = 2.0 * abs(ring_radius) * sin(0.5 * half_angle) + WAVE_BOUND + 0.05;
             if length(vec2<f32>(ring_radius, vertical_offset)) * pixel_angle() < GEOMETRY_END
-                && !sphere_outside_view(center, radius) {
+                && !sphere_outside_view(center, radius) && !sphere_occluded(center,radius) {
                 ring_segment.east = east;
                 ring_segment.north = north;
                 ring_segment.ring_radius = ring_radius;
@@ -1032,7 +1094,7 @@ fn generate_breaker_lip(
         let seed_distance = (crest_number * TAU - phase) / k;
         // Eight distinct carrier crests, centered around the local observer.
         let seed = mean_position(cross_base + direction * seed_distance);
-        if length(seed) < 155.0 && !sphere_outside_view(seed, 12.0) {
+        if length(seed) < 155.0 && !sphere_outside_view(seed, 12.0) && !sphere_occluded(seed,18.0) {
             let seed_bed = seabed(seed, radial(seed));
             if seed_bed.ocean > 0.025 && seed_bed.height > -8.0 && seed_bed.height < 0.35 {
                 var shift = 0.0;
@@ -1236,6 +1298,9 @@ fn surf_surface(pos: vec3<f32>) -> SurfSurface {
     let spatial = mean_position(relative);
     let up = radial(spatial);
     let bed = seabed(spatial, up);
+    if p.sun.w>3.5 && (bed.ocean<0.025 || bed.height>WAVE_BOUND) {
+        return SurfSurface(-WAVE_BOUND,vec3<f32>(0.0),bed);
+    }
     let material = inverse_material_position(spatial, up, bed);
     let now = wave_displacement(material, up, bed);
     let prior = wave_displacement_at(material, up, bed, 0.05);

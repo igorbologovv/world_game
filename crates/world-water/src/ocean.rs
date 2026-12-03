@@ -346,6 +346,40 @@ fn extract(
     frame.shelf.clone_from(&sources.shelf);
 }
 
+// The existing local solver covers a 32 m square and may retain its
+// anchor until the camera moves 8 m. Include a conservative interpolation
+// margin and require the complete footprint to be in the fine shelf grid.
+fn local_surf_possible(shelf: &Shelf, eye: DVec3) -> bool {
+    let anchor=DVec3::from_array(shelf.frame.anchor);
+    let center=eye.normalize_or_zero()*SEA_RADIUS-anchor;
+    let east=DVec3::from_array(shelf.frame.east.map(f64::from));
+    let north=DVec3::from_array(shelf.frame.north.map(f64::from));
+    let step=f64::from(shelf.frame.steps[0]);
+    let n=SHELF_SIZE as usize;
+    let half=(n/2) as f64;
+    let x=center.dot(east)/step+half;
+    let y=center.dot(north)/step+half;
+    let margin=36.0/step+2.0;
+    let x0=(x-margin).floor() as isize;
+    let y0=(y-margin).floor() as isize;
+    let x1=(x+margin).ceil() as isize;
+    let y1=(y+margin).ceil() as isize;
+    if x0<0 || y0<0 || x1>=n as isize || y1>=n as isize { return true; }
+    // A positive ocean mask AND sufficiently low bed must be possible.
+    // Test separately so interpolation cannot hide a wet cell at a boundary.
+    let mut ocean=false;
+    let mut low=false;
+    for j in y0..=y1 {
+        for i in x0..=x1 {
+            let sample=shelf.texels[j as usize*n+i as usize];
+            ocean |= sample[1]>0.0;
+            low |= sample[0]<=12.0;
+            if ocean && low { return true; }
+        }
+    }
+    false
+}
+
 #[derive(Default)]
 struct RenderOcean {
     renderer: Option<OceanRenderer>,
@@ -419,6 +453,10 @@ fn draw(
             state_shelf = Some(Arc::clone(shelf));
         }
     }
+    renderer.set_local_surf_possible(
+        std::env::var("IGOR_WATER_OCCLUSION").as_deref()==Ok("0")
+            || state_shelf.as_ref().is_none_or(|shelf| local_surf_possible(shelf,frame.eye)),
+    );
     let rotation = view.world_from_view.rotation();
     let view = OceanView {
         eye: frame.eye.to_array(),
