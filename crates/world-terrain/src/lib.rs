@@ -20,6 +20,8 @@ use bevy::{
     render::render_resource::AsBindGroup,
     shader::ShaderRef,
 };
+pub use celestial::{PresentationSun, sun_direction_at};
+pub use terrain_surface::TerrainResidency;
 use surface_materials::SurfaceTextures;
 use world_core::{
     canopy::{CanopyLayout, ForestCanopy, GroundCoverAtlas, GroundCoverLayout},
@@ -40,6 +42,7 @@ impl Plugin for TerrainPlugin {
         point_surface::install(app);
         app.add_plugins(MaterialPlugin::<TerrainMaterial>::default())
             .insert_resource(ClearColor(Color::BLACK))
+            .init_resource::<TerrainResidency>()
             .add_systems(Startup, setup.after(WorldReady))
             .add_systems(
                 Update,

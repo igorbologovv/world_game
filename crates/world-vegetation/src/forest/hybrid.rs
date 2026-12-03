@@ -112,7 +112,7 @@ pub(super) struct ModelLoading {
 }
 
 pub(super) struct ForestModels {
-    gpu: Models,
+    pub(super) gpu: Models,
     families: [Vec<Model>; Species::ALL.len()],
     packed: Option<Vec<Model>>,
     pub dimensions: Arc<TreeDimensions>,
@@ -128,7 +128,7 @@ impl ForestModels {
         })
     }
 
-    fn model(&self, species: Species, variant: usize) -> Option<Model> {
+    pub(super) fn model(&self, species: Species, variant: usize) -> Option<Model> {
         if let Some(models) = &self.packed {
             return packed_models::model_index(species, variant).map(|id| models[id]);
         }

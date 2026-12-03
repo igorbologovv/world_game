@@ -85,6 +85,26 @@ pub enum WorldCamera {
     Settlement,
 }
 
+/// Temporary camera ownership and streaming hints for a scripted world presentation.
+#[derive(Resource, Default)]
+pub struct PresentationView {
+    /// Suppress interactive camera, explorer and settlement controls.
+    pub active: bool,
+    /// Keep a low-altitude vegetation neighborhood resident during the orbital shot.
+    pub vegetation_eye: Option<bevy::math::DVec3>,
+    /// Retain terrain detail at a small set of upcoming or important camera positions.
+    pub terrain_eyes: [Option<bevy::math::DVec3>; 3],
+}
+
+/// World-space UI that must be hidden along with screen-space controls.
+#[derive(Component)]
+pub struct GameplayOverlay;
+
+/// Whether the interactive controllers currently own the world view.
+pub fn interactive_view(presentation: Option<Res<PresentationView>>) -> bool {
+    presentation.is_none_or(|view| !view.active)
+}
+
 /// Pauses explorer camera input while the settlement camera owns the view.
 #[derive(Resource, Default)]
 pub struct SettlementMode {

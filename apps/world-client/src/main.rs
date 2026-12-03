@@ -1,3 +1,4 @@
+mod cinematic;
 mod palm_guide;
 mod settlement;
 
@@ -157,6 +158,9 @@ fn install_world(app: &mut App, assets: WorldAssets, region: Region) {
         ProceduralForestPlugin,
         FrameStatsPlugin,
     ));
+    if cinematic::enabled() {
+        cinematic::install(app);
+    }
 }
 
 #[cfg(test)]

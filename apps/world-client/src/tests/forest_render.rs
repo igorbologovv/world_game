@@ -671,7 +671,7 @@ fn render_app() -> (App, Handle<Image>) {
     render_app_with_size(832, 468)
 }
 
-fn render_app_with_size(width: u32, height: u32) -> (App, Handle<Image>) {
+pub(crate) fn render_app_with_size(width: u32, height: u32) -> (App, Handle<Image>) {
     let override_root = std::env::var_os("BEVY_ASSET_ROOT").map(PathBuf::from);
     let assets = client_assets(Path::new(WORKSPACE_ROOT), None, override_root.as_deref());
     let mut app = App::new();
@@ -812,7 +812,7 @@ fn set_camera(world: &mut World, up: DVec3, height: f64, tilt: f64) {
     camera.far = (RADIUS * 20.0) as f32;
 }
 
-fn render_frame(app: &mut App) {
+pub(crate) fn render_frame(app: &mut App) {
     app.update();
     app.sub_app(RenderApp)
         .world()

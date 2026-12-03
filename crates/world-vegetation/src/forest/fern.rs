@@ -405,6 +405,7 @@ fn stream(
     root: Res<PlanetRoot>,
     frames: ReferenceFrames,
     cameras: Query<(Entity, GridTransform, &Camera), With<WorldCamera>>,
+    presentation: Option<Res<world_core::runtime::PresentationView>>,
     mut world: ResMut<FernWorld>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut far_materials: ResMut<Assets<BatchMaterial>>,
@@ -428,6 +429,10 @@ fn stream(
         return;
     };
     let eye = frame.grid_position_double(&grid.cell, &grid.transform);
+    let eye = presentation
+        .filter(|view| view.active)
+        .and_then(|view| view.vegetation_eye)
+        .unwrap_or(eye);
     if world.construction_revision != heights.construction_revision() {
         world.construction_revision = heights.construction_revision();
         for chunk in world.chunks.drain().filter_map(|(_, chunk)| chunk) {

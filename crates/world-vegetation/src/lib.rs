@@ -5,6 +5,6 @@ mod forest;
 
 pub use forest::canopy::bake_planet_canopy;
 pub use forest::{
-    CoconutPalm, FernSettings, ForestClearing, ForestRenderStats, ProceduralForestPlugin,
+    CoconutPalm, FernSettings, ForestClearing, ForestRenderStats, PresentationForest, ProceduralForestPlugin, TreeClearance,
     VegetationSettings,
 };

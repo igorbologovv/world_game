@@ -37,7 +37,9 @@ impl Plugin for SettlementPlugin {
             .add_systems(Startup, setup.after(WorldReady))
             .add_systems(
                 Update,
-                (poll_network, controls).chain().after(WorldMovement),
+                (poll_network, controls.run_if(world_core::runtime::interactive_view))
+                    .chain()
+                    .after(WorldMovement),
             );
     }
 }
@@ -298,6 +300,7 @@ fn setup(
         &mut commands,
         (
             Preview,
+            world_core::runtime::GameplayOverlay,
             Mesh3d(assets.floor.clone()),
             MeshMaterial3d(assets.preview.clone()),
             Visibility::Hidden,

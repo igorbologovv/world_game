@@ -65,11 +65,13 @@ impl Plugin for PlayerPlugin {
                     trip::update,
                     player::update_controls,
                 )
-                    .chain(),
+                    .chain()
+                    .run_if(world_core::runtime::interactive_view),
             )
             .add_systems(
                 PostUpdate,
                 camera_controller
+                    .run_if(world_core::runtime::interactive_view)
                     .in_set(CameraMotion)
                     .before(TransformSystems::Propagate),
             );
@@ -126,6 +128,7 @@ fn spawn(
         &mut commands,
         (
             player::Destination,
+            world_core::runtime::GameplayOverlay,
             Mesh3d(meshes.add(Torus::new(0.60, 0.84))),
             MeshMaterial3d(materials.add(StandardMaterial {
                 base_color: Color::srgb(1.0, 0.84, 0.25),

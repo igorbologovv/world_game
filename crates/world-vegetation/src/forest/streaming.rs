@@ -247,6 +247,7 @@ pub(super) fn stream(
     frames: ReferenceFrames,
     models: Option<Res<ModelLoading>>,
     lights: Query<(&DirectionalLight, &GlobalTransform)>,
+    presentation: Option<Res<world_core::runtime::PresentationView>>,
     mut forest: ResMut<ForestStream>,
 ) {
     let Ok((camera_entity, camera)) = cameras.single() else {
@@ -256,6 +257,10 @@ pub(super) fn stream(
         return;
     };
     let eye = planet_frame.grid_position_double(&camera.cell, &camera.transform);
+    let eye = presentation
+        .filter(|view| view.active)
+        .and_then(|view| view.vegetation_eye)
+        .unwrap_or(eye);
     let Some(up) = eye.try_normalize() else {
         return;
     };

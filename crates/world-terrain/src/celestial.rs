@@ -18,7 +18,7 @@ use bevy::{
 };
 use world_core::{
     planet::RADIUS,
-    runtime::{CameraMotion, GridCell, PlanetRoot, ReferenceFrame, WorldCamera, WorldReady},
+    runtime::{CameraMotion, WorldMovement, GridCell, PlanetRoot, ReferenceFrame, WorldCamera, WorldReady},
 };
 
 const DAY: f64 = 86_400.0;
@@ -154,11 +154,23 @@ fn reflected_fraction(sun: DVec3, moon: DVec3) -> f32 {
     ((phase.sin() + (PI - phase) * phase.cos()) / PI) as f32
 }
 
+/// Absolute seconds on the existing celestial clock during a scripted presentation.
+#[derive(Resource, Default)]
+pub struct PresentationSun {
+    /// Leave empty to resume the normal gameplay clock where it stopped.
+    pub seconds: Option<f64>,
+}
+
+/// Unit vector toward the sun in planet-fixed coordinates at a celestial clock time.
+pub fn sun_direction_at(seconds: f64) -> DVec3 {
+    inertial_to_surface(seconds) * star_direction(seconds)
+}
+
 pub(super) fn install(app: &mut App) {
     app.add_plugins(MaterialPlugin::<MoonSurface>::default())
         .init_resource::<Clock>()
         .add_systems(Startup, spawn.after(WorldReady))
-        .add_systems(Update, (advance_clock, place_celestials).chain())
+        .add_systems(Update, (advance_clock, place_celestials).chain().after(WorldMovement))
         .add_systems(PostUpdate, update_skybox.after(CameraMotion));
 }
 
@@ -226,7 +238,11 @@ fn advance_clock(
     time: Res<Time>,
     keys: Option<Res<ButtonInput<KeyCode>>>,
     mut clock: ResMut<Clock>,
+    presentation: Option<Res<PresentationSun>>,
 ) {
+    if presentation.is_some_and(|view| view.seconds.is_some()) {
+        return;
+    }
     if let Some(keys) = keys {
         let pause = keys.just_pressed(KeyCode::F2);
         let change_rate = keys.just_pressed(KeyCode::F3);
@@ -252,6 +268,7 @@ fn advance_clock(
 
 fn place_celestials(
     clock: Res<Clock>,
+    presentation: Option<Res<PresentationSun>>,
     root: Res<PlanetRoot>,
     grids: Query<&ReferenceFrame>,
     mut sun: Query<&mut Transform, With<PrimarySun>>,
@@ -267,19 +284,20 @@ fn place_celestials(
     mut lights: Query<(&Moonlight, &mut Transform, &mut DirectionalLight), Without<PrimarySun>>,
     mut materials: ResMut<Assets<MoonSurface>>,
 ) {
-    if !clock.is_changed() {
+    if !clock.is_changed() && !presentation.as_ref().is_some_and(|view| view.is_changed()) {
         return;
     }
     let grid = grids.get(root.entity()).unwrap();
-    let spin = inertial_to_surface(clock.seconds);
-    let direction = spin * star_direction(clock.seconds);
+    let seconds = presentation.and_then(|view| view.seconds).unwrap_or(clock.seconds);
+    let spin = inertial_to_surface(seconds);
+    let direction = spin * star_direction(seconds);
     if let Ok(mut sun) = sun.single_mut() {
         sun.rotation = light_rotation(direction);
     }
 
     let positions = MOONS
         .each_ref()
-        .map(|orbit| spin * orbit.inertial_position(clock.seconds));
+        .map(|orbit| spin * orbit.inertial_position(seconds));
     for (moon, mut cell, mut transform, handle) in &mut moons {
         (*cell, transform.translation) = grid.translation_to_grid(positions[moon.0]);
         if let Some(mut material) = materials.get_mut(&handle.0) {
@@ -296,6 +314,7 @@ fn place_celestials(
 fn update_skybox(
     mut commands: Commands,
     clock: Res<Clock>,
+    presentation: Option<Res<PresentationSun>>,
     stars: Option<Res<Stars>>,
     root: Res<PlanetRoot>,
     grids: Query<&ReferenceFrame>,
@@ -305,8 +324,9 @@ fn update_skybox(
     let Ok(grid) = grids.get(root.entity()) else {
         return;
     };
-    let spin = inertial_to_surface(clock.seconds);
-    let sun = spin * star_direction(clock.seconds);
+    let seconds = presentation.and_then(|view| view.seconds).unwrap_or(clock.seconds);
+    let spin = inertial_to_surface(seconds);
+    let sun = spin * star_direction(seconds);
     for (entity, cell, transform, skybox) in &mut views {
         let eye = grid.grid_position_double(cell, transform);
         let twilight = (1.0 - (eye.normalize_or_zero().dot(sun) + 0.23) / 0.18).clamp(0.0, 1.0);

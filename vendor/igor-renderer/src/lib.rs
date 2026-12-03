@@ -81,6 +81,11 @@ impl Model {
     /// Stable model index within its owning collection.
     pub fn id(self) -> usize { self.index }
 
+    /// Bounds of the normalized geometry relative to the instance root.
+    pub fn bounds_from_root(self) -> ([f32; 3], [f32; 3]) {
+        ((self.bounds.lo - self.root).to_array(), (self.bounds.hi - self.root).to_array())
+    }
+
     /// Dimensions after model normalization, before per-instance variation.
     pub fn dimensions(self) -> ModelDimensions {
         ModelDimensions {
@@ -170,6 +175,33 @@ impl Models {
         models.point_procedural = false;
         models.prebuilt_page_limits = Some((max_points_per_page, max_blocks_per_page));
         models
+    }
+
+    /// Conservative geometry bounds by one-meter height band, relative to the instance root.
+    /// A scan without an indexed surface returns its full geometry bounds.
+    pub fn clearance_profile(&self, model: Model) -> Vec<([f32; 3], [f32; 3])> {
+        let draw = self.draws[model.index].clone();
+        if draw.is_empty() {
+            return vec![model.bounds_from_root()];
+        }
+        let floor = model.bounds.lo.y.floor();
+        let count = (model.bounds.hi.y.ceil() - floor).max(1.0) as usize;
+        let mut bands = vec![Bounds::empty(); count];
+        for triangle in self.indices[draw.start as usize..draw.end as usize].chunks_exact(3) {
+            let vertex = |i: usize| Vec3::from_array(self.vertices[triangle[i] as usize].position);
+            let (a, b, c) = (vertex(0), vertex(1), vertex(2));
+            let (lo, hi) = (a.min(b).min(c), a.max(b).max(c));
+            let first = ((lo.y - floor) as usize).min(count - 1);
+            let last = ((hi.y - floor) as usize).min(count - 1);
+            for (offset, band) in bands[first..=last].iter_mut().enumerate() {
+                let bottom = floor + (first + offset) as f32;
+                band.add(lo.with_y(lo.y.max(bottom)));
+                band.add(hi.with_y(hi.y.min(bottom + 1.0)));
+            }
+        }
+        bands.into_iter().filter(|band| band.lo.is_finite())
+            .map(|band| ((band.lo - model.root).to_array(), (band.hi - model.root).to_array()))
+            .collect()
     }
 
     /// Import source bounds and attach a model's verified packed page file.

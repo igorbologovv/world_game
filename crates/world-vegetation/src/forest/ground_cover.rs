@@ -101,6 +101,15 @@ pub(super) struct GroundCover {
     next_tick: f64,
 }
 
+impl GroundCover {
+    pub(super) fn planted_near(&self, eye: DVec3) -> bool {
+        self.patches.values().any(|patch| {
+            matches!(patch, PatchState::Resident(patch)
+                if (patch.arrival >= 0.9 || patch.compact.is_some()) && patch.center.distance(eye) < 70.0)
+        })
+    }
+}
+
 enum PatchState {
     Queued(Task<Option<PatchMeshes>>),
     Empty,
@@ -214,6 +223,7 @@ fn stream(
     cameras: Query<(Entity, GridTransform), With<WorldCamera>>,
     frames: ReferenceFrames,
     root: Res<PlanetRoot>,
+    presentation: Option<Res<world_core::runtime::PresentationView>>,
     mut renderables: Query<(&mut MeshMaterial3d<FoliageMaterial>, &mut Visibility)>,
 ) {
     let PlantAssets::Ready(library) = &*library else {
@@ -226,6 +236,10 @@ fn stream(
         return;
     };
     let eye = frame.grid_position_double(&camera.cell, &camera.transform);
+    let eye = presentation
+        .filter(|view| view.active)
+        .and_then(|view| view.vegetation_eye)
+        .unwrap_or(eye);
     if cover.construction_revision != heights.construction_revision() {
         cover.construction_revision = heights.construction_revision();
         for state in cover.patches.drain().map(|(_, state)| state) {

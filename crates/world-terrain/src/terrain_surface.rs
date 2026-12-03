@@ -14,7 +14,7 @@ use bevy::{
 use world_core::{
     coordinates::cube_direction,
     planet::RADIUS,
-    runtime::{GridTransform, PlanetRoot, ReferenceFrames, WorldCamera},
+    runtime::{GridTransform, PlanetRoot, PresentationView, ReferenceFrames, WorldCamera},
     SurfaceHeights,
 };
 
@@ -50,6 +50,29 @@ impl LodView {
             surface: up * RADIUS,
             altitude: (eye.length() - RADIUS - ground).max(0.0),
         }
+    }
+}
+
+/// Terrain mesh streaming progress after the last update.
+#[derive(Resource, Default)]
+pub struct TerrainResidency {
+    /// Number of tiles with complete meshes and materials.
+    pub tiles: usize,
+    /// Number of asynchronous mesh jobs still scheduled.
+    pub pending: usize,
+}
+
+#[derive(Clone, Copy)]
+struct LodViews {
+    main: LodView,
+    reserve: [Option<LodView>; 3],
+}
+
+impl LodViews {
+    fn error(self, tile: Tile, anchor: DVec3) -> f64 {
+        self.reserve.iter().flatten().fold(tile.error(self.main, anchor), |error, &view| {
+            error.max(tile.error(view, anchor))
+        })
     }
 }
 
@@ -262,14 +285,14 @@ impl TerrainSurface {
         chunk
     }
 
-    fn eligible(&self, edit: Edit, view: LodView) -> bool {
+    fn eligible(&self, edit: Edit, view: LodViews) -> bool {
         match edit {
             Edit::Roots => self.leaves.is_empty(),
             Edit::Split(tile) => self.leaves.get(&tile).is_some_and(|chunk| {
-                tile.level < BASE_LEVEL || tile.error(view, chunk.anchor) > SPLIT_ERROR
+                tile.level < BASE_LEVEL || view.error(tile, chunk.anchor) > SPLIT_ERROR
             }),
             Edit::Merge(tile) => self.parents.get(&tile).is_some_and(|&anchor| {
-                tile.error(view, anchor) < MERGE_ERROR
+                view.error(tile, anchor) < MERGE_ERROR
                     && tile
                         .children()
                         .iter()
@@ -279,7 +302,7 @@ impl TerrainSurface {
         }
     }
 
-    fn plan(&mut self, view: LodView, heights: &SurfaceHeights) {
+    fn plan(&mut self, view: LodViews, heights: &SurfaceHeights) {
         if self.construction_revision != heights.construction_revision() {
             self.construction_revision = heights.construction_revision();
             self.pending.clear();
@@ -326,7 +349,7 @@ impl TerrainSurface {
             self.parents
                 .iter()
                 .filter_map(|(&tile, &anchor)| {
-                    let error = tile.error(view, anchor);
+                    let error = view.error(tile, anchor);
                     (tile.level >= BASE_LEVEL
                         && error < MERGE_ERROR
                         && tile.children().iter().all(|child| {
@@ -363,7 +386,7 @@ impl TerrainSurface {
                 if reserved.contains(&tile) || tile.level >= MAX_LEVEL {
                     return None;
                 }
-                let error = tile.error(view, chunk.anchor);
+                let error = view.error(tile, chunk.anchor);
                 (tile.level < BASE_LEVEL || error > SPLIT_ERROR).then_some((error, tile))
             })
             .collect();
@@ -382,6 +405,8 @@ pub(super) fn stream(
     cameras: Query<(Entity, GridTransform), With<WorldCamera>>,
     frames: ReferenceFrames,
     root: Res<PlanetRoot>,
+    presentation: Option<Res<PresentationView>>,
+    mut residency: ResMut<TerrainResidency>,
 ) {
     let Ok((camera_entity, camera)) = cameras.single() else {
         return;
@@ -390,7 +415,12 @@ pub(super) fn stream(
         return;
     };
     let eye = frame.grid_position_double(&camera.cell, &camera.transform);
-    let view = LodView::new(eye, &heights);
+    let view = LodViews {
+        main: LodView::new(eye, &heights),
+        reserve: presentation.filter(|view| view.active).map_or([None; 3], |view| {
+            view.terrain_eyes.map(|eye| eye.map(|eye| LodView::new(eye, &heights)))
+        }),
+    };
 
     let mut uploads = UPLOADS_PER_FRAME;
     let mut index = 0;
@@ -472,6 +502,8 @@ pub(super) fn stream(
         }
     }
     terrain.plan(view, &heights);
+    residency.tiles = terrain.leaves.len();
+    residency.pending = terrain.pending.len();
 }
 
 // All near/mid texture periods divide this grid interval. Wrapping the

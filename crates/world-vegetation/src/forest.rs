@@ -1,5 +1,6 @@
 //! Shared vegetation models, material integration, and biome placement rules.
 pub(crate) mod canopy;
+mod presentation;
 mod debug;
 mod fern;
 mod ground_cover;
@@ -39,6 +40,7 @@ use world_core::{
 pub use fern::FernSettings;
 pub use hybrid::ForestRenderStats;
 pub use lod::VegetationSettings;
+pub use presentation::{PresentationForest, TreeClearance};
 
 const VARIANTS: usize = 3;
 const FOLIAGE_CUTOFF: f32 = 0.39;
