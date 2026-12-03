@@ -382,7 +382,11 @@ fn optical_surface(base: vec3<f32>, up: vec3<f32>, bed: Bed, surface_height: f32
         let breakup = mix(0.38, 1.0, lace);
         foam = max(foam * breakup, offshore * lace * (1.0 - smoothstep(0.8, 2.5, footprint)));
     }
-    if p.sun.w > 2.5 { foam *= 0.48; }
+    if p.sun.w > 3.5 {
+        // The analytic mask is a thin residual film; dense foam is supplied
+        // by the deposited bubble field and the falling crest itself.
+        foam *= 0.16;
+    } else if p.sun.w > 2.5 { foam *= 0.48; }
     else if p.sun.w > 1.5 { foam *= 0.65; }
     return WaveOptics(corrected, foam);
 }
@@ -745,7 +749,9 @@ fn shade_physical(pixel: vec2<i32>, at: vec3<f32>, ray: vec3<f32>, up: vec3<f32>
     let absorption = exp(-vec3<f32>(0.38,0.105,0.055)*max(path,0.0));
     let scatter = vec3<f32>(0.018,0.108,0.115)*p.optics.x;
     let transmitted = select(scatter,bottom*absorption+scatter*(1.0-absorption),has_bottom);
-    let reflection = reflect_sky(reflected,up)*p.optics.x;
+    let reflected_height = clamp(dot(reflected,up),0.0,1.0);
+    let sky_tint = mix(vec3<f32>(0.32,0.48,0.62),vec3<f32>(0.09,0.21,0.40),sqrt(reflected_height));
+    let reflection = mix(reflect_sky(reflected,up),sky_tint,0.55)*p.optics.x;
     let sun_visible = smoothstep(-0.035,0.09,dot(up,p.sun.xyz));
     let ndl = max(dot(normal,p.sun.xyz),0.0);
     let half_vector = unit(p.sun.xyz-ray,normal);
@@ -763,9 +769,29 @@ fn shade_physical(pixel: vec2<i32>, at: vec3<f32>, ray: vec3<f32>, up: vec3<f32>
         pores = foam_noise(uv*7.0,32767u);
     }
     let bubble_mass = foam * mix(0.65,1.25,pores);
-    let coverage = 1.0-exp(-3.8*bubble_mass);
-    let white = vec3<f32>(0.82,0.88,0.86)*(0.58+0.42*ndl*sun_visible)*p.optics.x;
+    // Thin wash stays broken up instead of turning every shallow pixel white.
+    // Only high bubble concentrations become an opaque white crest.
+    let network = smoothstep(0.34,0.65,pores);
+    let coverage = (1.0-exp(-2.2*bubble_mass*bubble_mass))
+        * mix(network,1.0,smoothstep(0.45,0.85,foam));
+    let white = vec3<f32>(0.91,0.96,0.97)*(0.62+0.38*ndl*sun_visible)*p.optics.x;
     return mix(clear,white,coverage);
+}
+
+// Composite a thin falling sheet against the already resolved water.
+// Sampling opaque scene color here would reveal the sand through both layers.
+fn shade_attached_sheet(at: vec3<f32>, ray: vec3<f32>, up: vec3<f32>, normal: vec3<f32>, foam: f32, behind: vec3<f32>) -> vec3<f32> {
+    let fresnel = water_fresnel(dot(normal,-ray));
+    let path = clamp(0.12/max(abs(dot(normal,ray)),0.15),0.12,0.8);
+    let trans = exp(-vec3<f32>(0.36,0.10,0.045)*path);
+    let scatter = vec3<f32>(0.018,0.10,0.12)*p.optics.x;
+    let clean = mix(behind*trans+scatter*(1.0-trans), reflect_sky(reflect(ray,normal),up)*p.optics.x,fresnel);
+    let uv = p.optics.zw + vec2<f32>(dot(at,p.wind.xyz),dot(at,p.wave_side.xyz));
+    let pores = foam_noise(uv*5.0,32767u);
+    let mass = foam*mix(0.6,1.3,pores);
+    let coverage = 1.0-exp(-3.2*mass*mass);
+    let light = 0.65+0.35*max(dot(normal,p.sun.xyz),0.0);
+    return mix(clean,vec3<f32>(0.91,0.96,0.97)*light*p.optics.x,coverage);
 }
 
 // Dense, coherent breaking lip: samples span a traveling carrier crest
@@ -1015,7 +1041,7 @@ fn generate_breaker_lip(
     let center = vec2<i32>(floor(projected));
     let spacing = max(0.015, abs(breaker_span(min(group.x + 1u, 1023u)) - breaker_span(group.x)));
     let pixel_span = max(spacing, radius * 0.10) / max(z * pixel_angle(), 0.001);
-    let support = clamp(pixel_span * 0.62, 0.80, 2.7);
+    let support = clamp(pixel_span * 0.62, 0.80, select(2.7,3.8,p.sun.w > 3.5));
     let reach = i32(ceil(support));
     for (var y = -reach; y <= reach; y++) {
         for (var x = -reach; x <= reach; x++) {
@@ -1360,7 +1386,7 @@ fn physical_foam(relative: vec3<f32>) -> f32 {
     let lace = smoothstep(0.23,0.70,foam_noise(world_uv*2.8,8191u));
     if p.sun.w > 3.5 {
         // Beer-like conversion of accumulated bubble mass to coverage.
-        return (1.0 - exp(-1.6 * density)) * mix(0.62, 1.0, lace);
+        return (1.0 - exp(-0.65 * density)) * mix(0.28, 1.0, lace);
     }
     return clamp(density * mix(0.45,1.15,lace),0.0,1.0);
 }
@@ -1415,6 +1441,10 @@ fn project_surf_particles(@builtin(workgroup_id) group: vec3<u32>,
         if lane == 0u { deposit_surf_foam(item); }
         return;
     }
+    // The existing 0.65 m proxy spheres are too coarse to represent a
+    // continuous liquid interface. Mode 4 uses the attached crest sheet
+    // for geometry and the simulated parcels for persistent landed foam.
+    if p.sun.w > 3.5 { return; }
     let at = surf_world(item.position.xyz);
     let rect = surf_bounds(at);
     if !rect.valid { return; }
@@ -1432,7 +1462,7 @@ fn project_surf_particles(@builtin(workgroup_id) group: vec3<u32>,
 @compute @workgroup_size(64)
 fn blend_surf_particles(@builtin(workgroup_id) group: vec3<u32>,
     @builtin(local_invocation_index) lane: u32) {
-    if group.x >= SURF_COUNT { return; }
+    if group.x >= SURF_COUNT || p.sun.w > 3.5 { return; }
     let item = surf_particles[surf_destination()+group.x];
     if item.position.w <= 0.0 || item.velocity.w >= 0.75 { return; }
     let at = surf_world(item.position.xyz);
@@ -1603,7 +1633,7 @@ fn generate_ocean(
                 d = spray_depth;
             }
         }
-        if p.sun.w > 2.5 && p.physics_origin.w != 0.0 {
+        if p.sun.w > 2.5 && p.sun.w < 3.5 && p.physics_origin.w != 0.0 {
             let layer = reconstruct_surf_layer(pixel);
             if layer.confidence > 0.15 && layer.depth > p.forward.w && layer.depth < opaque_z {
                 let depth = p.forward.w/layer.depth;
@@ -1639,7 +1669,8 @@ fn generate_ocean(
                     if dot(normal, ray) > 0.0 { normal = -normal; }
                     let foam = f32(key & 255u) / 255.0;
                     if p.sun.w > 3.5 {
-                        color = shade_physical(pixel,at,ray,up,normal,bed,foam,z,true);
+                        let behind = select(textureLoad(scene_color,frame_pixel,0).rgb,color,d>0.0);
+                        color = shade_attached_sheet(at,ray,up,normal,foam,behind);
                     } else {
                         color = shade(pixel, at, ray, up, normal, bed, foam, z);
                     }
