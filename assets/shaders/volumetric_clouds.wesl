@@ -371,6 +371,24 @@ fn aerial_perspective(line: SphereLine, ray: vec3<f32>, hit: f32, radiance: vec3
     return radiance * transmission + (1.0 - transmission) * haze;
 }
 
+fn march_jitter(pixel: vec2<u32>, footprint: f32) -> f32 {
+    let orbital = smoothstep(800.0, 3600.0, footprint);
+    if orbital >= 1.0 {
+        return 0.5;
+    }
+
+    // Hash both pixel axes so the temporal samples cannot form scanlines.
+    var seed = pixel.x * 0x9e3779b9u + pixel.y * 0x85ebca6bu;
+    seed = (seed ^ (seed >> 16u)) * 0x7feb352du;
+    seed = (seed ^ (seed >> 15u)) * 0x846ca68bu;
+    let noise = f32((seed ^ (seed >> 16u)) >> 8u) / 16777216.0;
+    let jitter = 0.12 + 0.76 * fract(noise + f32(cloud.frame.x % 64u) * 0.61803399);
+
+    // A wide orbital pixel already sees filtered density. Center the taps
+    // through the thin decks for stable opacity at cloud edges.
+    return mix(jitter, 0.5, orbital);
+}
+
 @fragment
 fn march_clouds(input: FullscreenVertexOutput) -> Fragment {
     let p_view = view_ray(input.uv);
@@ -410,8 +428,7 @@ fn march_clouds(input: FullscreenVertexOutput) -> Fragment {
         0.47 * hg(cosine, 0.72) + 0.29 * hg(cosine, 0.88) + 0.18 * hg(cosine, -0.42) + 0.00478,
         0.34 * hg(cosine, 0.43),
     );
-    let noise = fract(52.9829189 * fract(dot(floor(input.position.xy), vec2<f32>(0.06711056, 0.00583715))));
-    let jitter = 0.12 + 0.76 * fract(noise + f32(cloud.frame.x % 64u) * 0.61803399);
+    let jitter = march_jitter(vec2<u32>(input.position.xy), max(outer.x, 0.0) * footprint);
     let ray = Ray(direction, footprint, phase, jitter);
     var result = Integral(vec3<f32>(0.0), 1.0, 0.0);
     march(ray, ice.xy, true, &result);
