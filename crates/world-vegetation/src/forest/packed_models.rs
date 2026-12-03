@@ -7,11 +7,97 @@ use std::{
 };
 
 use super::{library, Species};
+use igor_renderer::{Model, ModelDimensions, Models};
 
 pub(super) const POINTS: usize = 60_000_000;
 pub(super) const PAGE_POINTS: usize = 8_388_608;
 pub(super) const PAGE_BLOCKS: usize = 65_535;
 const CACHE_DIRECTORY: &str = "v1-b13f14fbf0eab8bc-n60000000-p8388608-b65535";
+
+pub(super) struct Scan {
+    slot: &'static str,
+    name: &'static str,
+    directory: &'static str,
+    digest: &'static str,
+    scale: f32,
+    root: [f32; 3],
+}
+
+const SCANS: [Scan; 2] = [
+    Scan {
+        slot: "library/breadfruit/tree_0",
+        name: "Brosimum cf. utile",
+        directory: "pc_COL_tlscls_1cm_SOR_6_10-0e631b4b3a61d10a-albedo-v1",
+        digest: "155a3c4956c56f88b4fc31c4e8b05cfb92eb3c674f4cd51670c2c2aa2b53abd7",
+        scale: 0.38545358,
+        root: [9.82, 0.0, 7.44],
+    },
+    Scan {
+        slot: "library/bigleaf-mahogany/tree_0",
+        name: "Ficus americana subsp. andicola",
+        directory: "pc_PER2_clstls_1cm_SOR_6_10-4d56b4fbf7d21bd7-albedo-v1",
+        digest: "ac5dba3ec3202a694de328a98322fc40ad8499b4a37a4603abf2d12e7b0a50fc",
+        scale: 0.47201586,
+        root: [5.64, 0.0, 7.69],
+    },
+];
+
+fn scan(slot: &str) -> Option<&'static Scan> {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    ENABLED
+        .get_or_init(|| std::env::var("IGOR_REAL_TROPICS").as_deref() == Ok("1"))
+        .then(|| scan_slot(slot))
+        .flatten()
+}
+
+fn scan_slot(slot: &str) -> Option<&'static Scan> {
+    SCANS.iter().find(|scan| scan.slot == slot)
+}
+
+pub(super) fn scan_for_site(species: Species, variant: usize) -> Option<&'static Scan> {
+    scan(library::asset(species, variant)?.path)
+}
+
+pub(super) fn scan_for_mesh(mesh: &str) -> Option<&'static Scan> {
+    scan(
+        mesh.strip_prefix("vegetation/")?
+            .strip_suffix("_lod0.glb")?,
+    )
+}
+
+impl Scan {
+    pub(super) fn dimensions(&self) -> ModelDimensions {
+        ModelDimensions {
+            source_scale: self.scale,
+            height: 15.52,
+        }
+    }
+
+    pub(super) fn load(&self, gpu: &mut Models) -> Result<Model, String> {
+        let directory = std::env::var_os("IGOR_REAL_TROPICS_CACHE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(".igor-cache/tropical-las"));
+        let path = directory.join(self.directory).join("model.igp");
+        verify(&path, self.digest)?;
+        let model = gpu
+            .load_packed_cloud(
+                path.clone(),
+                POINTS,
+                PAGE_POINTS,
+                PAGE_BLOCKS,
+                self.scale,
+                self.root.into(),
+            )
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        bevy::log::info!(
+            "Loaded 60M LiDAR tree {} as model {} from {}",
+            self.name,
+            model.id(),
+            path.display()
+        );
+        Ok(model)
+    }
+}
 
 // The IGP v1 header has no model ID. Pin each numbered file to its source mesh
 // using the BLAKE3 digest of the original cache file.
@@ -118,15 +204,58 @@ pub(super) fn directory() -> Result<PathBuf, String> {
 
 pub(super) fn verified_cache(dir: &Path, id: usize, expected: &str) -> Result<PathBuf, String> {
     let path = dir.join(format!("model-{id:03}.igp"));
-    let file = File::open(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+    verify(&path, expected)?;
+    Ok(path)
+}
+
+fn verify(path: &Path, expected: &str) -> Result<(), String> {
+    let file = File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
     let mut hash = blake3::Hasher::new();
     hash.update_reader(file)
         .map_err(|error| format!("{}: {error}", path.display()))?;
     if hash.finalize().to_hex().as_str() != expected {
         return Err(format!(
-            "{} does not match cache model {id}",
+            "{} does not match the recorded cache digest",
             path.display()
         ));
     }
-    Ok(path)
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn palm_coast_has_canonical_sites_for_both_scanned_models() {
+    use super::placement::NodeKey;
+    use world_core::{coordinates::terrain_aligned_direction, planet::RADIUS, SurfaceHeights};
+
+    let heights = SurfaceHeights::load(Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../assets"
+    )));
+    let spawn = terrain_aligned_direction(world_regions::PALM_COAST_REGION.spawn.direction);
+    let mut nearest = [f64::INFINITY; SCANS.len()];
+    for patch in NodeKey::around(spawn, 1_500.0)
+        .into_iter()
+        .flat_map(NodeKey::leaves)
+    {
+        for site in patch.sample_sites(&heights, None, 1) {
+            let Some(asset) = library::asset(site.species, site.variant) else {
+                continue;
+            };
+            let Some(scan) = scan_slot(asset.path) else {
+                continue;
+            };
+            let slot = SCANS
+                .iter()
+                .position(|candidate| candidate.slot == scan.slot)
+                .unwrap();
+            let distance = site.position.normalize().distance(spawn) * RADIUS;
+            nearest[slot] = nearest[slot].min(distance);
+        }
+    }
+    assert!(
+        nearest.iter().all(|distance| *distance < 1_500.0),
+        "{nearest:?}"
+    );
+    eprintln!("Nearest scanned tree sites at Palm Coast (meters): {nearest:?}");
 }

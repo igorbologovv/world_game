@@ -61,7 +61,7 @@ struct Job{
  origin_scale:[f32;4],lo:[f32;3],_pad0:u32,hi:[f32;3],n:u32,_pad1:u32,stride:u32,band:u32,pad:u32,wind:[f32;4],rotation:[f32;4],range_starts:[u32;4],range_ends:[u32;4],sector_lo:[f32;4],sector_hi:[f32;4],
 }
 struct Page{points:wgpu::Buffer,blocks:wgpu::Buffer,n:u32,model:usize,index:Option<DirectionalIndex>}
-struct Template{levels:Vec<Vec<usize>>,counts:Vec<usize>,spacing:f32,bounds:Bounds,sectors:Vec<spatial_lod::Sector>}
+struct Template{levels:Vec<Vec<usize>>,counts:Vec<usize>,spacing:f32,bounds:Bounds,sectors:Vec<spatial_lod::Sector>,procedural:bool,captured_rgb:bool}
 struct Batch{page:usize,band:u32,start:u32,len:u32,width:u32,seed:bool}
 struct Candidate{model:usize,translation:Vec3,rotation:Quat,scale:f32,lo:Vec3,hi:Vec3,near:f32,motion:[f32;4],visible:bool,sector_lo:Vec3,sector_hi:Vec3}
 /// One resident chunk with its stable planetary frame.
@@ -109,8 +109,41 @@ fn pixel_bytes(w:u32,h:u32,r:u32)->u64{
  let w=u64::from(w+2*r);let h=u64::from(h+2*r);
  w*h*8+16+4*(w.div_ceil(4)*h.div_ceil(4)+w.div_ceil(16)*h.div_ceil(16))
 }
+fn fused_shader(packed_jobs: bool, packed_segments: bool) -> String {
+    // Share sampling and owner encoding with the separate passes. Binding 7
+    // holds the winner keys here, while the shadow passes bind the sun map.
+    let common = include_str!("point_forest.wgsl");
+    let (prefix, _) = common.split_once("fn sun_right()").expect("camera common prefix");
+    let (_, density) = common.split_once("fn near_density(").expect("camera density");
+    let (density, _) = density.split_once("fn paint(").expect("camera paint");
+    let prefix = prefix.replace(
+        "var<storage,read_write> sun_depth:array<atomic<u32>>;",
+        "var<storage,read_write> fused_keys:array<atomic<u64>>;",
+    );
+    bit_packed::shader(
+        &format!("{prefix}fn near_density({density}\n{}", include_str!("point_fused.wgsl")),
+        packed_jobs,
+        packed_segments,
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn mixed_forest_shaders_validate_with_packed_gpu_layouts() {
+    use wgpu::naga::{front::wgsl, valid::{Capabilities, ValidationFlags, Validator}};
+    let separate = bit_packed::shader(include_str!("point_forest.wgsl"), true, true);
+    for source in [separate, fused_shader(true, true), fused_shader(true, false)] {
+        let module = wgsl::parse_str(&source).unwrap_or_else(|error| panic!("{}", error.emit_to_string(&source)));
+        Validator::new(ValidationFlags::all(), Capabilities::all()).validate(&module).unwrap();
+    }
+}
 struct ShadowCache{eye:DVec3,rotation:DQuat,centers:[Vec3;2],sun:Vec3,scene:u64,time:f32,age:u32}
-struct Targets{width:u32,height:u32,radius:u32,job_capacity:u64,uniform_capacity:u64,mark_capacity:u64,pixels:wgpu::Buffer,jobs:wgpu::Buffer,uniform:wgpu::Buffer,binds:Vec<wgpu::BindGroup>,fused_keys:Option<wgpu::Buffer>,fused_binds:Vec<wgpu::BindGroup>,present:wgpu::BindGroup}
+struct Targets{width:u32,height:u32,radius:u32,job_capacity:u64,uniform_capacity:u64,mark_capacity:u64,pixels:wgpu::Buffer,jobs:wgpu::Buffer,uniform:wgpu::Buffer,binds:Vec<wgpu::BindGroup>,fused_keys:Option<wgpu::Buffer>,fused_binds:Vec<wgpu::BindGroup>,resolve_bind:Option<wgpu::BindGroup>,present:wgpu::BindGroup}
+// Match the lookup in point_forest.wgsl. The fixed prefix holds one palette
+// per model; a frame table maps owner IDs to palette offsets and color types.
+const RESOLVE_PALETTE_WORDS:usize=128*256;
+const RESOLVE_OWNER_WORDS:usize=65535;
+const CAPTURED_RGB:u32=256;
 /// CPU-side submission counters; GPU culling can reject more blocks.
 #[derive(Clone,Copy,Debug,Default)]
 pub struct PointWork {
@@ -134,6 +167,8 @@ pub struct PointRenderer{
  fused:bool,
  packed_jobs:bool,
  stable_normals:bool,
+ mixed:bool,
+ resolve_palette:Option<wgpu::Buffer>,
 }
 fn native_view()->bool{std::env::var("IGOR_NATIVE_VIEW").as_deref()==Ok("1")&&env("IGOR_POINT_FOREST",1u32)!=0}
 const COMPOSITE:&str=r#"
@@ -215,13 +250,15 @@ impl PointRenderer{
   // Preflight serialized or transient page bytes, not a uniform per-model density.
   let model_bytes=models.point_sources.iter().try_fold(0u64,|total,source|source.bytes().map(|n|total.saturating_add(n)))?;
   if model_bytes.saturating_add(SHADOW_BYTES)>budget{return Err("packed models exceed GPU budget; lower IGOR_DENSE_POINTS or IGOR_LIBRARY_DENSE_POINTS".into());}
-  let procedural=models.point_procedural;
+  let procedural=models.point_sources.iter().any(|source|!source.recipes().is_empty());
+  let mixed=procedural&&models.point_sources.iter().any(|source|source.recipes().is_empty());
+  let resolve_table=mixed||models.point_sources.iter().any(packed_cache::Source::captured_rgb);
   let normals_requested=env("IGOR_FOREST_STABLE_NORMALS",0u32)!=0;
   let stable_normals=normals_requested&&procedural&&env("IGOR_FOREST_FUSED",0u32)!=0&&d.features().contains(wgpu::Features::SHADER_INT64|wgpu::Features::SHADER_INT64_ATOMIC_ALL_OPS);
   if normals_requested&&!stable_normals{eprintln!("Igor stable recipe normals unavailable: fused PROC4 required");}
   if stable_normals{eprintln!("Igor stable recipe normals active (oct16, independent depth/tree reduction)");}
-  let spatial=procedural&&env("IGOR_FOREST_SPATIAL_LOD",0u32)!=0;
-  let packed_jobs=procedural&&env("IGOR_FOREST_PACK_JOBS",0u32)!=0;
+  let spatial=env("IGOR_FOREST_SPATIAL_LOD",0u32)!=0;
+  let packed_jobs=env("IGOR_FOREST_PACK_JOBS",0u32)!=0;
   let pack_requested=procedural&&env("IGOR_FOREST_PACK_SEGMENTS",0u32)!=0;
   let packed_segments=pack_requested&&models.point_sources.iter().all(|s|s.recipes().len()<=bit_packed::DESCRIPTOR_LIMIT);
   if pack_requested&&!packed_segments{eprintln!("Igor segment packing unavailable: descriptor offset exceeds 22 bits; keeping full segment words");}
@@ -249,11 +286,15 @@ impl PointRenderer{
   let mut index_bytes=0usize;
   let mut pages=Vec::new();let mut templates=Vec::new();let mut colors=Vec::<u32>::new();let mut palettes=Vec::new();
   let mut static_bytes=SHADOW_BYTES+resource_bytes+if procedural{0}else{models.point_sources.len() as u64*1024};
+  let mut resolve_colors=if resolve_table{vec![0u32;RESOLVE_PALETTE_WORDS]}else{Vec::new()};
+  if resolve_table{static_bytes+=((RESOLVE_PALETTE_WORDS+RESOLVE_OWNER_WORDS)*4) as u64;}
   for (id,source) in models.point_sources.iter().enumerate(){
+   let recipe=!source.recipes().is_empty();
    let mut levels=Vec::<Vec<usize>>::new();
    let mut bounds=Bounds::empty();
    let mut sectors=BTreeMap::<spatial_lod::Cell,spatial_lod::Sector>::new();
-   if procedural{
+   let mut sector_layout_valid=true;
+   if recipe{
     let original=source.recipes();
     let normal_words=if stable_normals{Some(recipe_normals::append(original)?)}else{None};
     let words=normal_words.as_deref().unwrap_or(original);let bytes=words.len() as u64*4;
@@ -262,10 +303,17 @@ impl PointRenderer{
     static_bytes+=bytes;
    }
    let (spacing,counts)=source.upload(|level,pts,blocks,pal|{
+    if resolve_table&&!recipe&&levels.is_empty(){
+     resolve_colors[id*256..(id+1)*256].copy_from_slice(pal);
+     if mixed{
+      palettes.push(upload(d,"Igor scan palette",bytemuck::cast_slice(pal)));
+      static_bytes+=1024;
+     }
+    }
     let mut emit=|pts:&[u32],blocks:&[crate::dense_points::Block],runs:&[spatial_lod::Run]|->Result<(),Error>{
     // Convert only the GPU copy after spatial repartition; existing cache and
     // exact AABB/point sequence are unchanged.
-    let packed=if packed_segments{Some(bit_packed::pack_segments(pts,blocks)?)}else{None};
+    let packed=if packed_segments&&recipe{Some(bit_packed::pack_segments(pts,blocks)?)}else{None};
     let (pts,blocks)=if let Some((words,bounds))=&packed{
      segment_saved+=(pts.len()-words.len()) as u64*4;
      (words.as_slice(),bounds.as_slice())
@@ -293,26 +341,35 @@ impl PointRenderer{
     pages.push(Page{points:upload(d,"Igor XYZ8 palette8",bytemuck::cast_slice(pts)),blocks:upload(d,"Igor point blocks",bytemuck::cast_slice(blocks)),n:blocks.len() as u32,model:id,index});
     static_bytes+=bytes;Ok(())
     };
-    if spatial&&level<spatial_lod::LEVELS{
+    if spatial&&level<spatial_lod::LEVELS&&recipe{
      let max_blocks=(limits.max_compute_workgroups_per_dimension as usize).min(16_384);
      let max_words=(binding/4).min(8_388_608) as usize;
      for p in spatial_lod::repack(pts,blocks,source.recipes(),max_blocks,max_words){emit(&p.words,&p.blocks,&p.runs)?;}
+    }else if spatial&&level<spatial_lod::LEVELS&&sector_layout_valid{
+     if let Some(runs)=spatial_lod::packed_runs(blocks){emit(pts,blocks,&runs)?;}
+     else{sector_layout_valid=false;emit(pts,blocks,&[])?;}
     }else{emit(pts,blocks,&[])?;}
     Ok(())
    })?;
-   if prebuilt{
+   if prebuilt||mixed&&!recipe{
     // Retire one model's upload staging before allocating the next.
     let submission=q.submit([]);
     d.poll(wgpu::PollType::Wait{submission_index:Some(submission),timeout:None})?;
    }
+   if !sector_layout_valid{sectors.clear();}
    if spatial{eprintln!("Igor spatial LOD model {id}: {} sectors",sectors.len());}
-   templates.push(Template{levels,counts,spacing,bounds,sectors:sectors.into_values().collect()});
+   templates.push(Template{levels,counts,spacing,bounds,sectors:sectors.into_values().collect(),procedural:recipe,captured_rgb:source.captured_rgb()});
   }
   eprintln!("Igor forest PROC{}: {} models, {} pages, {:.1} MiB static",if procedural{4}else{0},templates.len(),pages.len(),static_bytes as f64/1048576.0);
   eprintln!("Igor IDX{index_mode}: {:.1} MiB CPU lookup tables",index_bytes as f64/1048576.0);
   if packed_jobs{eprintln!("Igor packed jobs active: {} -> {} bytes",size_of::<Job>(),size_of::<bit_packed::PackedJob>());}
   if packed_segments{eprintln!("Igor packed segments active: 12 -> 8 bytes, {:.1} MiB GPU page data saved",segment_saved as f64/1048576.0);}
   if !procedural{palettes.push(upload(d,"Igor point palettes",bytemuck::cast_slice(&colors)));}
+  let resolve_palette=resolve_table.then(||{
+   let buffer=buf(d,"Igor forest resolve palettes and color types",((RESOLVE_PALETTE_WORDS+RESOLVE_OWNER_WORDS)*4) as u64,wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_DST);
+   q.write_buffer(&buffer,0,bytemuck::cast_slice(&resolve_colors));
+   buffer
+  });
   let sun_depth=buf(d,"Igor point sun maps",SHADOW_BYTES,wgpu::BufferUsages::STORAGE);
   let c=wgpu::ShaderStages::COMPUTE;
   let storage=|read_only|buffer_binding(wgpu::BufferBindingType::Storage{read_only},false,0);
@@ -327,19 +384,10 @@ impl PointRenderer{
   let mut compute:Vec<wgpu::ComputePipeline>=["clear","depth","depth1","depth2","depth3","owner","hiz_fine","hiz_coarse","resolve","resolve_smooth","shadow_clear","shadow_paint","cull_jobs"].into_iter().map(|name|d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor{label:Some(name),layout:Some(&pl),module:&shader,entry_point:Some(name),compilation_options:Default::default(),cache:None})).collect();
   // No unsupported shader is compiled on devices without the native feature.
   let requested=env("IGOR_FOREST_FUSED",0u32)!=0;
-  let fused=requested&&procedural&&d.features().contains(wgpu::Features::SHADER_INT64|wgpu::Features::SHADER_INT64_ATOMIC_ALL_OPS);
-  if requested&&!fused{eprintln!("Igor fused Depth+Owner unavailable: PROC4 and native int64 atomics required; using separate passes");}
+  let fused=requested&&d.features().contains(wgpu::Features::SHADER_INT64|wgpu::Features::SHADER_INT64_ATOMIC_ALL_OPS);
+  if requested&&!fused{eprintln!("Igor fused Depth+Owner unavailable: native int64 atomics required; using separate passes");}
   if fused{
-   // Reuse the exact geometry and density code from the baseline module.
-   // The separate entry points bind the packed keys in place of the shadow
-   // map at binding 7, so no additional storage binding limit is needed.
-   let common=include_str!("point_forest.wgsl");
-   let (prefix,_)=common.split_once("fn sun_right()").expect("camera common prefix");
-   let (_,density)=common.split_once("fn near_density(").expect("camera density");
-   let (density,_)=density.split_once("fn paint(").expect("camera paint");
-   let prefix=prefix.replace("var<storage,read_write> sun_depth:array<atomic<u32>>;","var<storage,read_write> fused_keys:array<atomic<u64>>;");
-   let source=format!("{prefix}fn near_density({density}\n{}",include_str!("point_fused.wgsl"));
-   let module=d.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("Igor fused depth owner"),source:wgpu::ShaderSource::Wgsl(bit_packed::shader(&source,packed_jobs,packed_segments).into())});
+   let module=d.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("Igor fused depth owner"),source:wgpu::ShaderSource::Wgsl(fused_shader(packed_jobs,packed_segments).into())});
    for name in ["fused_paint","fused_unpack"]{
     compute.push(d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor{label:Some(name),layout:Some(&pl),module:&module,entry_point:Some(name),compilation_options:Default::default(),cache:None}));
    }
@@ -351,7 +399,7 @@ impl PointRenderer{
   let composite_shader=d.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("Igor point depth composite"),source:wgpu::ShaderSource::Wgsl(COMPOSITE.into())});
   let stride=(size_of::<Params>() as u64).div_ceil(u64::from(limits.min_uniform_buffer_offset_alignment).max(1))*u64::from(limits.min_uniform_buffer_offset_alignment).max(1);
   let radius=env("IGOR_SPLAT_RADIUS",2u32).min(12);
-  Ok(Self{pages,templates,palettes,sun_depth,materials,atlas,atlas_sampler,alpha_masks,procedural,submitted:[0;128],dirs,index_mode,adaptive:false,work:PointWork::default(),receiver:crate::shadow_receiver::Receiver::new(d),shadow_cache:None,fused,packed_jobs,stable_normals,layout,composite_layout,composite_pl,composite_shader,pipelines:HashMap::new(),compute,targets:None,stride,static_bytes,budget,radius})
+  Ok(Self{pages,templates,palettes,sun_depth,materials,atlas,atlas_sampler,alpha_masks,procedural,submitted:[0;128],dirs,index_mode,adaptive:false,work:PointWork::default(),receiver:crate::shadow_receiver::Receiver::new(d),shadow_cache:None,fused,packed_jobs,stable_normals,mixed,resolve_palette,layout,composite_layout,composite_pl,composite_shader,pipelines:HashMap::new(),compute,targets:None,stride,static_bytes,budget,radius})
  }
  fn ensure_targets(&mut self,d:&wgpu::Device,w:u32,h:u32,jobs:u64,uniforms:u64,mark_bytes:u64)->Result<(),Error>{
   let r=self.radius;
@@ -371,11 +419,11 @@ impl PointRenderer{
   let image=tex(d,w,h,wgpu::TextureFormat::Rgba8Unorm);
   let depth=tex(d,w,h,wgpu::TextureFormat::R32Float);
   let uniform_binding=||wgpu::BindingResource::Buffer(wgpu::BufferBinding{buffer:&uniform,offset:0,size:wgpu::BufferSize::new(size_of::<Params>() as u64)});
-  let make_binds=|light_or_keys:&wgpu::Buffer|self.pages.iter().map(|page|d.create_bind_group(&wgpu::BindGroupDescriptor{label:None,layout:&self.layout,entries:&[
+  let make_bind=|page:&Page,palette:&wgpu::Buffer,light_or_keys:&wgpu::Buffer|d.create_bind_group(&wgpu::BindGroupDescriptor{label:None,layout:&self.layout,entries:&[
    wgpu::BindGroupEntry{binding:0,resource:uniform_binding()},
    wgpu::BindGroupEntry{binding:1,resource:page.points.as_entire_binding()},
    wgpu::BindGroupEntry{binding:2,resource:page.blocks.as_entire_binding()},
-   wgpu::BindGroupEntry{binding:3,resource:self.palettes[if self.procedural{page.model}else{0}].as_entire_binding()},
+   wgpu::BindGroupEntry{binding:3,resource:palette.as_entire_binding()},
    wgpu::BindGroupEntry{binding:4,resource:pixels.as_entire_binding()},
    wgpu::BindGroupEntry{binding:5,resource:wgpu::BindingResource::TextureView(&image)},
    wgpu::BindGroupEntry{binding:6,resource:jobs.as_entire_binding()},
@@ -385,15 +433,18 @@ impl PointRenderer{
    wgpu::BindGroupEntry{binding:10,resource:wgpu::BindingResource::TextureView(&self.atlas)},
    wgpu::BindGroupEntry{binding:11,resource:wgpu::BindingResource::Sampler(&self.atlas_sampler)},
    wgpu::BindGroupEntry{binding:12,resource:self.alpha_masks.as_entire_binding()},
-  ]})).collect::<Vec<_>>();
+  ]});
+  let make_binds=|light_or_keys:&wgpu::Buffer|self.pages.iter().map(|page|
+   make_bind(page,&self.palettes[if self.procedural{page.model}else{0}],light_or_keys)).collect::<Vec<_>>();
   let binds=make_binds(&self.sun_depth);
   let fused_binds=fused_keys.as_ref().map_or_else(Vec::new,|keys|make_binds(keys));
+  let resolve_bind=self.resolve_palette.as_ref().map(|buffer|make_bind(&self.pages[0],buffer,&self.sun_depth));
   let present=d.create_bind_group(&wgpu::BindGroupDescriptor{label:None,layout:&self.composite_layout,entries:&[
    wgpu::BindGroupEntry{binding:0,resource:wgpu::BindingResource::TextureView(&image)},
    wgpu::BindGroupEntry{binding:1,resource:wgpu::BindingResource::TextureView(&depth)},
    wgpu::BindGroupEntry{binding:2,resource:uniform_binding()},
   ]});
-  self.targets=Some(Targets{width:w,height:h,radius:r,job_capacity:jb,uniform_capacity:ub,mark_capacity,pixels,jobs,uniform,binds,fused_keys,fused_binds,present});
+  self.targets=Some(Targets{width:w,height:h,radius:r,job_capacity:jb,uniform_capacity:ub,mark_capacity,pixels,jobs,uniform,binds,fused_keys,fused_binds,resolve_bind,present});
   Ok(())
  }
  fn pipeline(&mut self,d:&wgpu::Device,key:PipelineKey){
@@ -520,6 +571,7 @@ impl PointRenderer{
   let mut stats=Stats::default();
   let lod=std::env::var("IGOR_FOREST_LOD").as_deref()!=Ok("0");
   let step=env("IGOR_FOREST_PIXEL_STEP",0.8f32).clamp(0.1,4.0);
+  let scan_step=env("IGOR_SCAN_PIXEL_STEP",0.55f32).clamp(0.1,4.0).min(step);
   let budget=env("IGOR_POINT_BUDGET",20_000_000u64);
   let shadow_step=env("IGOR_SHADOW_PIXEL_STEP",0.9f32).clamp(0.5,3.0);
   // Experimental camera-only thinning beyond the existing Depth 3 boundary.
@@ -537,6 +589,9 @@ impl PointRenderer{
   let mut load=0u64;
   for id in visible_ids{
    let t=&candidates[id];let m=&self.templates[t.model];
+   // Keep the tighter coverage target in the near forest. The regular
+   // budget, directional culling, and distant stride still apply.
+   let step=if m.captured_rgb && t.near<48.0{scan_step}else{step};
    let spacing=m.spacing*t.scale*focal/t.near;
    let level=if lod{(step/spacing.max(0.000001)).log2().floor().max(0.0) as usize}else{0};
    let level=level.min(m.levels.len()-1);
@@ -776,9 +831,16 @@ impl PointRenderer{
    wind:[wind_dir.x,wind_dir.z,if native_view(){ref_anchor.length() as f32}else{0.0},env("IGOR_FOG_DENSITY",0.0018f32).clamp(0.0,0.03)],
    sun:map_sun.extend(shadow_on as u32 as f32).to_array(),shadow0:map_centers[0].extend(spans[0]).to_array(),shadow1:map_centers[1].extend(spans[1]).to_array(),
    lighting:[lighting as u32 as f32,ao as u32 as f32,mark_owner as u32 as f32,if self.procedural{4.0}else{0.0}],
-   atmosphere:[cam.exposure_scale,(u32::from(hierarchy)| (u32::from(shared)<<1) | (near_density<<2) | (far_smooth<<6) | (small_headers<<7) | (live_z<<8) | (shadow_basis<<9) | (u32::from(self.stable_normals)<<10)) as f32,pixel_offset[0],pixel_offset[1]],
+   atmosphere:[cam.exposure_scale,(u32::from(hierarchy)| (u32::from(shared)<<1) | (near_density<<2) | (far_smooth<<6) | (small_headers<<7) | (live_z<<8) | (shadow_basis<<9) | (u32::from(self.stable_normals)<<10) | (u32::from(self.mixed)<<11) | (u32::from(self.resolve_palette.is_some())<<12) | (env("IGOR_SCAN_RAW_RGB",0u32).min(1)<<13)) as f32,pixel_offset[0],pixel_offset[1]],
    viewport:[view.viewport_origin[0] as f32,view.viewport_origin[1] as f32,env("IGOR_FOREST_HIZ_REFINE",1u32).min(1) as f32,env("IGOR_FOREST_EARLY_Z",1u32).min(1) as f32],
   };
+  if let Some(buffer)=&self.resolve_palette{
+   let owners:Vec<u32>=candidates.iter().map(|tree|{
+    let m=&self.templates[tree.model];
+    if m.procedural{0}else{(tree.model as u32+1)|if m.captured_rgb{CAPTURED_RGB}else{0}}
+   }).collect();
+   if !owners.is_empty(){q.write_buffer(buffer,(RESOLVE_PALETTE_WORDS*4) as u64,bytemuck::cast_slice(&owners));}
+  }
   if !job_bytes.is_empty(){q.write_buffer(&target.jobs,0,job_bytes);}
   let mut uniforms=vec![0u8;self.stride as usize*(n+1)];
   uniforms[..size_of::<Params>()].copy_from_slice(bytemuck::bytes_of(&p));
@@ -786,6 +848,7 @@ impl PointRenderer{
   let first_depth_band=batches.iter().filter(|b|!b.seed).map(|b|b.band).min();
   for (i,b) in batches.iter().chain(shadow_batches.iter()).enumerate(){
    let mut bparams=p;
+   bparams.lighting[3]=if self.templates[self.pages[b.page].model].procedural{4.0}else{0.0};
    bparams.flags[0]=b.start;
    bparams.forward[3]=b.len as f32;
    // Empty earlier bands leave Hi-Z from the previous frame. The first
@@ -807,8 +870,10 @@ impl PointRenderer{
     for &(index,page,slot,x,y) in commands{
      if x==0||y==0{continue;}
      if previous!=index{pass.set_pipeline(&self.compute[index]);previous=index;}
-     let binds=if index>=13{&target.fused_binds}else{&target.binds};
-     pass.set_bind_group(0,&binds[page],&[(slot as u64*self.stride) as u32]);
+     let bind=if index>=13{&target.fused_binds[page]}
+      else if index==8||index==9{target.resolve_bind.as_ref().unwrap_or(&target.binds[page])}
+      else{&target.binds[page]};
+     pass.set_bind_group(0,bind,&[(slot as u64*self.stride) as u32]);
      pass.dispatch_workgroups(x,y,1);
     }
    });

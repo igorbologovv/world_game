@@ -6,7 +6,7 @@ use std::{fs::{self,File},io::{self,Read,Write,BufReader,BufWriter},path::{Path,
 type Error=Box<dyn std::error::Error>;
 /// Legacy packed files or in-memory upload pages, including restored PROC4 files.
 pub(crate) enum Source {
-    Disk { path: PathBuf, count: usize, max_points: usize, max_blocks: usize },
+    Disk { path: PathBuf, count: usize, max_points: usize, max_blocks: usize, captured_rgb: bool },
     Memory { spacing: f32, counts: Vec<usize>, pages: Vec<Page>, recipes: Vec<u32> },
 }
 pub(crate) struct Page {
@@ -16,6 +16,11 @@ pub(crate) struct Page {
     palette: [u32; 256],
 }
 impl Source {
+    /// Camera RGB carries illumination already present at capture time.
+    pub(crate) fn captured_rgb(&self) -> bool {
+        matches!(self, Self::Disk { captured_rgb: true, .. })
+    }
+
     pub(crate) fn transient(geo: &TreeGeometry, model: usize, count: usize, lo: Vec3, hi: Vec3) -> Result<Self, Error> {
         Self::from_cloud(dense_points::generate_stratified_from_geometry(geo, model, count, lo, hi)?)
     }
@@ -79,7 +84,7 @@ impl Source {
     }
     pub(crate) fn upload(&self, mut upload: impl FnMut(usize, &[u32], &[Block], &[u32; 256]) -> Result<(), Error>) -> Result<(f32, Vec<usize>), Error> {
         match self {
-            Self::Disk { path, count, max_points, max_blocks } => load(path, *count, *max_points, *max_blocks, upload),
+            Self::Disk { path, count, max_points, max_blocks, .. } => load(path, *count, *max_points, *max_blocks, upload),
             Self::Memory { spacing, counts, pages, .. } => {
                 for p in pages { upload(p.level, &p.points, &p.blocks, &p.palette)?; }
                 Ok((*spacing, counts.clone()))
@@ -277,10 +282,16 @@ fn page(w:&mut impl Write,level:usize,pts:&[u32],blocks:&[Block],palette:&[u32;2
 }
 pub fn prepare(path:&Path,geo:&TreeGeometry,model:usize,count:usize,max_points:usize,max_blocks:usize,lo:Vec3,hi:Vec3)->Result<(),Error>{
  if path.is_file(){println!("cache hit model {model}: {}",path.display());return Ok(());}
+ let cloud=dense_points::generate_stratified_from_geometry(geo,model,count,lo,hi)?;
+ let counts=save_cloud(path,cloud,max_points,max_blocks)?;
+ println!("cache saved model {model}: {} (LOD counts {counts:?})",path.display());
+ Ok(())
+}
+pub(crate) fn save_cloud(path:&Path,cloud:dense_points::Cloud,max_points:usize,max_blocks:usize)->Result<Vec<usize>,Error>{
  let stamp=SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
  let temp=path.with_extension(format!("tmp-{}-{stamp}",std::process::id()));
- let result=(||->Result<(),Error>{
-  let cloud=dense_points::generate_stratified_from_geometry(geo,model,count,lo,hi)?;
+ let result=(||->Result<Vec<usize>,Error>{
+  let count=cloud.count;
   let mut w=BufWriter::with_capacity(1024*1024,File::create(&temp)?);
   w.write_all(MAGIC)?;put(&mut w,count as u32)?;put(&mut w,cloud.spacing.to_bits())?;
   let counts=crate::packed_points::build(cloud,max_points,max_blocks,|level,pts,bs,pal|{
@@ -289,8 +300,7 @@ pub fn prepare(path:&Path,geo:&TreeGeometry,model:usize,count:usize,max_points:u
   put(&mut w,u32::MAX)?;
   w.flush()?;w.get_ref().sync_all()?;drop(w);
   fs::rename(&temp,path)?;
-  println!("cache saved model {model}: {} (LOD counts {counts:?})",path.display());
-  Ok(())
+  Ok(counts)
  })();
  if result.is_err(){let _=fs::remove_file(&temp);}
  result

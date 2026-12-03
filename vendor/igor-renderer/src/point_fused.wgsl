@@ -63,7 +63,7 @@ fn fused_paint(@builtin(workgroup_id) g:vec3<u32>,@builtin(local_invocation_inde
  }
  workgroupBarrier();
  if active_block==0u{return;}
- load_recipe_segments(local_block,lane);workgroupBarrier();
+ if p.lighting.w>0.5{load_recipe_segments(local_block,lane);workgroupBarrier();}
  for(var i=lane*job.stride;i<chosen.count*camera_density;i+=128u*job.stride){
   var j=i;var layer=0u;
   if i>=chosen.count{j=i%chosen.count;layer=i/chosen.count;}
@@ -80,15 +80,14 @@ fn fused_paint(@builtin(workgroup_id) g:vec3<u32>,@builtin(local_invocation_inde
   // Equal depths must still participate in the original RGB/ID tie break.
   let previous=atomicLoad(&fused_keys[at]);
   if u32(previous>>32u)>~depth{continue;}
-  if !mask_coverage(s.descriptor,s.bary){continue;}
+  if p.lighting.w>2.5&&!mask_coverage(s.descriptor,s.bary){continue;}
   // Tree ID dominates color in the tie break. Avoid a texture lookup if
   // a same-depth point from a smaller tree ID already owns the pixel.
   let tree=job.pad&65535u;
-  if u32(previous>>32u)==~depth&&((~u32(previous))>>16u)<tree{continue;}
-  let c=vec3<u32>(round(detailed_rgb(s.descriptor,s.bary)*vec3<f32>(31.0,63.0,31.0)));
-  let owner_id=(tree<<16u)|c.x|(c.y<<5u)|(c.z<<11u);
+  if (p.lighting.w>1.5||mixed_clouds())&&u32(previous>>32u)==~depth&&((~u32(previous))>>16u)<tree{continue;}
+  let owner_id=point_owner(s,local_block,job);
   atomicMax(&fused_keys[at],fused_key(depth,owner_id));
-  if stable_normals(){
+  if stable_normals()&&p.lighting.w>2.5{
    // Separate lexicographic reduction over the same depth and tree ID.
    // If two samples of the same tree tie at exactly the same depth, the
    // normal tie is resolved by oct16 rather than by RGB565.
