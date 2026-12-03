@@ -188,12 +188,12 @@ const LOCAL: &[Key] = &[
     walk(97.0, -200.0, -360.0, 57.0, 0.0),
     key(101.0, -173.0, -323.0, 24.0, 45.0, -6.0),
     key(105.5, 37.0, -124.0, 36.0, 51.0, -9.0),
-    key(109.0, 153.0, 64.0, 24.0, 108.0, -9.0),
-    // Elevated alongshore composition: ocean left, beach/forest right.
-    // Stay above the breaking-wave envelope instead of inspecting the swash.
-    key(112.0, 219.0, 122.0, 19.0, 160.0, -8.0),
-    key(119.0, 219.0, 122.0, 19.0, 160.0, -8.0),
-    key(122.0, 210.0, 110.0, 25.0, 143.0, -7.0),
+    key(109.0, 153.0, 64.0, 24.0, 118.0, -9.0),
+    // Look diagonally out across the incoming waves, with beach and
+    // forest on the right. The survey moves the hold closer to shore.
+    key(112.0, 219.0, 122.0, 19.0, 140.0, -9.0),
+    key(119.0, 219.0, 122.0, 19.0, 140.0, -9.0),
+    key(122.0, 210.0, 110.0, 25.0, 135.0, -7.0),
     key(128.0, 55.0, -58.0, 43.0, 65.0, -6.0),
     key(135.0, -225.0, -305.0, 74.0, 20.0, -3.0),
     key(END, -225.0, -305.0, 74.0, 20.0, -3.0),
@@ -273,40 +273,107 @@ impl Route {
         heights: &SurfaceHeights,
         trees: &[TreeClearance],
     ) -> Result<(), String> {
+        // Keep the selected coastline and find the nearest usable water
+        // position along this shot's offshore axis. Prefer 65 m offshore
+        // rather than the old 122 m, but never move the hold onto dry land.
+        for offshore in [65.0_f64, 80.0, 95.0, 110.0, 122.0] {
+            let up = self.coast.direction(219.0, offshore);
+            let Some(h) = heights.sample(up) else { continue; };
+            if h >= WATER_SURFACE_ELEVATION - 0.15 || !heights.ocean_near_direction(up) {
+                continue;
+            }
+            // Preserve a small wet foreground on both sides of the camera.
+            let wet = [-6.0_f64, 6.0].into_iter().all(|offset| {
+                let d = self.coast.direction(219.0, offshore + offset);
+                heights.sample(d).is_some_and(|v| v < WATER_SURFACE_ELEVATION)
+                    && heights.ocean_near_direction(d)
+            });
+            if !wet { continue; }
+            for key in &mut self.keys {
+                if (112.0..=119.0).contains(&key.seconds) {
+                    key.z = offshore;
+                } else if key.seconds == 122.0 {
+                    key.z = offshore - 12.0;
+                }
+            }
+            info!("Cinematic wave shot: offshore axis {:.0} m, eye height 19 m, yaw 140 degrees", offshore);
+            break;
+        }
         let original = self.keys.clone();
-        let mut first_failure = None;
-        // Look for a natural gap around the planned walk, without moving any trees.
-        for ring in 0_i32..=13 {
+        // First preserve the authored camera path if it is already safe.
+        for key in &mut self.keys {
+            if key.ground {
+                let up = self.coast.direction(key.x, key.z);
+                key.height += heights.sample(up).ok_or("Missing terrain on the camera route")?;
+            }
+        }
+        let first_failure = match self.check_clearance(heights, trees) {
+            Ok(()) => {
+                info!("Cinematic original ground-level forest walk cleared");
+                return Ok(());
+            }
+            Err(error) => {
+                info!("Cinematic authored walk rejected: {error}; searching local forest paths");
+                Some(error)
+            }
+        };
+
+        // A rigid translation cannot adapt a walk to an irregular grove or
+        // rising terrain. Search straight, short corridors in multiple
+        // directions and rebuild only the forest section. The height of the
+        // eye is sampled above the actual terrain every 1.5 seconds.
+        // Keep the search inside the pre-surveyed forest clearance radius.
+        for ring in 0_i32..=15 {
             for dx in -ring..=ring {
                 for dz in -ring..=ring {
-                    if dx.abs().max(dz.abs()) != ring {
-                        continue;
-                    }
-                    self.keys.clone_from(&original);
-                    for key in &mut self.keys {
-                        let shift = smooth(((key.seconds - 56.0) / 11.0).clamp(0.0, 1.0))
-                            * (1.0 - smooth(((key.seconds - 98.0) / 8.0).clamp(0.0, 1.0)));
-                        key.x += f64::from(dx) * 4.0 * shift;
-                        key.z += f64::from(dz) * 4.0 * shift;
-                        if key.ground {
-                            let up = self.coast.direction(key.x, key.z);
-                            key.height += heights
-                                .sample(up)
-                                .ok_or("Missing terrain on the camera route")?;
+                    if dx.abs().max(dz.abs()) != ring { continue; }
+                    let cx = -215.0 + f64::from(dx) * 8.0;
+                    let cz = -350.0 + f64::from(dz) * 8.0;
+                    // Search in the grove rather than a remote beach.
+                    let up = self.coast.direction(cx, cz);
+                    let Some(h) = heights.sample(up) else { continue; };
+                    if h < WATER_SURFACE_ELEVATION + 0.35
+                        || heights.water_at(up, h).is_some()
+                        || trees.iter().any(|tree| tree.intersects(up * (RADIUS + h + 1.8), TREE_MARGIN))
+                    { continue; }
+                    for length in [26.0, 16.0, 8.0] {
+                        for heading in [0.0_f64, -45.0, 45.0, -90.0, 90.0, -135.0, 135.0, 180.0] {
+                            let Some(keys) = self.walk_keys(&original, heights, trees, cx, cz, heading, length) else {
+                                continue;
+                            };
+                            self.keys = keys;
+                            // Reject local failures cheaply; only a viable
+                            // corridor needs the full 145-second survey.
+                            if self.check_clearance_range(heights, trees, 56.0, 105.5, 10.0).is_err() {
+                                continue;
+                            }
+                            if self.check_clearance(heights, trees).is_ok() {
+                                info!("Cinematic ground-level forest walk: {:.0} m over 27 s, center ({:.0}, {:.0}), yaw {:.0}, {} tree bounds",
+                                    length, cx, cz, heading, trees.len());
+                                return Ok(());
+                            }
                         }
                     }
-                    match self.check_clearance(heights, trees) {
-                        Ok(()) => {
-                            info!(
-                                "Cinematic forest corridor offset ({}, {}) m, checked {} tree bounds",
-                                dx * 4,
-                                dz * 4,
-                                trees.len()
-                            );
+                }
+            }
+        }
+        // If a dense grove has no walkable corridor, prefer a stationary
+        // ground-level observation of insects over an above-canopy pass.
+        for ring in 0_i32..=15 {
+            for dx in -ring..=ring {
+                for dz in -ring..=ring {
+                    if dx.abs().max(dz.abs()) != ring { continue; }
+                    let cx = -215.0 + f64::from(dx) * 8.0;
+                    let cz = -350.0 + f64::from(dz) * 8.0;
+                    for heading in [0.0_f64, -90.0, 90.0, 180.0] {
+                        let Some(keys) = self.walk_keys(&original, heights, trees, cx, cz, heading, 0.0) else {
+                            continue;
+                        };
+                        self.keys = keys;
+                        if self.check_clearance_range(heights, trees, 56.0, 105.5, 10.0).is_ok()
+                            && self.check_clearance(heights, trees).is_ok() {
+                            warn!("Cinematic forest corridor obstructed; using a ground-level observation instead");
                             return Ok(());
-                        }
-                        Err(failure) => {
-                            first_failure.get_or_insert(failure);
                         }
                     }
                 }
@@ -333,13 +400,80 @@ impl Route {
         Ok(())
     }
 
+    /// Construct a terrain-following forest walk with smooth approach and
+    /// departure. Coordinates outside 61–101 seconds remain unchanged.
+    fn walk_keys(
+        &self,
+        original: &[Key],
+        heights: &SurfaceHeights,
+        trees: &[TreeClearance],
+        cx: f64,
+        cz: f64,
+        heading: f64,
+        length: f64,
+    ) -> Option<Vec<Key>> {
+        let (s, c) = heading.to_radians().sin_cos();
+        let at = |distance: f64| (cx + c * distance, cz + s * distance);
+        let sample = |x: f64, z: f64| {
+            let up = self.coast.direction(x, z);
+            heights.sample(up).map(|height| (up, height))
+        };
+        let mut keys: Vec<Key> = original.iter().copied().filter(|key| key.seconds < 61.0).collect();
+        let first = -length * 0.5;
+        let last = length * 0.5;
+        for (seconds, distance, above, yaw, pitch) in [
+            (61.0, first - 8.0, 26.0, heading - 20.0, -8.0),
+            (66.0, first - 3.0, 10.0, heading - 10.0, -5.0),
+        ] {
+            let (x, z) = at(distance);
+            let (_, h) = sample(x, z)?;
+            keys.push(key(seconds, x, z, h + above, yaw, pitch));
+        }
+        for n in 0..=18 {
+            let fraction = f64::from(n) / 18.0;
+            let seconds = 70.0 + 27.0 * fraction;
+            let (x, z) = at(first + length * smooth(fraction));
+            let (up, h) = sample(x, z)?;
+            if h < WATER_SURFACE_ELEVATION + 0.35
+                || heights.water_at(up, h).is_some()
+                || trees.iter().any(|tree| tree.intersects(up * (RADIUS + h + 1.8), TREE_MARGIN))
+            { return None; }
+            // Small, slow look-around; no close-up tracking or camera shake.
+            let yaw = heading + 13.0 * (fraction * std::f64::consts::TAU).sin();
+            let pitch = -5.0 + 4.0 * (fraction * std::f64::consts::TAU).sin();
+            keys.push(Key { ground: true, ..key(seconds, x, z, h + 1.8, yaw, pitch) });
+        }
+        let (x, z) = at(last + 5.0);
+        let (_, h) = sample(x, z)?;
+        keys.push(key(101.0, x, z, h + 24.0, heading, -6.0));
+        keys.extend(original.iter().copied().filter(|key| key.seconds > 101.0));
+        // Avoid interpolating across a full revolution at the yaw seam.
+        for n in 1..keys.len() {
+            let previous = keys[n - 1].yaw;
+            keys[n].yaw = previous + (keys[n].yaw - previous + 180.0).rem_euclid(360.0) - 180.0;
+        }
+        Some(keys)
+    }
+
     pub(super) fn check_clearance(
         &self,
         heights: &SurfaceHeights,
         trees: &[TreeClearance],
     ) -> Result<(), String> {
-        for sample in 0..=(END * 40.0) as usize {
-            let t = sample as f64 / 40.0;
+        self.check_clearance_range(heights, trees, 0.0, END, 40.0)
+    }
+
+    fn check_clearance_range(
+        &self,
+        heights: &SurfaceHeights,
+        trees: &[TreeClearance],
+        start: f64,
+        end: f64,
+        hz: f64,
+    ) -> Result<(), String> {
+        let has_walk = self.keys.iter().any(|key| key.ground);
+        for sample in 0..=((end - start) * hz).ceil() as usize {
+            let t = (start + sample as f64 / hz).min(end);
             let eye = self.sample(t).eye;
             if eye.length() - RADIUS > 280.0 {
                 continue;
@@ -366,7 +500,7 @@ impl Route {
                 return Err(format!("Tree clearance at {t:.2}s"));
             }
             if (70.0..=97.0).contains(&t)
-                && self.keys.iter().any(|key| key.ground)
+                && has_walk
                 && !(1.15..=3.5).contains(&(altitude - ground))
             {
                 return Err(format!("Walking height at {t:.2}s"));
