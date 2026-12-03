@@ -17,6 +17,10 @@ pub(super) const END: f64 = CHAPTERS[6].0;
 const APPROACH_END: f64 = CHAPTERS[1].0;
 const HORIZON: f64 = 86_400.0;
 const TREE_MARGIN: f32 = 0.65;
+const WALK_MARGIN: f32 = 0.35;
+const WALK_START: f64 = 70.0;
+const WALK_END: f64 = 97.0;
+const WALK_EYE: f64 = 2.2;
 
 #[derive(Clone, Copy)]
 pub(super) struct Coast {
@@ -166,7 +170,7 @@ const fn key(seconds: f64, x: f64, z: f64, height: f64, yaw: f64, pitch: f64) ->
 const fn walk(seconds: f64, x: f64, z: f64, yaw: f64, pitch: f64) -> Key {
     Key {
         ground: true,
-        ..key(seconds, x, z, 2.1, yaw, pitch)
+        ..key(seconds, x, z, WALK_EYE, yaw, pitch)
     }
 }
 
@@ -210,6 +214,7 @@ pub(super) struct Pose {
 pub(super) struct Route {
     coast: Coast,
     keys: Vec<Key>,
+    ground_insert: Option<Vec<Key>>,
     daylight: [f64; 4],
 }
 
@@ -264,6 +269,7 @@ impl Route {
         Self {
             coast,
             keys,
+            ground_insert: None,
             daylight,
         }
     }
@@ -299,57 +305,65 @@ impl Route {
             info!("Cinematic wave shot: offshore axis {:.0} m, eye height 19 m, yaw 140 degrees", offshore);
             break;
         }
+        self.ground_insert = None;
         let original = self.keys.clone();
-        // First preserve the authored camera path if it is already safe.
-        for key in &mut self.keys {
-            if key.ground {
-                let up = self.coast.direction(key.x, key.z);
-                key.height += heights.sample(up).ok_or("Missing terrain on the camera route")?;
+
+        // Establish a safe aerial approach/departure independently of the
+        // pedestrian shot. A blocked descent must not cancel the walk.
+        let mut aerial = original.clone();
+        for key in &mut aerial {
+            if (50.0..=106.0).contains(&key.seconds) {
+                key.ground = false;
+                key.height = key.height.max(39.0);
             }
         }
-        let first_failure = match self.check_clearance(heights, trees) {
-            Ok(()) => {
-                info!("Cinematic original ground-level forest walk cleared");
-                return Ok(());
-            }
-            Err(error) => {
-                info!("Cinematic authored walk rejected: {error}; searching local forest paths");
-                Some(error)
-            }
-        };
 
-        // A rigid translation cannot adapt a walk to an irregular grove or
-        // rising terrain. Search straight, short corridors in multiple
-        // directions and rebuild only the forest section. The height of the
-        // eye is sampled above the actual terrain every 1.5 seconds.
-        // Keep the search inside the pre-surveyed forest clearance radius.
+        // Prefer a continuous descent and a genuine walking corridor.
+        // If that fails, retain the first locally safe walk as an intentional
+        // cinematic cut. Search locally before accepting a shorter walk.
+        let mut separate_walk = None;
         for ring in 0_i32..=15 {
             for dx in -ring..=ring {
                 for dz in -ring..=ring {
                     if dx.abs().max(dz.abs()) != ring { continue; }
                     let cx = -215.0 + f64::from(dx) * 8.0;
                     let cz = -350.0 + f64::from(dz) * 8.0;
-                    // Search in the grove rather than a remote beach.
                     let up = self.coast.direction(cx, cz);
                     let Some(h) = heights.sample(up) else { continue; };
                     if h < WATER_SURFACE_ELEVATION + 0.35
                         || heights.water_at(up, h).is_some()
-                        || trees.iter().any(|tree| tree.intersects(up * (RADIUS + h + 1.8), TREE_MARGIN))
+                        || trees.iter().any(|tree| tree.intersects(up * (RADIUS + h + WALK_EYE), WALK_MARGIN))
                     { continue; }
-                    for length in [26.0, 16.0, 8.0] {
+                    for length in [26.0, 16.0, 8.0, 3.0] {
                         for heading in [0.0_f64, -45.0, 45.0, -90.0, 90.0, -135.0, 135.0, 180.0] {
                             let Some(keys) = self.walk_keys(&original, heights, trees, cx, cz, heading, length) else {
                                 continue;
                             };
-                            self.keys = keys;
-                            // Reject local failures cheaply; only a viable
-                            // corridor needs the full 145-second survey.
-                            if self.check_clearance_range(heights, trees, 56.0, 105.5, 10.0).is_err() {
+                            // Validate only the pedestrian segment first.
+                            self.keys.clone_from(&aerial);
+                            self.ground_insert = Some(keys.iter().copied().filter(|key| key.ground).collect());
+                            if self.check_clearance_range(heights, trees, WALK_START, WALK_END, 20.0).is_err() {
+                                self.ground_insert = None;
                                 continue;
                             }
-                            if self.check_clearance(heights, trees).is_ok() {
-                                info!("Cinematic ground-level forest walk: {:.0} m over 27 s, center ({:.0}, {:.0}), yaw {:.0}, {} tree bounds",
-                                    length, cx, cz, heading, trees.len());
+                            if separate_walk.is_none() {
+                                separate_walk = self.ground_insert.take();
+                            } else {
+                                self.ground_insert = None;
+                            }
+                            self.keys = keys;
+                            if self.check_clearance_range(heights, trees, 56.0, 105.5, 10.0).is_ok()
+                                && self.check_clearance(heights, trees).is_ok() {
+                                info!("Cinematic first-person forest walk: {:.0} m over 27 s; continuous descent", length);
+                                return Ok(());
+                            }
+                            // Do not spend minutes searching for an air
+                            // corridor once we have a good walking scene.
+                            if let Some(walk) = separate_walk.take() {
+                                self.keys.clone_from(&aerial);
+                                self.ground_insert = Some(walk);
+                                self.check_clearance(heights, trees)?;
+                                info!("Cinematic first-person forest walk: {:.0} m over 27 s; cut at 70 and 97 s to avoid blocked aerial descent", length);
                                 return Ok(());
                             }
                         }
@@ -357,47 +371,13 @@ impl Route {
                 }
             }
         }
-        // If a dense grove has no walkable corridor, prefer a stationary
-        // ground-level observation of insects over an above-canopy pass.
-        for ring in 0_i32..=15 {
-            for dx in -ring..=ring {
-                for dz in -ring..=ring {
-                    if dx.abs().max(dz.abs()) != ring { continue; }
-                    let cx = -215.0 + f64::from(dx) * 8.0;
-                    let cz = -350.0 + f64::from(dz) * 8.0;
-                    for heading in [0.0_f64, -90.0, 90.0, 180.0] {
-                        let Some(keys) = self.walk_keys(&original, heights, trees, cx, cz, heading, 0.0) else {
-                            continue;
-                        };
-                        self.keys = keys;
-                        if self.check_clearance_range(heights, trees, 56.0, 105.5, 10.0).is_ok()
-                            && self.check_clearance(heights, trees).is_ok() {
-                            warn!("Cinematic forest corridor obstructed; using a ground-level observation instead");
-                            return Ok(());
-                        }
-                    }
-                }
-            }
-        }
-        // Preserve the continuous take over unusually broad tree templates
-        // or a changed grove. Clearance still has to pass for the upper route.
-        self.keys = original;
-        for key in &mut self.keys {
-            if (50.0..=106.0).contains(&key.seconds) {
-                key.ground = false;
-                key.height = key.height.max(39.0);
-            }
-        }
-        self.check_clearance(heights, trees).map_err(|fallback| {
-            format!(
-                "{}; higher route: {fallback}",
-                first_failure.unwrap_or_else(|| "No clear forest corridor".into())
-            )
-        })?;
-        warn!(
-            "Cinematic route uses an elevated forest traverse because no ground-level corridor cleared"
-        );
-        Ok(())
+        // Never silently replace the wildlife scene with another flyover.
+        Err("No safe pedestrian corridor found near the saved island; forest walk is required".into())
+    }
+
+    pub(super) fn is_walking(&self, t: f64) -> bool {
+        (WALK_START..=WALK_END).contains(&t)
+            && (self.ground_insert.is_some() || self.keys.iter().any(|key| key.ground))
     }
 
     /// Construct a terrain-following forest walk with smooth approach and
@@ -436,12 +416,12 @@ impl Route {
             let (up, h) = sample(x, z)?;
             if h < WATER_SURFACE_ELEVATION + 0.35
                 || heights.water_at(up, h).is_some()
-                || trees.iter().any(|tree| tree.intersects(up * (RADIUS + h + 1.8), TREE_MARGIN))
+                || trees.iter().any(|tree| tree.intersects(up * (RADIUS + h + WALK_EYE), WALK_MARGIN))
             { return None; }
             // Small, slow look-around; no close-up tracking or camera shake.
             let yaw = heading + 13.0 * (fraction * std::f64::consts::TAU).sin();
             let pitch = -5.0 + 4.0 * (fraction * std::f64::consts::TAU).sin();
-            keys.push(Key { ground: true, ..key(seconds, x, z, h + 1.8, yaw, pitch) });
+            keys.push(Key { ground: true, ..key(seconds, x, z, h + WALK_EYE, yaw, pitch) });
         }
         let (x, z) = at(last + 5.0);
         let (_, h) = sample(x, z)?;
@@ -471,7 +451,6 @@ impl Route {
         end: f64,
         hz: f64,
     ) -> Result<(), String> {
-        let has_walk = self.keys.iter().any(|key| key.ground);
         for sample in 0..=((end - start) * hz).ceil() as usize {
             let t = (start + sample as f64 / hz).min(end);
             let eye = self.sample(t).eye;
@@ -494,14 +473,14 @@ impl Route {
             {
                 return Err(format!("Water clearance at {t:.2}s"));
             }
+            let walking = self.is_walking(t);
+            let margin = if walking { WALK_MARGIN } else { TREE_MARGIN };
             if altitude < ground + 23.0
-                && trees.iter().any(|tree| tree.intersects(eye, TREE_MARGIN))
+                && trees.iter().any(|tree| tree.intersects(eye, margin))
             {
                 return Err(format!("Tree clearance at {t:.2}s"));
             }
-            if (70.0..=97.0).contains(&t)
-                && has_walk
-                && !(1.15..=3.5).contains(&(altitude - ground))
+            if walking && !(1.7..=2.7).contains(&(altitude - ground))
             {
                 return Err(format!("Walking height at {t:.2}s"));
             }
@@ -513,13 +492,13 @@ impl Route {
         let t = t.clamp(0.0, END);
         let sun = curve(t, &[0.0, 64.0, 120.0, END], |n| self.daylight[n]);
         let at = t.max(APPROACH_END);
+        let keys = if (WALK_START..=WALK_END).contains(&t) {
+            self.ground_insert.as_deref().unwrap_or(&self.keys)
+        } else {
+            &self.keys
+        };
         let local = |value: fn(Key) -> f64| {
-            interpolate(
-                at,
-                self.keys.len(),
-                |n| self.keys[n].seconds,
-                |n| value(self.keys[n]),
-            )
+            interpolate(at, keys.len(), |n| keys[n].seconds, |n| value(keys[n]))
         };
         let (x, z) = (local(|k| k.x), local(|k| k.z));
         let height = local(|k| k.height);

@@ -163,6 +163,7 @@ struct Director {
     capture: Option<PathBuf>,
     cue: usize,
     gameplay: Option<GameplayView>,
+    walker: world_player::PresentationWalker,
     ui: HashMap<Entity, Display>,
     world_overlays: HashMap<Entity, Visibility>,
 }
@@ -197,6 +198,7 @@ impl Director {
             capture,
             cue: 0,
             gameplay: None,
+            walker: world_player::PresentationWalker::default(),
             ui: HashMap::new(),
             world_overlays: HashMap::new(),
         }
@@ -325,7 +327,8 @@ fn update(world: &mut World) {
             .get_resource::<ForestCanopy>()
             .is_some_and(|canopy| canopy.layout.fade.w >= 1.0);
 
-        let pose = match director.stage {
+        let walking = director.stage == Stage::Playing && director.route.is_walking(director.elapsed);
+        let mut pose = match director.stage {
             Stage::WarmForest => {
                 if director.route_error.is_some() {
                     director.set_stage(Stage::Failed);
@@ -377,11 +380,24 @@ fn update(world: &mut World) {
             Stage::Hold => return,
             Stage::Failed => return,
         };
+        let walking = if walking {
+            if let Some((eye, rotation)) = director.walker.follow(world, pose.eye, pose.rotation) {
+                pose.eye = eye;
+                pose.rotation = rotation;
+                true
+            } else {
+                director.walker.restore(world);
+                false
+            }
+        } else {
+            director.walker.restore(world);
+            false
+        };
         let mut view = world.resource_mut::<PresentationView>();
         view.terrain_eyes = director.route.preload();
         view.vegetation_eye =
             ((pose.eye.length() - RADIUS) > 160.0).then(|| director.route.forest_eye());
-        apply_pose(world, director.gameplay.as_ref().unwrap(), pose);
+        apply_pose(world, director.gameplay.as_ref().unwrap(), pose, walking);
     });
 }
 
@@ -486,17 +502,26 @@ fn reveal_window(world: &mut World, director: &Director) {
     }
 }
 
-fn apply_pose(world: &mut World, gameplay: &GameplayView, pose: Pose) {
+fn apply_pose(world: &mut World, gameplay: &GameplayView, pose: Pose, walking: bool) {
     let root = world.resource::<PlanetRoot>().entity();
     let grid = world.get::<ReferenceFrame>(root).unwrap();
     let (cell, point) = grid.translation_to_grid(pose.eye);
     let transform = Transform::from_translation(point).with_rotation(pose.rotation);
-    world.entity_mut(gameplay.camera).insert((cell, transform));
+    world.entity_mut(gameplay.camera).insert((cell, transform, if walking { WorldCamera::FirstPerson } else { WorldCamera::Free }));
     if let Some(mut projection) = world.get_mut::<Projection>(gameplay.camera) {
         if let Projection::Perspective(lens) = &mut *projection {
             let altitude = pose.eye.length() - RADIUS;
-            lens.near = (altitude * 0.001).clamp(0.07, 32_000.0) as f32;
-            lens.fov = 49.0_f32.to_radians();
+            if walking {
+                lens.near = 0.05;
+                lens.far = 8000.0;
+                lens.fov = 60.0_f32.to_radians();
+            } else {
+                lens.near = (altitude * 0.001).clamp(0.07, 32_000.0) as f32;
+                if let Projection::Perspective(original) = &gameplay.pose.3 {
+                    lens.far = original.far;
+                }
+                lens.fov = 49.0_f32.to_radians();
+            }
         }
     }
     if let Some(explorer) = &gameplay.explorer {
@@ -509,6 +534,7 @@ fn apply_pose(world: &mut World, gameplay: &GameplayView, pose: Pose) {
 }
 
 fn leave(world: &mut World, director: &mut Director) {
+    director.walker.restore(world);
     let gameplay = director.gameplay.take().unwrap();
     world.entity_mut(gameplay.camera).insert(gameplay.pose);
     if let Some(explorer) = gameplay.explorer {

@@ -134,11 +134,12 @@ impl FirstPersonView {
     }
 }
 
+#[derive(Clone)]
 struct Flight {
     can_land: bool,
 }
 
-#[derive(Component)]
+#[derive(Component, Clone)]
 pub(super) struct Player {
     up: DVec3,
     forward: DVec3,
@@ -830,6 +831,60 @@ fn set_fov(projection: &mut Mut<Projection>, fov: f32) {
     }
     if let Projection::Perspective(perspective) = &mut **projection {
         perspective.fov = fov;
+    }
+}
+
+/// A scripted owner of the actual explorer's grounded first-person state.
+    /// The normal input controller stays disabled during a presentation.
+#[derive(Default)]
+pub struct PresentationWalker {
+    saved: Option<(Entity, Player)>,
+}
+
+impl PresentationWalker {
+    /// Follow a surveyed ground path using the existing pedestrian movement
+    /// and first-person camera. Correct tiny slope-induced lag to keep the
+    /// shot deterministic, rather than accumulating drift across frames.
+    pub fn follow(&mut self, world: &mut World, eye: DVec3, rotation: Quat) -> Option<(DVec3, Quat)> {
+        let heights = world.resource::<SurfaceHeights>().clone();
+        let up = eye.normalize();
+        let ground = heights.sample(up)?;
+        if heights.water_at(up, ground).is_some() { return None; }
+        let forward = (rotation * Vec3::NEG_Z).as_dvec3();
+        let heading = tangent(forward, up);
+        let pitch = forward.dot(up).clamp(-1.0, 1.0).asin();
+        let (entity, mut player) = world.query::<(Entity, &mut Player)>().single_mut(world).ok()?;
+        if self.saved.is_none() {
+            self.saved = Some((entity, player.clone()));
+            player.teleport(up, ground, None);
+        } else {
+            let distance = player.up.distance(up) * (RADIUS + ground);
+            if distance > 0.00001 && distance <= 2.0 {
+                let direction = tangent(up, player.up);
+                player.walk_direction(direction, distance,
+                    |direction| heights.sample(direction).unwrap_or(ground),
+                    |direction, height| heights.water_at(direction, height));
+            }
+        }
+        player.up = up;
+        player.forward = heading;
+        player.facing = heading;
+        player.height = ground;
+        player.grounded = true;
+        player.flight = None;
+        player.water_depth = 0.0;
+        let mut view = FirstPersonView { heading, pitch };
+        Some(view.pose(&player))
+    }
+
+    /// Restore the explorer's original state before returning to free flight
+    /// or interactive gameplay.
+    pub fn restore(&mut self, world: &mut World) {
+        if let Some((entity, player)) = self.saved.take() {
+            if let Some(mut current) = world.get_mut::<Player>(entity) {
+                *current = player;
+            }
+        }
     }
 }
 

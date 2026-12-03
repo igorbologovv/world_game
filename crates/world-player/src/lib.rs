@@ -5,6 +5,8 @@ mod camera;
 mod player;
 mod trip;
 
+pub use player::PresentationWalker;
+
 use bevy::{
     camera::Exposure, core_pipeline::tonemapping::Tonemapping,
     light::AtmosphereEnvironmentMapLight, pbr::AtmosphereSettings, post_process::bloom::Bloom,
