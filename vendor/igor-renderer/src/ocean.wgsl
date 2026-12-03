@@ -237,16 +237,77 @@ fn wave_skew(depth: f32, i: u32) -> vec2<f32> {
     }
     return vec2<f32>(0.10+0.12*coastal,0.10*coastal);
 }
+
+struct ShoreFlow {
+    rise: f32,
+    gradient: vec3<f32>,
+    current: vec3<f32>,
+    foam_shift: vec3<f32>,
+    advance: f32,
+    backwash: f32,
+    collision: f32,
+}
+
+fn shore_flow(base: vec3<f32>, up: vec3<f32>, bed: Bed, age: f32) -> ShoreFlow {
+    let still = ShoreFlow(0.0, vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), 0.0, 0.0, 0.0);
+    if p.sun.w <= 3.5 || bed.ocean < 0.025 || bed.height <= -3.2
+        || bed.height >= 1.65 || p.optics.y <= 0.18 {
+        return still;
+    }
+    let slope = bed.slope - up * dot(bed.slope, up);
+    let grade = length(slope);
+    if grade < 0.01 || grade >= 0.7 { return still; }
+    let uphill = slope / grade;
+    let carrier = p.waves[4u];
+    let approach = dot(carrier.direction.xyz, uphill);
+    if approach <= 0.04 { return still; }
+
+    // Sample the incident crest near the mean shoreline. Neighboring
+    // points across a beach share the same run-up and drainage cycle.
+    let offset = clamp(bed.height / max(grade, 0.065), -16.0, 16.0);
+    let shore = base - uphill * offset;
+    let phase = dot(shore, carrier.direction.xyz) * carrier.direction.w
+        + carrier.phase.y + carrier.phase.z * age;
+    let cycle = fract(-phase / TAU);
+    let runup = smoothstep(0.02, 0.27, cycle) * (1.0 - smoothstep(0.32, 0.91, cycle));
+    let advance = smoothstep(0.00, 0.12, cycle) * (1.0 - smoothstep(0.22, 0.43, cycle));
+    let drain = smoothstep(0.30, 0.56, cycle) * (1.0 - smoothstep(0.89, 1.0, cycle));
+    // The following crest meets the return flow on the submerged part of the beach.
+    let meeting = drain * smoothstep(0.69, 0.89, cycle);
+    let seaward = 1.0 - smoothstep(-0.9, 0.25, bed.height);
+    let swell = p.waves[2u];
+    let surge = 1.0 + 0.28 * cos(dot(shore, swell.direction.xyz) * swell.direction.w
+        + swell.phase.y + swell.phase.z * age);
+    let strength = smoothstep(0.04, 0.5, approach)
+        * smoothstep(0.01, 0.038, grade) * (1.0 - smoothstep(0.38, 0.7, grade))
+        * smoothstep(0.18, 0.85, p.optics.y) * surge;
+    let lower = smoothstep(-3.2, -0.75, bed.height);
+    let upper = 1.0 - smoothstep(0.8, 1.65, bed.height);
+    let weight = strength * lower * upper;
+    let rise = 0.74 * runup - 0.25 * drain + 0.24 * meeting * seaward;
+    let rise_slope = rise * (smooth_derivative(bed.height, -3.2, -0.75) * upper
+        - lower * smooth_derivative(bed.height, 0.8, 1.65))
+        - 0.24 * meeting * lower * upper * smooth_derivative(bed.height, -0.9, 0.25);
+    let foam_shift = uphill * (weight * (2.8 * runup - 3.2 * drain * smoothstep(0.40, 0.98, cycle)));
+    return ShoreFlow(rise * weight, slope * (strength * rise_slope),
+        uphill * (weight * (2.1 * advance - 1.6 * drain)),
+        foam_shift, weight * advance, weight * drain, weight * meeting * seaward);
+}
+
 struct Displacement {
     height: f32,
     horizontal: vec3<f32>,
+    gradient: vec3<f32>,
+    swash: ShoreFlow,
 }
-fn wave_displacement_at(base: vec3<f32>, up: vec3<f32>, bed: Bed, age: f32) -> Displacement {
+fn wave_sample(base: vec3<f32>, up: vec3<f32>, bed: Bed, age: f32, plane: bool) -> Displacement {
     let depth = max(-bed.height, 0.0);
-    let scale = shallow_scale(depth) * geometry_band(base)
+    let band = geometry_band(base);
+    let scale = shallow_scale(depth) * band
         * group_amplitude(group_phases(base));
     var h = 0.0;
     var horizontal = vec3<f32>(0.0);
+    var gradient = vec3<f32>(0.0);
     for (var i = 0u; i < geometry_wave_count(); i++) {
         let w = p.waves[i];
         let shape = wave_skew(depth,i);
@@ -257,11 +318,22 @@ fn wave_displacement_at(base: vec3<f32>, up: vec3<f32>, bed: Bed, age: f32) -> D
         let phase = dot(base, w.direction.xyz) * w.direction.w + w.phase.y + w.phase.z * age;
         let c = cos(phase);
         let sn = sin(phase);
+        let c2 = 2.0 * c * c - 1.0;
+        let s2 = 2.0 * sn * c;
         let travel = w.direction.xyz - up * dot(w.direction.xyz, up);
-        h += amplitude * (c + skew * (2.0 * c * c - 1.0) + lean * 2.0 * sn * c);
+        h += amplitude * (c + skew * c2 + lean * s2);
         horizontal -= travel * (amplitude * sn);
+        if plane {
+            gradient += amplitude * w.direction.w * travel
+                * (-sn - 2.0 * skew * s2 + 2.0 * lean * c2);
+        }
     }
-    return Displacement(h * scale, horizontal * (scale * orbit_strength(depth)));
+    let swash = shore_flow(base, up, bed, age);
+    return Displacement(h * scale + swash.rise * band, horizontal * (scale * orbit_strength(depth)),
+        gradient * scale + swash.gradient * band, swash);
+}
+fn wave_displacement_at(base: vec3<f32>, up: vec3<f32>, bed: Bed, age: f32) -> Displacement {
+    return wave_sample(base, up, bed, age, false);
 }
 fn wave_displacement(base: vec3<f32>, up: vec3<f32>, bed: Bed) -> Displacement {
     return wave_displacement_at(base, up, bed, 0.0);
@@ -448,27 +520,39 @@ fn mean_position(at: vec3<f32>) -> vec3<f32> {
     return at - radial(at) * elevation(at);
 }
 
-// This is a closed-form intersection with the *mean sphere*, used only when
-// wave displacement has faded below pixel-scale detail. No wave ray search.
+// The mean sphere fills gaps where geometric waves are at pixel scale.
+// Use one local height correction in the overlap with the sampled surface.
 fn distant_depth(ray: vec3<f32>, ray_length: f32, opaque_z: f32) -> f32 {
     let roots = ray_sphere(ray, 0.0);
     let t = select(roots.y, roots.x, roots.x > p.forward.w * ray_length);
-    if t <= p.forward.w * ray_length || t / ray_length >= opaque_z
-        || t * pixel_angle() < GEOMETRY_END { return 0.0; }
+    let footprint = t * pixel_angle();
+    let minimum = select(GEOMETRY_END, 1.15, p.sun.w > 3.5);
+    if t <= p.forward.w * ray_length || t / ray_length >= opaque_z || footprint < minimum { return 0.0; }
     let at = ray * t;
-    let bed = seabed(at, radial(at));
+    let up = radial(at);
+    let bed = seabed(at, up);
     if bed.ocean < 0.025 || bed.height > 0.0 { return 0.0; }
-    return p.forward.w * ray_length / t;
+    var distance = t;
+    if footprint < GEOMETRY_END {
+        if bed.height > -1.5 { return 0.0; }
+        let down = -dot(ray, up);
+        if down > 0.025 {
+            let material = inverse_material_position(at, up, bed);
+            let height = wave_displacement(material, up, bed).height;
+            let correction = clamp(height / down, -5.0, 5.0) * smoothstep(0.025, 0.09, down);
+            distance -= correction;
+        }
+    }
+    if distance <= p.forward.w * ray_length || distance / ray_length >= opaque_z { return 0.0; }
+    return p.forward.w * ray_length / distance;
 }
 
-// One workgroup handles a 64-point angular segment of a single ring.
-// Keep the original lattice exactly, including its 8-sample count rounding.
-// The lane-zero computation replaces repeated logarithms and spherical basis
-// calculations. Reject whole segments against the expanded view frustum.
+// One workgroup shares the bounds and basis of a 64-point sampling segment.
 struct RingSegment {
     east: vec3<f32>,
     north: vec3<f32>,
     ring_radius: f32,
+    radial_step: f32,
     vertical_offset: f32,
     angular_count: u32,
     visible: u32,
@@ -569,6 +653,15 @@ fn sphere_outside_view(center: vec3<f32>, radius: f32) -> bool {
         || y - z > radius * y_positive || -y - z > radius * y_negative;
 }
 
+// Place the seed on its local tangent plane at the pixel center.
+fn centered_surface_z(at: vec3<f32>, normal: vec3<f32>, pixel: vec2<i32>, z: f32) -> f32 {
+    let incidence = dot(normal, camera_ray(vec2<f32>(pixel) + 0.5));
+    if abs(incidence) < 0.025 { return z; }
+    let centered = dot(normal, at) / incidence;
+    let limit = min(z * 0.06, 2.0);
+    return clamp(centered, z - limit, z + limit);
+}
+
 @compute @workgroup_size(64)
 fn generate_surface_points(
     @builtin(workgroup_id) group: vec3<u32>,
@@ -588,7 +681,9 @@ fn generate_surface_points(
         let ring_extent = min(horizon, GEOMETRY_END / pixel_angle() + WAVE_BOUND + 2.0);
         let scale = max(abs(height) * 0.45, 0.65);
         let fraction = f32(group.y) / f32(counts.y - 1u);
-        let distance = scale * (exp(log(1.0 + ring_extent / scale) * fraction) - 1.0);
+        let spread = log(1.0 + ring_extent / scale);
+        let distance = scale * (exp(spread * fraction) - 1.0);
+        let radial_step = (scale + distance) * spread / f32(counts.y - 1u);
         let ratio = distance / max(sqrt(distance * distance + height * height), 0.1);
         let angular_count = select(max(16u, u32(ceil(f32(counts.x) * clamp(ratio, 0.0, 1.0)))), 1u, group.y == 0u);
         if first < angular_count {
@@ -605,12 +700,14 @@ fn generate_surface_points(
             let center = (east * cos(azimuth) + north * sin(azimuth)) * ring_radius - up * vertical_offset;
             // Maximum chord distance from the central angle to either edge.
             let half_angle = 0.5 * TAU * f32(last - first) / f32(angular_count);
-            let radius = 2.0 * abs(ring_radius) * sin(0.5 * half_angle) + WAVE_BOUND + 0.05;
-            if length(vec2<f32>(ring_radius, vertical_offset)) * pixel_angle() < GEOMETRY_END
+            let jitter_margin = select(0.0, radial_step * 0.5 + ring_radius / f32(angular_count), p.sun.w > 3.5);
+            let radius = 2.0 * abs(ring_radius) * sin(0.5 * half_angle) + WAVE_BOUND + 0.05 + jitter_margin;
+            if (length(vec2<f32>(ring_radius, vertical_offset)) - jitter_margin) * pixel_angle() < GEOMETRY_END
                 && !sphere_outside_view(center, radius) && !sphere_occluded(center,radius) {
                 ring_segment.east = east;
                 ring_segment.north = north;
                 ring_segment.ring_radius = ring_radius;
+                ring_segment.radial_step = radial_step;
                 ring_segment.vertical_offset = vertical_offset;
                 ring_segment.angular_count = angular_count;
                 ring_segment.visible = 1u;
@@ -621,9 +718,21 @@ fn generate_surface_points(
     if ring_segment.visible == 0u { return; }
     let angular_index = first + lane;
     if angular_index >= ring_segment.angular_count { return; }
-    let azimuth = TAU * (f32(angular_index) + 0.5 * f32(group.y % 2u)) / f32(ring_segment.angular_count);
+    let physical = p.sun.w > 3.5;
+    var azimuth_sample = f32(angular_index) + 0.5 * f32(group.y % 2u);
+    var radius = ring_segment.ring_radius;
+    var height = ring_segment.vertical_offset;
+    if physical && group.y > 0u {
+        // Stable, bounded offsets break the radial rows and angular spokes.
+        let seed = group.y * 0x9e3779b9u + angular_index * 0x85ebca6bu;
+        let radial_jitter = (hash01(seed) - 0.5) * 0.92 * ring_segment.radial_step;
+        azimuth_sample += (hash01(seed ^ 0x68bc21ebu) - 0.5) * 0.30;
+        radius += radial_jitter;
+        height += ring_segment.ring_radius * radial_jitter / p.sea.x;
+    }
+    let azimuth = TAU * azimuth_sample / f32(ring_segment.angular_count);
     let tangent = ring_segment.east * cos(azimuth) + ring_segment.north * sin(azimuth);
-    let base = tangent * ring_segment.ring_radius - up * ring_segment.vertical_offset;
+    let base = tangent * radius - up * height;
     if length(base) * pixel_angle() >= GEOMETRY_END { return; }
     let z0 = dot(base, p.forward.xyz);
     if z0 + WAVE_BOUND <= p.forward.w { return; }
@@ -635,7 +744,7 @@ fn generate_surface_points(
     let bed = seabed(base, outward);
     if bed.ocean < 0.025 { return; }
     if p.sun.w>3.5 && bed.height>WAVE_BOUND+2.0 { return; }
-    let displacement = wave_displacement(base, outward, bed);
+    let displacement = wave_sample(base, outward, bed, 0.0, physical);
     let at = base + outward * displacement.height + displacement.horizontal;
     // In the surf the displaced point may move onto the beach or back into
     // the sea. Test the actual destination, not the original grid sample.
@@ -650,13 +759,23 @@ fn generate_surface_points(
     if !in_view(projected) { return; }
     let pixel = vec2<u32>(projected);
     let frame_pixel = vec2<i32>(pixel + p.viewport.zw);
-    if z >= scene_z(frame_pixel) { return; }
-    let d = p.forward.w / z;
+    let normal = outward - displacement.gradient;
+    var centered_z = z;
+    if physical {
+        centered_z = centered_surface_z(at, normal, vec2<i32>(pixel), z);
+        if displacement.height - destination.height < 0.25 {
+            let centered = camera_ray(vec2<f32>(pixel) + 0.5) * centered_z;
+            let clearance = displacement.height - destination.height
+                + dot(centered - at, outward - destination.slope);
+            if clearance <= 0.005 { return; }
+        }
+    }
+    if centered_z <= p.forward.w || centered_z >= scene_z(frame_pixel) { return; }
+    let d = p.forward.w / centered_z;
     atomicMax(&surface_samples[pixel.x + pixel.y * p.viewport.x], bitcast<u32>(d));
-    // Preserve the exact point winner in the first plane. Only nearby
-    // missing pixels may use the second plane as a reconstruction seed.
+    // Keep direct winners separate from reconstruction seeds for nearby gaps.
     // The second plane is the old spray buffer, so VRAM usage is unchanged.
-    if p.sun.w > 0.5 && length(at) * pixel_angle() < 0.30 {
+    if p.sun.w > 0.5 && length(at) * pixel_angle() < select(0.30, 0.65, physical) {
         let lower = vec2<i32>(floor(projected - vec2<f32>(0.5)));
         let direct = vec2<i32>(pixel);
         for (var y = 0; y < 2; y++) {
@@ -666,7 +785,11 @@ fn generate_surface_points(
                 let delta = vec2<f32>(q) + 0.5 - projected;
                 if dot(delta, delta) > 0.85 * 0.85 { continue; }
                 let index = p.viewport.x * p.viewport.y + u32(q.x) + u32(q.y) * p.viewport.x;
-                atomicMax(&surface_samples[index], bitcast<u32>(d));
+                var support_z = z;
+                if physical { support_z = centered_surface_z(at, normal, q, z); }
+                if support_z > p.forward.w {
+                    atomicMax(&surface_samples[index], bitcast<u32>(p.forward.w / support_z));
+                }
             }
         }
     }
@@ -854,33 +977,27 @@ fn foam_cells(uv: vec2<f32>) -> f32 {
     }
     return 1.0-smoothstep(0.045,0.23,sqrt(second)-sqrt(first));
 }
-// Swash is a distinct source: the moving wet/dry edge carries a compact
-// white front followed by broken lace. Use actual local water thickness,
-// not camera depth or a fixed coastline. The broad domain remains procedural;
-// the local history field supplies the longer-lived transported foam.
-fn swash_foam(at: vec3<f32>, bed: Bed, up: vec3<f32>) -> f32 {
-    let water_depth=elevation(at)-bed.height;
-    if water_depth<=0.0 || water_depth>0.85 || abs(bed.height)>1.8 || bed.ocean<0.025 || p.optics.y<0.18 {
+fn swash_foam(at: vec3<f32>, water_depth: f32, flow: ShoreFlow) -> f32 {
+    if water_depth <= 0.0 || water_depth > 1.0 || max(max(flow.advance, flow.backwash), flow.collision) <= 0.001 {
         return 0.0;
     }
-    let footprint=length(at)*pixel_angle();
-    if footprint>0.8 { return 0.0; }
-    let uv=p.optics.zw+vec2<f32>(dot(at,p.wind.xyz),dot(at,p.wave_side.xyz));
-    let grade=length(bed.slope);
-    let beach=1.0-smoothstep(0.36,0.75,grade);
-    let wave_activity=smoothstep(0.18,0.85,p.optics.y);
-    // Meters of water above the sand. The foam rim recedes into
-    // a porous wake rather than coating the entire shallow sea.
-    let edge_width=mix(0.075,0.19,smoothstep(0.015,0.12,grade));
-    let broad=foam_noise(uv*0.87,8191u);
-    let fine=foam_noise(uv*3.1+vec2<f32>(broad*1.7),32767u);
-    let irregular=0.70+0.60*broad;
-    let rim=(1.0-smoothstep(edge_width*0.28,edge_width*irregular,water_depth))
-        *mix(0.78,1.0,fine);
-    let wake=(1.0-smoothstep(edge_width*0.7,0.65*irregular,water_depth))
-        *smoothstep(0.26,0.73,broad*0.6+fine*0.4)*0.46;
-    // Keep foam at grazing silhouettes filtered rather than flickering.
-    return clamp(max(rim,wake)*beach*wave_activity*(1.0-smoothstep(0.35,0.8,footprint)),0.0,1.0);
+    let footprint = length(at) * pixel_angle();
+    if footprint >= 1.3 { return 0.0; }
+    let advected = at - flow.foam_shift;
+    let uv = p.optics.zw + vec2<f32>(dot(advected, p.wind.xyz), dot(advected, p.wave_side.xyz));
+    let broad = foam_noise(uv * vec2<f32>(0.48, 1.18), 8191u);
+    var fine = 0.5;
+    if footprint < 0.5 {
+        fine = foam_noise(uv * vec2<f32>(1.4, 3.1) + vec2<f32>(broad * 1.7), 32767u);
+    }
+    // A compact advancing front leaves behind patchy downhill streaks.
+    // Only the meeting of incoming water and backwash adds fresh foam.
+    let lace = smoothstep(0.22, 0.72, 0.65 * broad + 0.35 * fine);
+    let rim = flow.advance * (1.0 - smoothstep(0.055, 0.13 + broad * 0.10, water_depth));
+    let trail = 0.50 * flow.backwash * (1.0 - smoothstep(0.05, 0.65, water_depth)) * lace;
+    let impact = 0.90 * flow.collision * smoothstep(0.09, 0.26, water_depth) * mix(0.3, 1.0, lace);
+    return clamp(max(rim * mix(0.55, 1.0, lace), max(trail, impact))
+        * (1.0 - smoothstep(0.45, 1.3, footprint)), 0.0, 1.0);
 }
 fn shade_physical(pixel: vec2<i32>, at: vec3<f32>, ray: vec3<f32>, up: vec3<f32>, normal: vec3<f32>, bed: Bed, foam: f32, z: f32, sheet: bool) -> vec3<f32> {
     let fresnel = water_fresnel(dot(normal,-ray));
@@ -947,7 +1064,11 @@ fn shade_physical(pixel: vec2<i32>, at: vec3<f32>, ray: vec3<f32>, up: vec3<f32>
     let ndh = max(dot(normal,half_vector),0.0);
     let ggx = a2/(3.14159265*pow(1.0+(a2-1.0)*ndh*ndh,2.0));
     let glint = min(3.0,ggx*(0.05+0.20*fresnel)*ndl)*sun_visible*p.optics.x;
-    let clear = mix(transmitted,reflection,fresnel)+vec3<f32>(1.0,0.85,0.67)*glint;
+    var clear = mix(transmitted,reflection,fresnel)+vec3<f32>(1.0,0.85,0.67)*glint;
+    if !sheet && bed.height > -1.2 && vertical_depth < 0.12 && original_depth < 1e5 {
+        let contact = smoothstep(-1.2, -0.65, bed.height) * (1.0 - smoothstep(0.005, 0.12, vertical_depth));
+        clear = mix(clear, textureLoad(scene_color, source_pixel, 0).rgb, contact);
+    }
     // Foam scatters light as a finite optical layer. Dense areas remain
     // opaque; thin edges retain water color. Add world-anchored breakup.
     let uv = p.optics.zw + vec2<f32>(dot(at,p.wind.xyz),dot(at,p.wave_side.xyz));
@@ -962,9 +1083,13 @@ fn shade_physical(pixel: vec2<i32>, at: vec3<f32>, ray: vec3<f32>, up: vec3<f32>
     let warp=vec2<f32>(foam_noise(stretched*1.6,8191u),foam_noise(stretched*1.6+vec2<f32>(31.0,47.0),8191u))-0.5;
     let patches=smoothstep(0.26,0.70,foam_noise(stretched*2.1+warp,32767u));
     var network=0.45;
-    if footprint<0.13 {
-        network=mix(foam_cells(stretched*6.0+warp*2.0),0.45,smoothstep(0.035,0.13,footprint));
+    let cellular = (1.0 - smoothstep(-4.0, -0.7, bed.height))
+        * (1.0 - smoothstep(0.035, 0.13, footprint));
+    if cellular > 0.0 {
+        network = mix(network, foam_cells(stretched * 6.0 + warp * 2.0), cellular);
     }
+    let swash = smoothstep(-1.4, 0.08, bed.height) * (1.0 - smoothstep(0.15, 0.55, vertical_depth));
+    network = mix(network, patches, swash);
     let dense=smoothstep(0.42,0.85,foam);
     let mass=foam*mix(0.65,1.35,patches);
     let coverage=(1.0-exp(-3.2*mass*mass))*mix(network,1.0,dense);
@@ -1103,6 +1228,7 @@ struct BreakerAnchor {
     position: vec3<f32>,
     outward: vec3<f32>,
     travel: vec3<f32>,
+    across: vec3<f32>,
     radius: f32,
     strength: f32,
     valid: u32,
@@ -1183,12 +1309,16 @@ fn generate_breaker_lip(
                 let breaker = smoothstep(0.14, 0.55, crest.height / max(depth, 0.55))
                     * smoothstep(0.18, 0.75, crest.height)
                     * (1.0 - smoothstep(3.0, 7.0, depth))
-                    * mix(0.55, 1.0, compression);
+                    * mix(0.55, 1.0, compression) * (1.0 + 0.30 * crest.swash.collision);
                 if bed.ocean > 0.025 && deriv.y < -0.0001 && abs(deriv.x) < 0.16
                     && breaker > 0.10 && crest.height > bed.height + 0.10 {
                     breaker_anchor.position = base + crest.horizontal + up * crest.height;
                     breaker_anchor.outward = up;
-                    breaker_anchor.travel = unit(direction - up * dot(direction, up), direction);
+                    let travel = unit(direction - up * dot(direction, up), direction);
+                    let uphill = unit(bed.slope - up * dot(bed.slope, up), travel);
+                    let shore_turn = select(0.0, 0.3 * coastal_factor(depth) * max(dot(travel, uphill), 0.0), p.sun.w > 3.5);
+                    breaker_anchor.travel = unit(mix(travel, uphill, shore_turn), travel);
+                    breaker_anchor.across = across;
                     breaker_anchor.radius = clamp(crest.height * 0.68, 0.30, 1.8) * smoothstep(0.10, 0.55, breaker);
                     breaker_anchor.strength = breaker;
                     breaker_anchor.valid = 1u;
@@ -1207,10 +1337,9 @@ fn generate_breaker_lip(
     var forward = radius * (1.5 * sin(theta * 0.5) + 0.9 * sin(theta));
     var lift = radius * (sin(theta * 0.75) - 0.45 * (1.0 - cos(theta)));
     if p.sun.w > 3.5 {
-        // A detached lip follows a forward/downward arch, leaving a hollow
-        // barrel beneath. A parametric visual closure, not a pressure solve.
-        forward = radius * (0.50 * theta + 1.15 * sin(theta));
-        lift = radius * (0.64 * sin(theta) + 0.70 * (cos(theta) - 1.0));
+        // The lip spills farther onto the advancing face as it falls.
+        forward = radius * (0.78 * theta + 0.93 * sin(theta));
+        lift = radius * (0.51 * sin(theta) + 0.76 * (cos(theta) - 1.0));
     }
     let at = breaker_anchor.position + breaker_anchor.travel * forward
         + breaker_anchor.outward * lift;
@@ -1238,19 +1367,37 @@ fn generate_breaker_lip(
         let strength=smoothstep(0.10,0.45,breaker_anchor.strength);
         foam=max(foam,curl*mix(0.78,1.0,bubbles)*strength);
     }
-    let packed = (bitcast<u32>(p.forward.w / z) & 0xffffff00u)
-        | max(1u, u32(round(255.0 * foam)));
+    let foam_byte = max(1u, u32(round(255.0 * foam)));
     let center = vec2<i32>(floor(projected));
     let spacing = max(0.015, abs(breaker_span(min(group.x + 1u, 1023u)) - breaker_span(group.x)));
     let pixel_span = max(spacing, radius * 0.10) / max(z * pixel_angle(), 0.001);
-    let support = clamp(pixel_span * 0.62, 0.80, select(2.7,3.8,p.sun.w > 3.5));
-    let reach = i32(ceil(support));
-    for (var y = -reach; y <= reach; y++) {
-        for (var x = -reach; x <= reach; x++) {
+    var support = clamp(pixel_span * 0.62, 0.80, 2.7);
+    var strip = vec2<f32>(0.0);
+    var strip_depth = 0.0;
+    if p.sun.w > 3.5 {
+        // Join neighboring lip samples along the crest. Thin strips cover
+        // the space between slices without stamping a disc at every point.
+        let edge = at + breaker_anchor.across * (spacing * 0.58);
+        let edge_z = dot(edge, p.forward.xyz);
+        if edge_z <= p.forward.w { return; }
+        strip = project(edge, edge_z) - projected;
+        if dot(strip, strip) > 36.0 { return; }
+        strip_depth = edge_z - z;
+        support = clamp(radius * 0.065 / max(z * pixel_angle(), 0.001), 0.85, 1.7);
+    }
+    let reach = vec2<i32>(ceil(abs(strip) + vec2<f32>(support)));
+    let inv_span = 1.0 / max(dot(strip, strip), 0.0001);
+    for (var y = -reach.y; y <= reach.y; y++) {
+        for (var x = -reach.x; x <= reach.x; x++) {
             let q = center + vec2<i32>(x, y);
             if any(q < vec2<i32>(0)) || any(q >= vec2<i32>(p.viewport.xy)) { continue; }
             let delta = vec2<f32>(q) + 0.5 - projected;
-            if dot(delta, delta) > support * support { continue; }
+            let along = clamp(dot(delta, strip) * inv_span, -1.0, 1.0);
+            let across_strip = delta - strip * along;
+            if dot(across_strip, across_strip) > support * support { continue; }
+            let sample_z = z + strip_depth * along;
+            if sample_z <= p.forward.w { continue; }
+            let packed = (bitcast<u32>(p.forward.w / sample_z) & 0xffffff00u) | foam_byte;
             let index = breaker_plane() + u32(q.x) + u32(q.y) * p.viewport.x;
             atomicMax(&surface_samples[index], packed);
         }
@@ -1379,7 +1526,8 @@ fn surf_surface(pos: vec3<f32>) -> SurfSurface {
     let material = inverse_material_position(spatial, up, bed);
     let now = wave_displacement(material, up, bed);
     let prior = wave_displacement_at(material, up, bed, 0.05);
-    let motion = surf_local((now.horizontal - prior.horizontal + up * (now.height - prior.height)) / 0.05);
+    let motion = surf_local((now.horizontal - prior.horizontal + up * (now.height - prior.height)) / 0.05
+        + now.swash.current);
     let top = spatial + up * now.height;
     return SurfSurface(surf_local(top - p.physics_origin.xyz).z, motion, bed);
 }
@@ -1636,10 +1784,14 @@ fn advect_foam(@builtin(global_invocation_id) id: vec3<u32>) {
     let deposited=foam_cell(vec2<i32>(id.xy));
     let shallow=1.0-smoothstep(1.2,6.0,depth);
     let local_history=foam_history_cell(vec2<i32>(id.xy),previous);
-    // Approximate surface roller/Stokes drift. Strongest in freshly
-    // aerated water; fades as the foam ages and allows the backwash.
+    let slope=surf_local(surface.bed.slope).xy;
+    let downslope = -dot(surface.velocity.xy, slope) / max(length(slope), 0.015);
+    let returning = smoothstep(0.10, 0.70, downslope);
+    // A fresh roller pushes foam forward. On the return flow it lets the
+    // same shallow current carry the residual foam offshore.
     let roller=shallow*clamp(0.85*local_history.y+0.35*deposited,0.0,1.65);
-    let velocity=surface.velocity.xy+travel*(0.18+roller);
+    let drift=(0.18+roller)*(1.0-returning);
+    let velocity=surface.velocity.xy+travel*drift;
     let old_mass=foam_history_sample(uv-velocity*dt*2.0,previous);
     // Long-lived wash and shorter offshore streaks. Deposited parcels feed
     // mass per second rather than accumulating the same particle every frame.
@@ -1648,14 +1800,13 @@ fn advect_foam(@builtin(global_invocation_id) id: vec3<u32>) {
         *smoothstep(0.23,0.85,surface.height)
         *(1.0-smoothstep(2.0,7.0,depth));
     let clearance=max(surface.height-surface.bed.height,0.0);
-    let slope=surf_local(surface.bed.slope).xy;
     let onshore=dot(velocity,slope)/max(length(slope),0.015);
     let advancing=smoothstep(0.02,0.65,onshore);
     let swash_activity=smoothstep(0.18,0.85,p.optics.y);
     let wash=(1.0-smoothstep(0.04,0.45,clearance))
         *(1.0-smoothstep(0.35,1.5,abs(surface.bed.height)))
         *max(0.22,smoothstep(0.12,1.25,length(velocity)))
-        *mix(0.5,1.0,advancing)*swash_activity;
+        *mix(0.16,1.0,advancing)*swash_activity;
     let variation=0.45+0.55*foam_noise((p.optics.zw+vec2<f32>(dot(surf_world(pos),p.wind.xyz),dot(surf_world(pos),p.wave_side.xyz)))*1.3,8191u);
     // Source is strongest where parcels land. The sheet spreading forward
     // becomes residual lace as the fresh component decays into old foam.
@@ -1954,16 +2105,18 @@ fn generate_ocean(
                 resolved_bed = seabed(spatial, resolved_up);
                 resolved_material = inverse_material_position(spatial, resolved_up, resolved_bed);
             }
-            let optical = optical_surface(resolved_material, resolved_up, resolved_bed, elevation(at));
-            var normal = normalize(resolved_up - optical.gradient);
-            if dot(normal, ray) > 0.0 { normal = -normal; }
+            let surface_height = elevation(at);
+            let optical = optical_surface(resolved_material, resolved_up, resolved_bed, surface_height);
+            var gradient = optical.gradient;
             var foam = optical.foam;
             if p.sun.w > 2.5 { foam = max(foam, physical_foam(at)); }
             if p.sun.w > 3.5 {
-                // Instant wet edge is visible even beyond the local history
-                // domain or immediately after a camera relocation.
-                foam = max(foam,swash_foam(at,resolved_bed,resolved_up));
+                let flow = shore_flow(resolved_material, resolved_up, resolved_bed, 0.0);
+                gradient += flow.gradient * geometry_band(resolved_material);
+                foam = max(foam, swash_foam(at, surface_height - resolved_bed.height, flow));
             }
+            var normal = normalize(resolved_up - gradient);
+            if dot(normal, ray) > 0.0 { normal = -normal; }
             if p.sun.w > 3.5 {
                 color = shade_physical(pixel,at,ray,resolved_up,normal,resolved_bed,foam,z,false);
             } else {
