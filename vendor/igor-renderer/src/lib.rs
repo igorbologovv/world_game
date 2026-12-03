@@ -21,6 +21,7 @@ mod scene_canopy;
 mod shadow;
 mod tree_texture;
 mod trees;
+mod branch_perches;
 
 /// Math types used by the upstream pipeline.
 pub use glam;
@@ -64,6 +65,7 @@ pub struct Models {
     point_procedural:bool,
     point_sources:Vec<packed_cache::Source>,
     prebuilt_page_limits: Option<(usize, usize)>,
+    branch_perches: Option<Vec<[Option<Vec3>; 4]>>,
 }
 
 /// Handle to a model and the normalization applied by Igor's GLB loader.
@@ -152,6 +154,7 @@ impl Models {
             point_procedural,
             point_sources:Vec::new(),
             prebuilt_page_limits: None,
+            branch_perches: None,
         }
     }
 
@@ -213,6 +216,9 @@ impl Models {
         self.mid.push(Draw::default());
         self.templates.push(Template::default());
         self.shadow_templates.push(Vec::new());
+        if let Some(perches) = &mut self.branch_perches {
+            perches.push([None; 4]);
+        }
         Ok(model)
     }
 
@@ -238,6 +244,19 @@ impl Models {
 
     /// Whether the packed point assets were successfully prepared.
     pub fn point_enabled(&self)->bool{self.point_count!=0&&!self.point_sources.is_empty()&&self.point_sources.len()==self.draws.len()}
+
+    /// Collect up to four exposed, upward-facing branch contacts when loading each tree.
+    /// Call before adding models. Models backed solely by a scan have no branch contacts.
+    pub fn enable_branch_perches(&mut self) {
+        self.branch_perches = Some(vec![[None; 4]; self.draws.len()]);
+    }
+
+    /// Branch contacts in normalized tree coordinates relative to the tree's ground anchor.
+    pub fn branch_perches(&self, model: Model) -> impl Iterator<Item = Vec3> + '_ {
+        self.branch_perches.iter().flat_map(move |perches| {
+            perches[model.index].into_iter().flatten().map(move |point| point - model.root)
+        })
+    }
 
     fn finish_model(&mut self, scale: f32, transient: bool) -> Result<Model, Box<dyn Error>> {
         let geometry = &mut self.geometry;
@@ -275,10 +294,15 @@ impl Models {
         let baked =
             scene_canopy::build_template(geometry, &mesh, self.model_count, &mut self.proxies)
                 .map(|(mid, template)| (mid, template, shadow::template(geometry)));
+        let branch_perches = self.branch_perches.as_ref()
+            .map_or([None; 4], |_| branch_perches::contacts(geometry, mesh.hi.y));
         geometry.surfels.clear();
         geometry.patches.clear();
 
         let (mid, template, shadow) = baked?;
+        if let Some(perches) = &mut self.branch_perches {
+            perches.push(branch_perches);
+        }
         let vertex_offset = u32::try_from(self.vertices.len())?;
         let start = u32::try_from(self.indices.len())?;
         let end = u32::try_from(self.indices.len() + mesh.indices.len())?;

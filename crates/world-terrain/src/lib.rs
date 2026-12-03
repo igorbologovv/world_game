@@ -22,7 +22,7 @@ use bevy::{
 };
 use surface_materials::SurfaceTextures;
 use world_core::{
-    canopy::{CanopyLayout, ForestCanopy},
+    canopy::{CanopyLayout, ForestCanopy, GroundCoverAtlas, GroundCoverLayout},
     planet::RADIUS,
     runtime::{PlanetRoot, WorldMovement, WorldReady},
 };
@@ -47,6 +47,7 @@ impl Plugin for TerrainPlugin {
             )
             .add_systems(Update, toggle_canopy_debug)
             .add_systems(Update, update_canopy)
+            .add_systems(Update, update_ground_cover)
             .add_systems(Update, sync_point_exposure)
             .add_systems(Update, terrain_surface::stream.after(WorldMovement));
     }
@@ -92,6 +93,15 @@ struct TerrainMaterial {
     #[texture(19)]
     #[sampler(20)]
     distant_crowns: Option<Handle<Image>>,
+    #[texture(21, dimension = "2d_array")]
+    #[sampler(22)]
+    ground_cover_atlas: Option<Handle<Image>>,
+    #[texture(23, dimension = "cube")]
+    ground_cover_globe: Option<Handle<Image>>,
+    #[uniform(24)]
+    ground_cover_layout: GroundCoverLayout,
+    #[texture(25)]
+    ground_cover_relief: Option<Handle<Image>>,
 }
 
 impl TerrainMaterial {
@@ -132,6 +142,25 @@ impl TerrainMaterial {
             crown_detail: None,
             globe_canopy: None,
             distant_crowns: None,
+            ground_cover_atlas: None,
+            ground_cover_globe: None,
+            ground_cover_layout: GroundCoverLayout::default(),
+            ground_cover_relief: None,
+        }
+    }
+}
+
+fn update_ground_cover(
+    cover: Option<Res<GroundCoverAtlas>>,
+    terrain: Option<Res<terrain_surface::TerrainSurface>>,
+    mut materials: ResMut<Assets<TerrainMaterial>>,
+) {
+    let (Some(cover), Some(terrain)) = (cover, terrain) else { return };
+    if cover.is_changed() || terrain.is_added() {
+        if let Some(mut material) = materials.get_mut(&terrain.material) {
+            material.ground_cover_atlas = Some(cover.regional.clone());
+            material.ground_cover_globe = Some(cover.globe.clone());
+            material.ground_cover_layout = cover.layout;
         }
     }
 }
@@ -203,10 +232,6 @@ impl Material for TerrainMaterial {
 // signed analytic slopes, B encodes diffuse shade. Mips average the
 // linear quantities before shading, suppressing distant sparkle.
 fn distant_crown_texture() -> Image {
-    use bevy::{
-        asset::RenderAssetUsages,
-        render::render_resource::{Extent3d, TextureDimension, TextureFormat},
-    };
     const SIDE: usize = 512;
     const CELLS: i32 = 32;
     fn hash(x: i32, y: i32, salt: u32) -> f32 {
@@ -260,7 +285,50 @@ fn distant_crown_texture() -> Image {
                 quantize(0.5 + grad.y * 0.5), quantize(shade * 0.5), 255]);
         }
     }
-    let mut side = SIDE;
+    repeat_relief_texture(SIDE, pixels)
+}
+
+fn grass_relief_texture() -> Image {
+    const SIDE: usize = 256;
+    fn noise(uv: Vec2, period: i32, salt: u32) -> f32 {
+        let p = uv * period as f32;
+        let c = p.floor().as_ivec2();
+        let t = p - c.as_vec2();
+        let t = t * t * (Vec2::splat(3.0) - 2.0 * t);
+        let sample = |x: i32, y: i32| {
+            let x = (c.x + x).rem_euclid(period) as u32;
+            let y = (c.y + y).rem_euclid(period) as u32;
+            let mut k = x.wrapping_mul(0x9e3779b9) ^ y.wrapping_mul(0x85ebca6b) ^ salt;
+            k = (k ^ (k >> 16)).wrapping_mul(0x7feb352d);
+            k = (k ^ (k >> 15)).wrapping_mul(0x846ca68b);
+            ((k ^ (k >> 16)) >> 8) as f32 / 16_777_216.0
+        };
+        let a = sample(0, 0) * (1.0 - t.x) + sample(1, 0) * t.x;
+        let b = sample(0, 1) * (1.0 - t.x) + sample(1, 1) * t.x;
+        a * (1.0 - t.y) + b * t.y
+    }
+
+    let heights: Vec<_> = (0..SIDE * SIDE).map(|i| {
+        let p = (Vec2::new((i % SIDE) as f32, (i / SIDE) as f32) + 0.5) / SIDE as f32;
+        noise(p, 7, 17) * 0.18 + noise(p, 21, 33) * 0.37 + noise(p, 53, 81) * 0.45
+    }).collect();
+    let quantize = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let at = |x: usize, y: usize| heights[(y % SIDE) * SIDE + x % SIDE];
+    let pixels = (0..SIDE * SIDE).map(|i| {
+        let (x, y) = (i % SIDE, i / SIDE);
+        let sx = (at(x + 1, y) - at(x + SIDE - 1, y)) * 1.32;
+        let sy = (at(x, y + 1) - at(x, y + SIDE - 1)) * 1.32;
+        [quantize(0.5 + sx), quantize(0.5 + sy), quantize(heights[i]), 255]
+    }).collect();
+    repeat_relief_texture(SIDE, pixels)
+}
+
+fn repeat_relief_texture(width: usize, mut pixels: Vec<[u8; 4]>) -> Image {
+    use bevy::{
+        asset::RenderAssetUsages,
+        render::render_resource::{Extent3d, TextureDimension, TextureFormat},
+    };
+    let mut side = width;
     let mut offset = 0;
     while side > 1 {
         for y in (0..side).step_by(2) {
@@ -276,10 +344,10 @@ fn distant_crown_texture() -> Image {
         side /= 2;
     }
     let mut image = Image::new_uninit(
-        Extent3d { width: SIDE as u32, height: SIDE as u32, depth_or_array_layers: 1 },
+        Extent3d { width: width as u32, height: width as u32, depth_or_array_layers: 1 },
         TextureDimension::D2, TextureFormat::Rgba8Unorm, RenderAssetUsages::default(),
     );
-    image.texture_descriptor.mip_level_count = SIDE.ilog2() + 1;
+    image.texture_descriptor.mip_level_count = width.ilog2() + 1;
     image.data = Some(pixels.into_iter().flatten().collect());
     let mut sampler = ImageSamplerDescriptor::linear();
     sampler.address_mode_u = ImageAddressMode::Repeat;
@@ -298,6 +366,9 @@ fn setup(
 ) {
     let mut terrain_material = TerrainMaterial::load(&assets);
     terrain_material.distant_crowns = Some(images.add(distant_crown_texture()));
+    if std::env::var("IGOR_GROUND_COVER_HORIZON").as_deref() == Ok("1") {
+        terrain_material.ground_cover_relief = Some(images.add(grass_relief_texture()));
+    }
     let material = materials.add(terrain_material);
     let biome_materials = std::env::var_os("WORLD_TERRAIN_LEGACY_DETAIL").is_none();
     commands.insert_resource(SurfaceTextures::request(

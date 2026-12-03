@@ -1,6 +1,7 @@
 //! Bounded canopy atlas made from the same sites as the detailed forest.
 
 mod bake;
+pub(super) use bake::cube_ray;
 mod crowns;
 mod globe;
 

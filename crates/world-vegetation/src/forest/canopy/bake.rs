@@ -252,7 +252,7 @@ fn raster_face(face: usize, side: u32, pixels: &mut [u8], heights: &SurfaceHeigh
     }
 }
 
-fn cube_ray(face: usize, u: f64, v: f64) -> DVec3 {
+pub(in crate::forest) fn cube_ray(face: usize, u: f64, v: f64) -> DVec3 {
     match face {
         0 => DVec3::new(1.0, -v, -u),
         1 => DVec3::new(-1.0, -v, u),

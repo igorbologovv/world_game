@@ -120,6 +120,14 @@ pub(super) struct ForestModels {
 }
 
 impl ForestModels {
+    pub(super) fn branch_perches(&self, site: Site) -> impl Iterator<Item = DVec3> + '_ {
+        self.model(site.species, site.variant).into_iter().flat_map(move |model| {
+            self.gpu.branch_perches(model).map(move |contact| {
+                site.position + (site.rotation() * Vec3::from_array(contact.to_array()) * site.scale).as_dvec3()
+            })
+        })
+    }
+
     fn model(&self, species: Species, variant: usize) -> Option<Model> {
         if let Some(models) = &self.packed {
             return packed_models::model_index(species, variant).map(|id| models[id]);
@@ -224,6 +232,9 @@ fn tree_asset(root: &Path, species: Species, variant: usize) -> Option<PathBuf> 
 
 fn load_models(root: &Path) -> Result<ForestModels, String> {
     let mut gpu = Models::new(Species::ALL.into_iter().map(Species::variants).sum());
+    if super::birds::enabled() {
+        gpu.enable_branch_perches();
+    }
     let bark = rgba(textures::bark_texture());
     let mut families = std::array::from_fn(|_| Vec::new());
     for species in Species::ALL {
@@ -295,6 +306,9 @@ fn load_prebuilt_models(root: &Path) -> Result<ForestModels, String> {
         packed_models::PAGE_POINTS,
         packed_models::PAGE_BLOCKS,
     );
+    if super::birds::enabled() {
+        gpu.enable_branch_perches();
+    }
     let mut packed = Vec::with_capacity(packed_models::MODELS.len());
     for (id, (mesh, digest)) in packed_models::MODELS.iter().enumerate() {
         if let Some(scan) = packed_models::scan_for_mesh(mesh) {

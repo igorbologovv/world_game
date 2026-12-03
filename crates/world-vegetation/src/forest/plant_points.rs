@@ -10,7 +10,8 @@ use bevy::{
 };
 use igor_renderer::{PipelineKey,terrain::TerrainView,plant_gpu::{PlantRenderer,PlantGeometry,SourceVertex,PlantPatch}};
 use world_core::{planet::RADIUS,runtime::{Explorer,GridCell,OpaquePointRendering,ReferenceFrames,WorldCamera},SurfaceHeights};
-use super::{MeshBuilder,ground_cover::{self,GroundCover},fern::{self,FernWorld},insects};
+use super::{birds, MeshBuilder,ground_cover::{self,GroundCover},fern::{self,FernWorld},insects,
+ hybrid::ModelLoading,streaming::ForestStream};
 pub(super) fn enabled()->bool{std::env::var("IGOR_PLANT_POINTS").as_deref()==Ok("1")}
 pub(super) fn geometry(mesh:&MeshBuilder,spacing:f32,max_points:usize)->Arc<PlantGeometry>{
  let vertices:Vec<_>=mesh.positions.iter().enumerate().map(|(i,&position)|SourceVertex{
@@ -21,7 +22,7 @@ pub(super) fn geometry(mesh:&MeshBuilder,spacing:f32,max_points:usize)->Arc<Plan
 #[derive(Resource,Default)]
 struct Frame{camera:Option<Entity>,eye:DVec3,patches:Vec<PlantPatch>,sun:Vec3,time:f32,debug:bool}
 pub(super) fn install(app:&mut App){
- if !enabled()&&!insects::bees_enabled()&&!insects::dragonflies_enabled(){return;}
+ if !enabled()&&!insects::bees_enabled()&&!insects::dragonflies_enabled()&&!birds::enabled(){return;}
  if let Some(render)=app.get_sub_app_mut(RenderApp){
   render.init_resource::<Frame>().add_systems(ExtractSchedule,extract).add_systems(
    Core3d,draw.in_set(Core3dSystems::MainPass).after(main_opaque_pass_3d).after(OpaquePointRendering).before(main_transparent_pass_3d));
@@ -33,7 +34,8 @@ fn extract(mut frame:ResMut<Frame>,
  explorers:Extract<Query<(&GridCell,&Transform),With<Explorer>>>,
  frames:Extract<ReferenceFrames>,lights:Extract<Query<(&DirectionalLight,&GlobalTransform)>>,time:Extract<Res<Time>>,
  heights:Extract<Res<SurfaceHeights>>,mut butterflies:Local<Option<super::butterflies::Butterflies>>,
- mut fauna:Local<insects::Fauna>){
+ mut fauna:Local<insects::Fauna>,mut birds:Local<birds::Birds>,
+ forest:Extract<Res<ForestStream>>,models:Extract<Res<ModelLoading>>){
  frame.camera=None;frame.patches.clear();
  let Ok((entity,render_entity,cell,transform))=cameras.single() else{return;};
  let Some(grid)=frames.parent_frame(entity) else{return;};
@@ -47,8 +49,11 @@ fn extract(mut frame:ResMut<Frame>,
   }
  }
  let explorer=explorers.single().map_or(eye,|(cell,transform)|grid.grid_position_double(cell,transform));
- fauna.append(insects::View{eye,explorer,forward:(transform.rotation*Vec3::NEG_Z).as_dvec3(),
-  time:time.elapsed_secs_f64()},&heights,&cover,&mut frame.patches);
+ let view=insects::View{eye,explorer,forward:(transform.rotation*Vec3::NEG_Z).as_dvec3(),time:time.elapsed_secs_f64()};
+ if birds::enabled(){
+  birds.append(&view,&heights,&forest,&models,&mut frame.patches);
+ }
+ fauna.append(view,&heights,&cover,&mut frame.patches);
  frame.camera=Some(render_entity);frame.time=time.elapsed_secs();
  frame.debug=std::env::var("IGOR_PLANT_POINT_DEBUG").as_deref()==Ok("1");
  frame.sun=lights.iter().max_by(|(a,_),(b,_)|a.illuminance.total_cmp(&b.illuminance))

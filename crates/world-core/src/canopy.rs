@@ -45,3 +45,27 @@ pub struct ForestCanopy {
     /// Projections and handoff distances for the resident layers.
     pub layout: CanopyLayout,
 }
+
+/// Three regional ground-cover scales with room for an incoming and outgoing tile at each scale.
+pub const GROUND_COVER_LAYERS: usize = 6;
+
+/// Regional projections and the terrain material's blend parameters for low vegetation.
+#[derive(Clone, Copy, Default, ShaderType)]
+pub struct GroundCoverLayout {
+    /// Two tangent-plane layers per scale, ordered from finest to coarsest.
+    pub layers: [CanopyCascade; GROUND_COVER_LAYERS],
+    /// Point-to-ground fade distances in XY and planet atlas opacity in Z.
+    pub fade: Vec4,
+}
+
+/// Mipmapped premultiplied linear vegetation color and coverage. Regional tiles
+/// and their projections are published together by the vegetation plugin.
+#[derive(Resource)]
+pub struct GroundCoverAtlas {
+    /// Array of regional coverage tiles, with two slots per scale.
+    pub regional: Handle<Image>,
+    /// Planet-wide fallback in hardware cubemap orientation.
+    pub globe: Handle<Image>,
+    /// Projection, visibility and handoff for each resident tile.
+    pub layout: GroundCoverLayout,
+}

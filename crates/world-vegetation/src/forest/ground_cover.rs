@@ -1,6 +1,7 @@
 //! Bounded ground-cover streaming, with two batched LODs at shared plant roots.
 
 mod ecology;
+mod horizon;
 mod plant_assets;
 
 use std::{
@@ -169,6 +170,7 @@ pub(super) fn install(app: &mut App) {
             Update,
             (plant_assets::finish, stream).chain().after(WorldMovement),
         );
+    horizon::install(app);
 }
 
 fn build_material(mut commands: Commands, mut materials: ResMut<Assets<FoliageMaterial>>) {

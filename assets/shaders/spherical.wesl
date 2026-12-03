@@ -52,6 +52,94 @@ var<uniform> point_transition: vec4<f32>;
 var distant_crowns: texture_2d<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(20)
 var distant_crown_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(21)
+var ground_cover_atlas: texture_2d_array<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(22)
+var ground_cover_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(23)
+var ground_cover_globe: texture_cube<f32>;
+
+struct GroundCoverLayout {
+    layers: array<CanopyCascade, 6>,
+    fade: vec4<f32>,
+}
+@group(constants::MATERIAL_BIND_GROUP) @binding(24)
+var<uniform> ground_cover_layout: GroundCoverLayout;
+@group(constants::MATERIAL_BIND_GROUP) @binding(25)
+var ground_cover_relief: texture_2d<f32>;
+
+struct CoverSample {
+    value: vec4<f32>,
+    weight: f32,
+}
+
+fn ground_tile(index: i32, direction: vec3<f32>, footprint: f32) -> CoverSample {
+    let layer = ground_cover_layout.layers[index];
+    if layer.center.w <= 0.0 || footprint > layer.north.w * 3.5 {
+        return CoverSample(vec4<f32>(0.0), 0.0);
+    }
+    let cosine = dot(layer.center.xyz, direction);
+    if cosine <= 0.0 {
+        return CoverSample(vec4<f32>(0.0), 0.0);
+    }
+    let square = vec2<f32>(dot(layer.east.xyz, direction), dot(layer.north.xyz, direction))
+        / (cosine * layer.east.w);
+    let edge = 1.0 - smoothstep(0.63, 0.98, max(abs(square.x), abs(square.y)));
+    let footprint_weight = 1.0 - smoothstep(1.0, 3.5, footprint / layer.north.w);
+    let weight = layer.center.w * edge * footprint_weight;
+    if weight <= 0.0 {
+        return CoverSample(vec4<f32>(0.0), 0.0);
+    }
+    let lod = log2(max(footprint / layer.north.w, 1.0));
+    let value = textureSampleLevel(ground_cover_atlas, ground_cover_sampler, square * 0.5 + 0.5, index, lod);
+    return CoverSample(value * weight, weight);
+}
+
+fn ground_pair(index: i32, direction: vec3<f32>, footprint: f32) -> CoverSample {
+    let a = ground_tile(index, direction, footprint);
+    let b = ground_tile(index + 1, direction, footprint);
+    return CoverSample(a.value + b.value, a.weight + b.weight);
+}
+
+fn low_vegetation(direction: vec3<f32>, footprint: f32) -> vec4<f32> {
+    let fine = ground_pair(0, direction, footprint);
+    if fine.weight > 0.999 {
+        return fine.value;
+    }
+    let middle = ground_pair(2, direction, footprint);
+    var value = fine.value + middle.value * (1.0 - fine.weight);
+    var remaining = (1.0 - fine.weight) * (1.0 - middle.weight);
+    if remaining < 0.001 {
+        return value;
+    }
+    let broad = ground_pair(4, direction, footprint);
+    value += broad.value * remaining;
+    remaining *= 1.0 - broad.weight;
+    if remaining > 0.001 && ground_cover_layout.fade.z > 0.0 {
+        let axis = max(abs(direction.x), max(abs(direction.y), abs(direction.z)));
+        let meters = 2.0 * planet_radius * axis * axis / f32(textureDimensions(ground_cover_globe).x);
+        let lod = log2(max(footprint / meters, 1.0));
+        value += textureSampleLevel(ground_cover_globe, ground_cover_sampler, direction, lod)
+            * (remaining * ground_cover_layout.fade.z);
+    }
+    return value;
+}
+
+fn grass_relief(position: vec3<f32>, direction: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>) -> vec4<f32> {
+    let axis = abs(direction);
+    let use_x = axis.x > max(axis.y, axis.z);
+    let use_y = !use_x && axis.y >= axis.z;
+    let uv = select(select(position.xy, position.xz, use_y), position.zy, use_x);
+    let du = select(select(dx.xy, dx.xz, use_y), dx.zy, use_x);
+    let dv = select(select(dy.xy, dy.xz, use_y), dy.zy, use_x);
+    let tile = textureSampleGrad(ground_cover_relief, distant_crown_sampler, uv / 114.0, du / 114.0, dv / 114.0);
+    let gradient = tile.rg * 2.0 - 1.0;
+    let offset = select(select(vec3<f32>(gradient, 0.0), vec3<f32>(gradient.x, 0.0, gradient.y), use_y),
+        vec3<f32>(0.0, gradient.y, gradient.x), use_x);
+    let axes = select(select(axis.zyx, axis.yxz, use_y), axis.xyz, use_x);
+    let blend = smoothstep(0.0, 0.12, axes.x - max(axes.y, axes.z));
+    return vec4<f32>(offset * blend, 1.0 + (tile.b - 0.5) * 0.56 * blend);
+}
 
 // Sand, grass, dirt, rock, snow. Distances are in meters.
 const MATERIAL_PERIODS = array(96.0, 128.0, 112.0, 160.0, 96.0);
@@ -595,6 +683,32 @@ fn fragment(input: VertexOutput) -> FragmentOutput {
 
         surface = blend_surface(legacy, surface, biome_blend);
         occlusion = mix(legacy_occlusion, occlusion, biome_blend);
+    }
+
+    if ground_cover_layout.fade.y > 0.0 && forest_distance > ground_cover_layout.fade.x
+        && height > 1.1 && height < 3400.0 && slope < 0.81 {
+        let pixel = max(sqrt(pixel_dx * pixel_dy), footprint * 0.33);
+        let low = low_vegetation(direction, pixel);
+        let native_surface = select(1.0,
+            smoothstep(point_transition.x, point_transition.x * 1.35, forest_distance), point_transition.z > 0.5);
+        let transition = smoothstep(ground_cover_layout.fade.x, ground_cover_layout.fade.y, forest_distance)
+            * native_surface;
+        let exposed = smoothstep(1.1, 2.2, height) * (1.0 - smoothstep(0.50, 0.81, slope))
+            * (1.0 - smoothstep(3000.0, 3400.0, height)) * (1.0 - weights[4]);
+        let cover = low.a * transition * exposed;
+        if cover > 0.001 {
+            let relief_weight = 1.0 - smoothstep(0.7, 5.2, pixel);
+            var shade = 1.0;
+            if relief_weight > 0.0 {
+                let relief = grass_relief(position, direction, dx, dy);
+                shade = mix(1.0, relief.w, relief_weight);
+                surface.normal_offset -= relief.xyz * (cover * relief_weight * 0.22);
+            }
+            let foliage = low.rgb / max(low.a, 0.001) * vec3<f32>(0.96, 1.08, 0.83) * shade;
+            surface.color = mix(surface.color, foliage, cover);
+            surface.roughness = mix(surface.roughness, 0.87, cover);
+            occlusion *= 1.0 - 0.14 * cover;
+        }
     }
 
     var canopy = vec4<f32>(0.0);

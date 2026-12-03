@@ -32,6 +32,225 @@ use world_vegetation::ForestRenderStats;
 use super::*;
 
 #[test]
+#[ignore = "requires a Vulkan adapter and writes Colibri validation screenshots"]
+fn colibri_fauna_horizon_sweep() {
+    let active = |flag| std::env::var(flag).as_deref() == Ok("1");
+    let birds = active("IGOR_BIRDS");
+    let cover = active("IGOR_GROUND_COVER_HORIZON");
+    let inspect = active("IGOR_BIRD_INSPECT");
+    let variant = match (birds, cover, inspect) {
+        (_, _, true) => "inspect",
+        (false, false, _) => "baseline",
+        (true, false, _) if !active("IGOR_PLANT_POINTS") => "bird-pass",
+        (true, false, _) => "birds",
+        (false, true, _) => "cover",
+        (true, true, _) => "both",
+    };
+    let output = Path::new(WORKSPACE_ROOT)
+        .join("target/fauna-horizon")
+        .join(variant);
+    fs::create_dir_all(&output).unwrap();
+    let (mut app, target) = render_app_with_size(
+        if inspect { 1440 } else { 960 },
+        if inspect { 900 } else { 540 },
+    );
+    for mut node in app
+        .world_mut()
+        .query_filtered::<&mut Node, Without<ChildOf>>()
+        .iter_mut(app.world_mut())
+    {
+        node.display = Display::None;
+    }
+    let up = terrain_aligned_direction(PALM_COAST_REGION.spawn.direction);
+    let toward = terrain_aligned_direction(PALM_COAST_REGION.spawn.look_at);
+    let forward = (toward - up * toward.dot(up)).normalize();
+    let across = forward.cross(up);
+    let move_by = |a: f64, b: f64| (up + (forward * a + across * b) / RADIUS).normalize();
+    let mountain = DVec3::new(-0.3628517435, 0.8249897523, 0.4332788026).normalize();
+    set_camera(app.world_mut(), up, 2.2, 0.04);
+    move_explorer(app.world_mut(), up);
+    for _ in 0..110 {
+        render_frame(&mut app);
+    }
+    if inspect {
+        if active("IGOR_POINT_FOREST") {
+            wait_for_forest(&mut app);
+        }
+        capture(&mut app, &target, &output, "species");
+        return;
+    }
+    let first_cell = camera_cell(app.world_mut());
+    for (scene, frames) in [
+        ("ground", 54),
+        ("flight", 66),
+        ("mountain", 48),
+        ("origin", 72),
+    ] {
+        let camera_pose = |frame: usize| {
+            let t = frame as f64;
+            match scene {
+                "ground" => (move_by(t * 0.12, 0.0), 2.2, 0.04),
+                "flight" => (move_by(t * 1.65, 16.0), 43.0, 0.28),
+                "mountain" => (mountain, 430.0, 0.41),
+                _ => (move_by(85.0 + t * 7.5, 26.0 + t * 0.64), 74.0, 0.30),
+            }
+        };
+        let (direction, height, tilt) = camera_pose(0);
+        set_camera(app.world_mut(), direction, height, tilt);
+        move_explorer(app.world_mut(), direction);
+        for _ in 0..50 {
+            render_frame(&mut app);
+        }
+        let mut cpu = Vec::new();
+        let mut pacing = Vec::new();
+        let mut opaque = Vec::new();
+        let mut points = Vec::new();
+        let mut last_opaque = None;
+        let mut last_points = None;
+        for frame in 0..frames {
+            let (direction, height, tilt) = camera_pose(frame);
+            set_camera(app.world_mut(), direction, height, tilt);
+            move_explorer(app.world_mut(), direction);
+            let start = Instant::now();
+            app.update();
+            cpu.push(start.elapsed().as_secs_f64() * 1000.0);
+            app.sub_app(RenderApp)
+                .world()
+                .resource::<RenderDevice>()
+                .poll(PollType::wait_indefinitely())
+                .unwrap();
+            pacing.push(start.elapsed().as_secs_f64() * 1000.0);
+            let diagnostics = app.world().resource::<DiagnosticsStore>();
+            for (name, last, samples) in [
+                (
+                    "render/main_opaque_pass_3d/elapsed_gpu",
+                    &mut last_opaque,
+                    &mut opaque,
+                ),
+                (
+                    "render/igor_plant_material/elapsed_gpu",
+                    &mut last_points,
+                    &mut points,
+                ),
+            ] {
+                if let Some(sample) = diagnostics
+                    .get(&DiagnosticPath::new(name))
+                    .and_then(|d| d.measurement())
+                {
+                    if *last != Some(sample.time) {
+                        *last = Some(sample.time);
+                        samples.push(sample.value);
+                    }
+                }
+            }
+        }
+        assert!(
+            !opaque.is_empty(),
+            "opaque pass must provide GPU timestamps"
+        );
+        let percentiles = |mut samples: Vec<f64>| {
+            samples.sort_by(f64::total_cmp);
+            let at = |q| {
+                samples
+                    .get((samples.len() as f64 * q) as usize)
+                    .copied()
+                    .unwrap_or(0.0)
+            };
+            format!("{:.3},{:.3}", at(0.50), at(0.95))
+        };
+        println!(
+            "COLIBRI_SWEEP,{variant},{scene},{},{},{},{}",
+            percentiles(cpu),
+            percentiles(pacing),
+            percentiles(opaque),
+            percentiles(points)
+        );
+        capture(&mut app, &target, &output, scene);
+    }
+    assert_ne!(camera_cell(app.world_mut()), first_cell);
+    if cover {
+        let atlas = app
+            .world()
+            .resource::<world_core::canopy::GroundCoverAtlas>();
+        assert!(atlas.layout.fade.z > 0.0);
+        assert!(atlas.layout.layers.iter().any(|layer| layer.center.w > 0.0));
+        if !birds {
+            set_camera(app.world_mut(), up, 92.0, 0.24);
+            move_explorer(app.world_mut(), up);
+            for _ in 0..55 {
+                render_frame(&mut app);
+            }
+            measure_cover_shader(&mut app);
+        }
+    }
+}
+
+fn measure_cover_shader(app: &mut App) {
+    use world_core::canopy::GroundCoverAtlas;
+    let path = DiagnosticPath::const_new("render/main_opaque_pass_3d/elapsed_gpu");
+    let fade = app.world().resource::<GroundCoverAtlas>().layout.fade.y;
+    let mut samples = [Vec::new(), Vec::new()];
+    let mut last = None;
+    // Alternate on the same planet and warmed GPU, with identical plant placement.
+    for (i, enabled) in [false, true, true, false, true, false, false, true]
+        .into_iter()
+        .enumerate()
+    {
+        app.world_mut()
+            .resource_mut::<GroundCoverAtlas>()
+            .layout
+            .fade
+            .y = if enabled { fade } else { 0.0 };
+        for frame in 0..12 {
+            render_frame(app);
+            let diagnostics = app.world().resource::<DiagnosticsStore>();
+            if let Some(sample) = diagnostics.get(&path).and_then(|d| d.measurement()) {
+                if last != Some(sample.time) && frame >= 4 {
+                    samples[usize::from(enabled)].push(sample.value);
+                }
+                last = Some(sample.time);
+            }
+        }
+        if i == 0 {
+            assert!(!samples[0].is_empty());
+        }
+    }
+    let median = |times: &mut Vec<f64>| {
+        times.sort_by(f64::total_cmp);
+        times[times.len() / 2]
+    };
+    let [mut off, mut on] = samples;
+    println!(
+        "COLIBRI_COVER_PASS,opaque_gpu_off={:.3},opaque_gpu_on={:.3}",
+        median(&mut off),
+        median(&mut on)
+    );
+}
+
+fn camera_cell(world: &mut World) -> world_core::runtime::GridCell {
+    *world
+        .query_filtered::<&world_core::runtime::GridCell, With<WorldCamera>>()
+        .single(world)
+        .unwrap()
+}
+
+fn move_explorer(world: &mut World, direction: DVec3) {
+    let elevation = world
+        .resource::<SurfaceHeights>()
+        .sample(direction)
+        .unwrap();
+    let root = world.resource::<PlanetRoot>().entity();
+    let (cell, translation) = world
+        .get::<ReferenceFrame>(root)
+        .unwrap()
+        .translation_to_grid(direction * (RADIUS + elevation));
+    let mut explorers = world.query_filtered::<GridTransform, With<Explorer>>();
+    let mut explorer = explorers.single_mut(world).unwrap();
+    *explorer.cell = cell;
+    explorer.transform.translation = translation;
+}
+
+#[test]
 #[ignore = "requires a Vulkan adapter and Colibri insect inspection flags"]
 fn colibri_insect_inspection() {
     let enabled = |flag| std::env::var(flag).as_deref() == Ok("1");

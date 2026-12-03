@@ -166,6 +166,10 @@ impl Habitat {
     }
 
     fn suitability(self, species: Species, community: usize) -> f32 {
+        species.communities[community] * self.fitness(species)
+    }
+
+    fn fitness(self, species: Species) -> f32 {
         if self.grade > species.max_grade
             || self.elevation > species.max_elevation
             || (species.family == Coastal && self.coast < 0.10)
@@ -175,8 +179,7 @@ impl Habitat {
         let band = |value, [min, max]: [f32; 2], margin| {
             smoothstep(min - margin, min, value) * (1.0 - smoothstep(max, max + margin, value))
         };
-        species.communities[community]
-            * band(self.moisture, species.moisture, 0.20)
+        band(self.moisture, species.moisture, 0.20)
             * band(self.temperature, species.temperature, 0.13)
             * (1.0 - 0.65 * smoothstep(species.max_grade * 0.58, species.max_grade, self.grade))
     }
@@ -341,6 +344,135 @@ fn forest_field(p: DVec3, seed: u64) -> f64 {
     value
 }
 
+fn flowering(species: Species) -> bool {
+    species.family == Flower
+        || matches!(
+            species.name,
+            "sea_lavender"
+                | "beach_morning_glory"
+                | "sea_rocket"
+                | "beach_pea"
+                | "sea_thrift"
+                | "flowering_heather"
+        )
+}
+
+fn flower_field(up: DVec3, footprint: f64) -> f32 {
+    let p = up * RADIUS;
+    let regional = forest_field(p / 2100.0, 0x2515_abce) as f32;
+    let local = forest_field(p / 185.0, 0x921b_ec6a) as f32;
+    let weight = 1.0 - smoothstep(85.0, 350.0, footprint as f32);
+    let meadow = smoothstep(-0.15, 0.48, regional * 0.48 + local * weight * 0.67);
+    0.46 + meadow * 2.65
+}
+
+fn suitability(habitat: Habitat, species: Species, community: usize, blossoms: f32) -> f32 {
+    habitat.suitability(species, community) * if flowering(species) { blossoms } else { 1.0 }
+}
+
+const LEAF_COLORS: [[f32; 3]; 5] = [
+    [0.104, 0.180, 0.045],
+    [0.079, 0.181, 0.037],
+    [0.082, 0.154, 0.053],
+    [0.055, 0.153, 0.036],
+    [0.153, 0.183, 0.079],
+];
+
+fn cover_color(index: usize, bloom: f32) -> Vec3 {
+    let entry = SPECIES[index];
+    let leaf = Vec3::from_array(LEAF_COLORS[entry.family as usize]);
+    if !flowering(entry) {
+        return leaf;
+    }
+    let petals = match entry.name {
+        "scarlet_poppy" => [0.58, 0.072, 0.045],
+        "yellow_buttercup" => [0.64, 0.46, 0.039],
+        "oxeye_daisy" | "wild_carrot" => [0.71, 0.65, 0.53],
+        "pink_yarrow" | "sea_thrift" | "beach_morning_glory" => [0.50, 0.22, 0.34],
+        _ => [0.30, 0.18, 0.43],
+    };
+    leaf.lerp(Vec3::from_array(petals), bloom)
+}
+
+pub(super) fn expected(heights: &SurfaceHeights, up: DVec3, footprint: f64) -> Vec4 {
+    let Some(elevation) = heights.sample(up) else {
+        return Vec4::ZERO;
+    };
+    if !(1.38..3300.0).contains(&elevation)
+        || heights.open_water_at(up, elevation).is_some()
+        || heights.construction_clears(up)
+    {
+        return Vec4::ZERO;
+    }
+    let (east, north) = tangent_basis(up);
+    let baseline = footprint.clamp(3.0, 70.0);
+    let rise = |axis: DVec3| {
+        let a = (up + axis * baseline / RADIUS).normalize();
+        let b = (up - axis * baseline / RADIUS).normalize();
+        (heights.sample(a).unwrap_or(elevation) - heights.sample(b).unwrap_or(elevation))
+            / (2.0 * baseline)
+    };
+    let grade = rise(east).hypot(rise(north)) as f32;
+    if grade > 1.0 {
+        return Vec4::ZERO;
+    }
+    let habitat = habitat(
+        heights,
+        up,
+        elevation,
+        grade,
+        coastal_strength(heights, up, elevation),
+    );
+    let communities = habitat.communities();
+    let blossoms = flower_field(up, footprint);
+    let total = communities.iter().sum::<f32>();
+    let mut color = Vec3::ZERO;
+    let mut sum = 0.0;
+    for (i, species) in SPECIES.into_iter().enumerate() {
+        let affinity = communities
+            .iter()
+            .zip(species.communities)
+            .map(|(community, species)| community * species)
+            .sum::<f32>();
+        let weight =
+            affinity * habitat.fitness(species) * if flowering(species) { blossoms } else { 1.0 };
+        color += cover_color(i, 0.30) * weight;
+        sum += weight;
+    }
+    let mean = color / sum.max(0.001);
+    let plant = smoothstep(0.02, 0.58, sum / total.max(0.01));
+    let grass = (0.24 + 0.47 * habitat.moisture)
+        * smoothstep(0.09, 0.35, habitat.temperature)
+        * (1.0 - smoothstep(0.28, 0.79, grade))
+        * (1.0 - smoothstep(2680.0, 3300.0, habitat.elevation));
+    let cover = grass * (0.6 + 0.4 * plant);
+    Vec3::new(0.13, 0.18, 0.052)
+        .lerp(mean, plant * 0.88)
+        .extend(1.0)
+        * cover
+}
+
+pub(super) fn patch_summary(heights: &SurfaceHeights, key: Patch) -> Vec4 {
+    let up = key.direction(DVec2::splat(0.5));
+    let Some(elevation) = heights.sample(up) else {
+        return Vec4::ZERO;
+    };
+    let background = expected(heights, up, 12.0);
+    let sites = layout(key, heights, up * (RADIUS + elevation));
+    if sites.is_empty() {
+        return background;
+    }
+    let mean = sites
+        .iter()
+        .map(|site| cover_color(site.species, 0.48))
+        .sum::<Vec3>()
+        / sites.len() as f32;
+    let coverage = background.w * (0.76 + 0.39 * sites.len() as f32 / MAX_SITES as f32);
+    mean.lerp(background.truncate() / background.w.max(0.01), 0.30)
+        .extend(1.0)
+        * coverage
+}
+
 /// Rebuild the same clusters and part choices from the physical patch key.
 pub(super) fn layout(key: Patch, heights: &SurfaceHeights, origin: DVec3) -> Vec<Site> {
     let up = origin.normalize();
@@ -367,7 +499,12 @@ pub(super) fn layout(key: Patch, heights: &SurfaceHeights, origin: DVec3) -> Vec
         let Some(community) = weighted(&habitat.communities(), &mut rng) else {
             continue;
         };
-        let weights = SPECIES.map(|species| habitat.suitability(species, community));
+        let blossoms = if super::horizon::enabled() {
+            flower_field(center, 0.0)
+        } else {
+            1.0
+        };
+        let weights = SPECIES.map(|species| suitability(habitat, species, community, blossoms));
         let Some(primary) = weighted(&weights, &mut rng) else {
             continue;
         };
@@ -398,10 +535,10 @@ pub(super) fn layout(key: Patch, heights: &SurfaceHeights, origin: DVec3) -> Vec
                 elevation: elevation as f32,
                 ..habitat
             };
-            let species = if local.suitability(SPECIES[first], community) > 0.0 {
+            let species = if suitability(local, SPECIES[first], community, blossoms) > 0.0 {
                 first
             } else if let Some(index) = weighted(
-                &SPECIES.map(|species| local.suitability(species, community)),
+                &SPECIES.map(|species| suitability(local, species, community, blossoms)),
                 &mut rng,
             ) {
                 index
