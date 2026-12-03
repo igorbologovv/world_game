@@ -1,5 +1,5 @@
 use bevy::{math::DVec3, prelude::*};
-use world_core::{SurfaceHeights, coordinates::terrain_aligned_direction, planet::RADIUS};
+use world_core::{SurfaceHeights, coordinates::terrain_aligned_direction, planet::{ExplorerSpawn, RADIUS, WATER_SURFACE_ELEVATION}};
 use world_regions::PALM_COAST_REGION;
 use world_terrain::sun_direction_at;
 use world_vegetation::TreeClearance;
@@ -38,6 +38,97 @@ impl Coast {
             offshore,
             along: up.cross(offshore),
         }
+    }
+
+    /// Locate an actual shoreline near the bookmark rather than translating
+    /// the Palm Coast route blindly. All searches are local to the saved island.
+    pub(super) fn near_spawn(spawn: ExplorerSpawn, heights: &SurfaceHeights) -> Result<Self, String> {
+        let start = terrain_aligned_direction(spawn.direction);
+        let look = terrain_aligned_direction(spawn.look_at);
+        let tangent = (look - start * look.dot(start)).normalize_or_zero();
+        let tangent = if tangent.length_squared() > 0.5 {
+            tangent
+        } else {
+            start.any_orthonormal_vector()
+        };
+        let side = start.cross(tangent);
+        let ocean = |up: DVec3| -> Option<bool> {
+            let h = heights.sample(up)?;
+            Some(h < WATER_SURFACE_ELEVATION && heights.ocean_near_direction(up))
+        };
+        let starts_at_sea = ocean(start).ok_or("Missing terrain at saved spawn")?;
+        let mut best: Option<(f64, Coast)> = None;
+        // Search outward along multiple headings, then refine the first
+        // land/ocean transition. The maximum search distance is 8 km.
+        for bearing in 0..32 {
+            let a = f64::from(bearing) * std::f64::consts::TAU / 32.0;
+            let ray = tangent * a.cos() + side * a.sin();
+            let at = |d: f64| (start * RADIUS + ray * d).normalize();
+            let mut last = 0.0;
+            let mut distance = 25.0;
+            while distance <= 8_000.0 {
+                if let Some((score, _)) = best {
+                    if distance > score + 900.0 { break; }
+                }
+                let Some(wet) = ocean(at(distance)) else { break; };
+                if wet != starts_at_sea {
+                    let (mut lo, mut hi) = (last, distance);
+                    for _ in 0..10 {
+                        let mid = (lo + hi) * 0.5;
+                        if ocean(at(mid)) == Some(starts_at_sea) { lo = mid; }
+                        else { hi = mid; }
+                    }
+                    let shore = at((lo + hi) * 0.5);
+                    let sea = if starts_at_sea { -ray } else { ray };
+                    let sea = (sea - shore * sea.dot(shore)).normalize();
+                    let along = shore.cross(sea);
+                    // The shoreline may be curved or the ray oblique. Try
+                    // several locally rotated frames and small alongshore offsets.
+                    for turn in [-60.0_f64, -30.0, 0.0, 30.0, 60.0] {
+                        let (s, c) = turn.to_radians().sin_cos();
+                        let offshore = sea * c + along * s;
+                        let axis = shore.cross(offshore);
+                        for offset in [0.0_f64, -180.0, 180.0, -360.0, 360.0] {
+                            let up = (shore * RADIUS + axis * offset).normalize();
+                            let offshore = (offshore - up * up.dot(offshore)).normalize();
+                            let candidate = Self { up, offshore, along: up.cross(offshore) };
+                            let mut score = start.distance(up) * RADIUS + turn.abs() * 0.5;
+                            let mut valid = true;
+                            // Require the wave shot to face actual ocean and the
+                            // walking corridor to be dry and reasonably low.
+                            let wave = candidate.direction(219.0, 122.0);
+                            if ocean(wave) != Some(true) { continue; }
+                            for key in LOCAL {
+                                let dir = candidate.direction(key.x, key.z);
+                                let Some(h) = heights.sample(dir) else { valid = false; break; };
+                                if key.ground {
+                                    if h < WATER_SURFACE_ELEVATION + 0.35
+                                        || heights.open_water_at(dir, h).is_some()
+                                        || h > 32.0 {
+                                        valid = false;
+                                        break;
+                                    }
+                                    score += (h - 5.0).abs() * 2.0;
+                                } else if h + 1.5 > key.height {
+                                    valid = false;
+                                    break;
+                                }
+                            }
+                            if valid && best.is_none_or(|(old, _)| score < old) {
+                                best = Some((score, candidate));
+                            }
+                        }
+                    }
+                    break;
+                }
+                last = distance;
+                distance += if distance < 500.0 { 25.0 } else if distance < 1500.0 { 75.0 } else { 200.0 };
+            }
+        }
+        let (_, coast) = best.ok_or_else(|| "No suitable ocean/forest route within 8 km of the saved spawn".to_string())?;
+        info!("Cinematic using saved spawn: coastline {:.0} m from bookmark; direction {:?}",
+            start.distance(coast.up) * RADIUS, coast.up);
+        Ok(coast)
     }
 
     pub(super) fn direction(self, x: f64, z: f64) -> DVec3 {
@@ -129,7 +220,18 @@ impl Route {
                 .map(|n| n as f64 * HORIZON / 288.0)
                 .map(|time| (time, time + HORIZON / 288.0))
                 .find(|&(lo, hi)| altitude(lo) >= 0.0 && altitude(hi) <= 0.0)
-                .expect("Palm Coast has a daily sunset");
+                .unwrap_or_else(|| {
+                    // A bookmark outside the tropics may not reach the
+                    // requested solar elevation. Use the closest descending
+                    // sample instead of panicking during route construction.
+                    (0..288)
+                        .map(|n| n as f64 * HORIZON / 288.0)
+                        .map(|t| (t, t + HORIZON / 288.0))
+                        .filter(|&(a, b)| altitude(a) >= altitude(b))
+                        .min_by(|&(a, _), &(b, _)| altitude(a).abs().total_cmp(&altitude(b).abs()))
+                        .map(|(a, _)| (a, a))
+                        .unwrap_or((0.0, 0.0))
+                });
             for _ in 0..28 {
                 let mid = 0.5 * (lo + hi);
                 if altitude(mid) > 0.0 {

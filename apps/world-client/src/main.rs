@@ -159,7 +159,7 @@ fn install_world(app: &mut App, assets: WorldAssets, region: Region) {
         FrameStatsPlugin,
     ));
     if cinematic::enabled() {
-        cinematic::install(app);
+        cinematic::install(app, (region.id.0 == "saved").then_some(region.spawn));
     }
 }
 

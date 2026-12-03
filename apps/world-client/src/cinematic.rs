@@ -28,7 +28,7 @@ use bevy::{
 use world_core::{
     SurfaceHeights,
     canopy::ForestCanopy,
-    planet::RADIUS,
+    planet::{ExplorerSpawn, RADIUS},
     runtime::{
         Explorer, GameplayOverlay, GridCell, PlanetRoot, PresentationView, ReferenceFrame,
         WorldCamera, WorldMovement,
@@ -43,7 +43,7 @@ pub(crate) fn enabled() -> bool {
     std::env::var("IGOR_CINEMATIC").as_deref() == Ok("1")
 }
 
-pub(crate) fn install(app: &mut App) {
+pub(crate) fn install(app: &mut App, saved_spawn: Option<ExplorerSpawn>) {
     let fps = std::env::var("IGOR_CINEMATIC_FPS")
         .ok()
         .and_then(|value| value.parse::<u32>().ok())
@@ -56,6 +56,7 @@ pub(crate) fn install(app: &mut App) {
         }
     }
     install_director(app, fps, output);
+    app.world_mut().resource_mut::<Director>().saved_spawn = saved_spawn;
 }
 
 fn install_director(app: &mut App, fps: u32, output: Option<PathBuf>) {
@@ -146,6 +147,7 @@ struct ExplorerView {
 struct Director {
     coast: Coast,
     route: Route,
+    saved_spawn: Option<ExplorerSpawn>,
     prepared: bool,
     ground_ready: bool,
     survey: Option<Task<Result<Route, String>>>,
@@ -179,6 +181,7 @@ impl Director {
         Self {
             route: Route::preview(coast),
             coast,
+            saved_spawn: None,
             prepared: false,
             ground_ready: false,
             survey: None,
@@ -397,6 +400,26 @@ fn enter(world: &mut World, director: &mut Director) -> bool {
         return false;
     };
     let pose = (*mode, *cell, *transform, projection.clone(), target.clone());
+    // Resolve the authored bookmark before the director moves either camera or explorer.
+    if let Some(spawn) = director.saved_spawn {
+        let heights = world.resource::<SurfaceHeights>();
+        match Coast::near_spawn(spawn, heights) {
+            Ok(coast) => {
+                director.coast = coast;
+                director.route = Route::preview(coast);
+                director.saved_spawn = None;
+                director.prepared = false;
+                director.ground_ready = false;
+                director.route_error = None;
+                director.survey = None;
+            }
+            Err(error) => {
+                error!("Cinematic saved-spawn route: {error}. F10 retries; no Palm Coast fallback.");
+                director.enter_on_launch = false;
+                return false;
+            }
+        }
+    }
     let explorer = world
         .query_filtered::<(Entity, &Transform, Option<&GridCell>, &Visibility), With<Explorer>>()
         .single(world)
@@ -450,7 +473,7 @@ fn enter(world: &mut World, director: &mut Director) -> bool {
     director.enter_on_launch = false;
     director.queued = false;
     director.set_stage(Stage::WarmForest);
-    info!("Cinematic warming renderer and preloading the Palm Coast route");
+    info!("Cinematic warming renderer and preloading route at {:?}", director.coast.up);
     true
 }
 
