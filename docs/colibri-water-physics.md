@@ -26,3 +26,7 @@ The same IGOR_WATER_REAL=1 switch now selects 16 directional spectral components
 ## Visibility optimization
 
 Mode 4 builds a 32x32-pixel conservative maximum opaque-depth tile map and rejects bounded ring segments and breaker seeds only when all covered tiles are nearer than the bound. The host skips local simulation when the complete fine shelf footprint cannot contain water (unknown coverage stays enabled). Zero-amplitude spectral components skip trigonometry, and dry surface queries skip wave evaluation. Set IGOR_WATER_OCCLUSION=0 for comparison without the depth tile pass or host dry-domain check. Visible-wave and optical parameters unchanged. Runtime performance and GPU validation pending.
+
+## Shore swash and turbidity
+
+Mode 4 adds a separate moving shoreline foam source driven by the actual depth above the beach, local grade and sea activity. Its dense front breaks into a narrower cellular wake; persistent foam injection responds more strongly to onshore flow. No additional buffer or compute dispatch. `IGOR_WATER_TURBIDITY` sets the additional suspended-particle extinction coefficient (default 0.065 m^-1, clamped to 0..0.5); zero restores the previous clear-water optical coefficients. Extinction depends on actual refracted path length and depth, with the shallow swash retaining transparency. Wave geometry and visibility optimization are unchanged. This is a visual swash/optical approximation, not sediment transport or a resolved air-water interface. Runtime/GPU validation pending.

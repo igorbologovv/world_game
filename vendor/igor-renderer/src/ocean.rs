@@ -178,7 +178,14 @@ impl Params {
                 eye.dot(side).rem_euclid(4096.0) as f32,
             ],
             sun: direction_and_w(view.sun, water_mode as f32),
-            wind: direction_and_w(wind.as_vec3().to_array(), 0.0),
+            // Additional suspended-particle extinction in inverse meters.
+            // Reuse the unused fourth component; zero preserves old optics.
+            wind: direction_and_w(wind.as_vec3().to_array(), if water_mode == 4 {
+                std::env::var("IGOR_WATER_TURBIDITY").ok()
+                    .and_then(|value| value.parse::<f32>().ok())
+                    .filter(|value| value.is_finite())
+                    .unwrap_or(0.065).clamp(0.0, 0.5)
+            } else { 0.0 }),
             wave_side: direction_and_w(side.as_vec3().to_array(), angular_count as f32),
             shelf_origin,
             shelf_east,

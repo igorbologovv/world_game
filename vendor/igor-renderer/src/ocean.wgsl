@@ -822,6 +822,34 @@ fn foam_cells(uv: vec2<f32>) -> f32 {
     }
     return 1.0-smoothstep(0.045,0.23,sqrt(second)-sqrt(first));
 }
+// Swash is a distinct source: the moving wet/dry edge carries a compact
+// white front followed by broken lace. Use actual local water thickness,
+// not camera depth or a fixed coastline. The broad domain remains procedural;
+// the local history field supplies the longer-lived transported foam.
+fn swash_foam(at: vec3<f32>, bed: Bed, up: vec3<f32>) -> f32 {
+    let water_depth=elevation(at)-bed.height;
+    if water_depth<=0.0 || water_depth>0.85 || abs(bed.height)>1.8 || bed.ocean<0.025 || p.optics.y<0.18 {
+        return 0.0;
+    }
+    let footprint=length(at)*pixel_angle();
+    if footprint>0.8 { return 0.0; }
+    let uv=p.optics.zw+vec2<f32>(dot(at,p.wind.xyz),dot(at,p.wave_side.xyz));
+    let grade=length(bed.slope);
+    let beach=1.0-smoothstep(0.36,0.75,grade);
+    let wave_activity=smoothstep(0.18,0.85,p.optics.y);
+    // Meters of water above the sand. The foam rim recedes into
+    // a porous wake rather than coating the entire shallow sea.
+    let edge_width=mix(0.075,0.19,smoothstep(0.015,0.12,grade));
+    let broad=foam_noise(uv*0.87,8191u);
+    let fine=foam_noise(uv*3.1+vec2<f32>(broad*1.7),32767u);
+    let irregular=0.70+0.60*broad;
+    let rim=(1.0-smoothstep(edge_width*0.28,edge_width*irregular,water_depth))
+        *mix(0.78,1.0,fine);
+    let wake=(1.0-smoothstep(edge_width*0.7,0.65*irregular,water_depth))
+        *smoothstep(0.26,0.73,broad*0.6+fine*0.4)*0.46;
+    // Keep foam at grazing silhouettes filtered rather than flickering.
+    return clamp(max(rim,wake)*beach*wave_activity*(1.0-smoothstep(0.35,0.8,footprint)),0.0,1.0);
+}
 fn shade_physical(pixel: vec2<i32>, at: vec3<f32>, ray: vec3<f32>, up: vec3<f32>, normal: vec3<f32>, bed: Bed, foam: f32, z: f32, sheet: bool) -> vec3<f32> {
     let fresnel = water_fresnel(dot(normal,-ray));
     let reflected = reflect(ray,normal);
@@ -868,8 +896,13 @@ fn shade_physical(pixel: vec2<i32>, at: vec3<f32>, ray: vec3<f32>, up: vec3<f32>
             has_bottom = true;
         }
     }
-    let absorption = exp(-vec3<f32>(0.38,0.105,0.055)*max(path,0.0));
-    let scatter = vec3<f32>(0.018,0.108,0.115)*p.optics.x;
+    // Extinction grows with the actual light path, with an additional
+    // depth-dependent suspended-particle term. Leave a thin swash clear.
+    let turbidity = p.wind.w * smoothstep(0.35,5.0,vertical_depth);
+    let absorption = exp(-(vec3<f32>(0.38,0.105,0.055)
+        + vec3<f32>(0.75,1.0,1.12)*turbidity)*max(path,0.0));
+    let scatter = mix(vec3<f32>(0.018,0.108,0.115),
+        vec3<f32>(0.012,0.073,0.085),smoothstep(0.0,0.12,turbidity))*p.optics.x;
     let transmitted = select(scatter,bottom*absorption+scatter*(1.0-absorption),has_bottom);
     let reflected_height = clamp(dot(reflected,up),0.0,1.0);
     let sky_tint = mix(vec3<f32>(0.32,0.48,0.62),vec3<f32>(0.09,0.21,0.40),sqrt(reflected_height));
@@ -1539,11 +1572,17 @@ fn advect_foam(@builtin(global_invocation_id) id: vec3<u32>) {
     let crest=smoothstep(0.27,0.65,surface.height/max(depth,0.45))
         *smoothstep(0.23,0.85,surface.height)
         *(1.0-smoothstep(2.0,7.0,depth));
-    let wash=(1.0-smoothstep(0.05,0.55,surface.height-surface.bed.height))
-        *(1.0-smoothstep(0.25,1.1,abs(surface.bed.height)))
-        *smoothstep(0.35,1.7,length(velocity));
+    let clearance=max(surface.height-surface.bed.height,0.0);
+    let slope=surf_local(surface.bed.slope).xy;
+    let onshore=dot(velocity,slope)/max(length(slope),0.015);
+    let advancing=smoothstep(0.02,0.65,onshore);
+    let swash_activity=smoothstep(0.18,0.85,p.optics.y);
+    let wash=(1.0-smoothstep(0.04,0.45,clearance))
+        *(1.0-smoothstep(0.35,1.5,abs(surface.bed.height)))
+        *max(0.22,smoothstep(0.12,1.25,length(velocity)))
+        *mix(0.5,1.0,advancing)*swash_activity;
     let variation=0.45+0.55*foam_noise((p.optics.zw+vec2<f32>(dot(surf_world(pos),p.wind.xyz),dot(surf_world(pos),p.wave_side.xyz)))*1.3,8191u);
-    let injection=0.7*min(deposited,2.0)+variation*(crest*0.45+wash*0.65);
+    let injection=0.7*min(deposited,2.0)+variation*(crest*0.45+wash*1.15);
     let mass=clamp(old_mass*exp(-decay*dt)+injection*dt,0.0,2.5);
     atomicStore(&surf_buckets[addr],u32(round(mass*65535.0)));
 }
@@ -1783,6 +1822,11 @@ fn generate_ocean(
             if dot(normal, ray) > 0.0 { normal = -normal; }
             var foam = optical.foam;
             if p.sun.w > 2.5 { foam = max(foam, physical_foam(at)); }
+            if p.sun.w > 3.5 {
+                // Instant wet edge is visible even beyond the local history
+                // domain or immediately after a camera relocation.
+                foam = max(foam,swash_foam(at,resolved_bed,resolved_up));
+            }
             if p.sun.w > 3.5 {
                 color = shade_physical(pixel,at,ray,resolved_up,normal,resolved_bed,foam,z,false);
             } else {
