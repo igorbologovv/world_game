@@ -247,11 +247,12 @@ fn canopy_cascade_debug(direction: vec3<f32>, footprint: f32) -> vec3<f32> {
     return debug + remaining * canopy_layout.fade.w * vec3<f32>(0.78, 0.17, 0.87);
 }
 
-fn crown_shading(direction: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>, sun: vec3<f32>) -> vec4<f32> {
+struct CrownDetail { shading: vec4<f32>, weight: f32, }
+fn crown_shading(direction: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>, sun: vec3<f32>) -> CrownDetail {
     let layer = canopy_layout.cascades[0];
     let cosine = dot(layer.center.xyz, direction);
     if layer.center.w == 0.0 || cosine <= 0.0 {
-        return vec4<f32>(1.0);
+        return CrownDetail(vec4<f32>(1.0),0.0);
     }
     let square = vec2<f32>(dot(direction, layer.east.xyz), dot(direction, layer.north.xyz))
         / (layer.east.w * cosine);
@@ -265,7 +266,7 @@ fn crown_shading(direction: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>, sun: vec3<f
     let strength = (1.0 - smoothstep(0.61, 0.995, edge))
         * (1.0 - smoothstep(1.2, 4.6, footprint / meters_per_texel)) * layer.center.w;
     if strength <= 0.0 {
-        return vec4<f32>(1.0);
+        return CrownDetail(vec4<f32>(1.0),0.0);
     }
 
     let uv = square * 0.5 + 0.5;
@@ -281,7 +282,7 @@ fn crown_shading(direction: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>, sun: vec3<f
     let crown_amount = smoothstep(0.025, 0.76, crown.r);
     let gaps = mix(1.0, mix(0.26, 1.0, crown_amount), strength);
     if crown_amount <= 0.0 {
-        return vec4<f32>(vec3<f32>(1.0), gaps);
+        return CrownDetail(vec4<f32>(vec3<f32>(1.0), gaps),strength);
     }
 
     let sun_plane = vec2<f32>(dot(sun, layer.east.xyz), dot(sun, layer.north.xyz));
@@ -304,7 +305,66 @@ fn crown_shading(direction: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>, sun: vec3<f
     let warmth = attributes.z - 0.5;
     let color = vec3<f32>(1.0 + 0.31 * warmth, 1.0 + 0.09 * warmth, 1.0 - 0.37 * warmth);
     let grove = mix(vec3<f32>(1.0), color * shade, crown_amount);
-    return vec4<f32>(mix(vec3<f32>(1.0), grove, strength), gaps);
+    return CrownDetail(vec4<f32>(mix(vec3<f32>(1.0), grove, strength), gaps),strength);
+}
+
+// World-anchored broadleaf crown relief. Four candidates suffice:
+// jitter <= .17 and radius <= .77 in grid units.
+fn distant_crown_hash(cell: vec2<f32>) -> vec3<f32> {
+    var h=fract(vec3<f32>(cell.x,cell.y,cell.x)*vec3<f32>(0.1031,0.1030,0.0973));
+    h+=dot(h,h.yxz+33.33);
+    return fract((h.xxy+h.yzz)*h.zyx);
+}
+struct CrownProfile { gradient: vec2<f32>, tone: f32, }
+fn distant_crown_profile(uv: vec2<f32>) -> CrownProfile {
+    let cell=floor(uv);
+    let local=fract(uv);
+    var top=0.0;
+    var grad=vec2<f32>(0.0);
+    var tone=0.0;
+    for (var y=0u;y<2u;y++) {
+        for (var x=0u;x<2u;x++) {
+            let corner=vec2<f32>(f32(x),f32(y));
+            let h=distant_crown_hash(cell+corner);
+            let d=local-corner-(h.xy-0.5)*0.34;
+            let radius=mix(0.58,0.77,h.z);
+            let rr=dot(d,d)/(radius*radius);
+            let peak=mix(0.72,1.12,h.x)*max(1.0-rr,0.0);
+            if peak>top {
+                top=peak;
+                grad=-2.0*d*mix(0.72,1.12,h.x)/(radius*radius);
+                tone=h.y-0.5;
+            }
+        }
+    }
+    let shade=mix(0.46,1.32,smoothstep(0.02,0.84,top))+tone*0.18*min(top*3.0,1.0);
+    return CrownProfile(grad*0.26,shade);
+}
+struct DistantCanopy { gradient: vec3<f32>, shade: f32, }
+fn distant_canopy_band(projections: array<Projection,3>, period: f32, strength: f32) -> DistantCanopy {
+    if strength<=0.0 { return DistantCanopy(vec3<f32>(0.0),1.0); }
+    var gradient=vec3<f32>(0.0);
+    var shade=0.0;
+    var total=0.0;
+    for (var i=0u;i<3u;i++) {
+        let p=projections[i];
+        if p.weight<=0.015 { continue; }
+        let crown=distant_crown_profile(p.uv/period);
+        gradient+=(p.tangent*crown.gradient.x+p.bitangent*crown.gradient.y)*p.weight;
+        shade+=crown.tone*p.weight;
+        total+=p.weight;
+    }
+    return DistantCanopy(gradient*(strength/max(total,0.001)),mix(1.0,shade/max(total,0.001),strength));
+}
+fn distant_canopy_relief(direction: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>, footprint: f32, weight: f32) -> DistantCanopy {
+    if weight<=0.001 || footprint>=72.0 { return DistantCanopy(vec3<f32>(0.0),1.0); }
+    // Planet-space coordinates, independent of floating origin and terrain LOD.
+    let axes=triplanar_projections(direction*planet_radius,dx,dy,direction);
+    let fine_weight=1.0-smoothstep(3.0,10.0,footprint);
+    let group_weight=smoothstep(3.0,10.0,footprint)*(1.0-smoothstep(24.0,72.0,footprint));
+    let fine=distant_canopy_band(axes,14.0,weight*fine_weight);
+    let groups=distant_canopy_band(axes,58.0,weight*group_weight);
+    return DistantCanopy(fine.gradient+groups.gradient*0.55,fine.shade*groups.shade);
 }
 
 fn grove_shading(point: vec3<f32>, footprint: f32, sun: vec3<f32>) -> vec3<f32> {
@@ -571,7 +631,9 @@ fn fragment(input: VertexOutput) -> FragmentOutput {
         let toward_eye = (view.world_position.xyz - input.world_position.xyz) / max(forest_distance, 1.0);
         // Near-vertical views reveal clearings. Oblique rays cross more crowns.
         grazing = 1.0 - saturate(abs(dot(direction, toward_eye)));
-        let crown_depth = mix(2.0, 12.0, grazing * grazing);
+        let distant=smoothstep(canopy_layout.fade.y,canopy_layout.fade.y+2200.0,forest_distance);
+        let dense_stand=smoothstep(0.12,0.55,canopy.a);
+        let crown_depth=mix(2.0,12.0,grazing*grazing)*(1.0+0.45*distant*dense_stand);
         let crown_influence = 1.0 - pow(1.0 - canopy.a, crown_depth);
         canopy_coverage = soil * exposed_land * crown_influence;
     }
@@ -602,7 +664,10 @@ fn fragment(input: VertexOutput) -> FragmentOutput {
             sun = lights.directional_lights[0].direction_to_light;
         }
         let groves = grove_shading(direction * planet_radius, footprint, sun);
-        let crowns = crown_shading(direction, dx, dy, sun);
+        let crown_detail_sample=crown_shading(direction,dx,dy,sun);
+        let crowns=crown_detail_sample.shading;
+        let crown_footprint=max(sqrt(pixel_dx*pixel_dy),max(pixel_dx,pixel_dy)/4.0);
+        let relief=distant_canopy_relief(direction,dx,dy,crown_footprint,(1.0-crown_detail_sample.weight)*smoothstep(0.0,0.22,canopy.a));
         let stand_cover = canopy_coverage * mix(crowns.a, 1.0, grazing);
         // Geometry has first claim on the pixel. Apply the canopy's share
         // to the remaining terrain so ground does not leak through both fades.
@@ -610,8 +675,12 @@ fn fragment(input: VertexOutput) -> FragmentOutput {
         let cover = handoff * stand_cover / max(1.0 - geometry_cover, 0.001);
         // The coarse normal represents many crown faces. Retain their mean
         // self-shadowing at every resolution, including the orbital cubemap.
-        let forest_color = canopy_color * groves * crowns.rgb * 0.24;
-        let forest_normal = normalize(mix(direction, surface_normal, 0.5));
+        let forest_color=canopy_color*groves*crowns.rgb*relief.shade*0.24;
+        let mean_normal=normalize(mix(direction,surface_normal,0.5));
+        let tangent_relief=relief.gradient-mean_normal*dot(mean_normal,relief.gradient);
+        let forest_normal=normalize(mean_normal-tangent_relief);
+        occlusion=mix(occlusion,occlusion*clamp(relief.shade+0.26,0.50,1.0),cover);
+        pbr_input.diffuse_occlusion=vec3<f32>(occlusion);
         pbr_input.material.base_color = vec4<f32>(mix(base_color.rgb, forest_color, cover), 1.0);
         pbr_input.material.perceptual_roughness = mix(surface.roughness, 0.85, cover);
         pbr_input.material.reflectance = mix(pbr_input.material.reflectance, vec3<f32>(0.16), cover);
