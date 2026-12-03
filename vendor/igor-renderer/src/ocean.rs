@@ -284,7 +284,7 @@ fn storage(read_only: bool) -> wgpu::BindingType {
 
 const SURF_COUNT: u32 = 4096;
 // 32 x 32 x 12 one-meter buckets, 16 particle indices per bucket.
-const SURF_GRID_WORDS: u64 = 32 * 32 * 12 * 17 + 64 * 64;
+const SURF_GRID_WORDS: u64 = 32 * 32 * 12 * 17 + 64 * 64 + SURF_COUNT as u64; // density scratch
 const SURF_RECORD_BYTES: u64 = 32;
 
 struct SurfSimulation {
@@ -353,6 +353,7 @@ struct Compute {
     spray: wgpu::ComputePipeline,
     breaker: wgpu::ComputePipeline,
     surf_bin: wgpu::ComputePipeline,
+    surf_density: wgpu::ComputePipeline,
     surf_step: wgpu::ComputePipeline,
     surf_project: wgpu::ComputePipeline,
     surf_blend: wgpu::ComputePipeline,
@@ -362,7 +363,13 @@ struct Compute {
 fn ocean_sample_bytes(size: [u32; 2], planes: u64) -> u64 {
     let pixels = u64::from(size[0]) * u64::from(size[1]);
     let reduced = u64::from(size[0].div_ceil(4)) * u64::from(size[1].div_ceil(4));
-    let words = if planes == 3 { (3 * pixels).max(2 * pixels + 4 * reduced) } else { 2 * pixels };
+    // Mode 4 keeps the full-resolution lip plane separate from the four
+    // quarter-resolution surf accumulators, including odd viewport sizes.
+    let words = match planes {
+        4 => 3 * pixels + 4 * reduced,
+        3 => (3 * pixels).max(2 * pixels + 4 * reduced),
+        _ => 2 * pixels,
+    };
     words * 4
 }
 
@@ -501,6 +508,7 @@ impl OceanRenderer {
         let spray = make("generate_surf_spray");
         let breaker = make("generate_breaker_lip");
         let surf_bin = make("bin_surf_particles");
+        let surf_density = make("density_surf_particles");
         let surf_step = make("step_surf_particles");
         let surf_project = make("project_surf_particles");
         let surf_blend = make("blend_surf_particles");
@@ -511,6 +519,7 @@ impl OceanRenderer {
             spray,
             breaker,
             surf_bin,
+            surf_density,
             surf_step,
             surf_project,
             surf_blend,
@@ -599,9 +608,10 @@ impl OceanRenderer {
         let size = view.size;
         let coverage_v1 = std::env::var("IGOR_WATER_V1").as_deref() != Ok("0");
         let breaker_v2 = coverage_v1 && std::env::var("IGOR_WATER_V2").as_deref() == Ok("1");
-        let physics_v3 = coverage_v1 && std::env::var("IGOR_WATER_PHYSICS").as_deref() == Ok("1");
-        let water_mode = if physics_v3 { 3 } else if breaker_v2 { 2 } else if coverage_v1 { 1 } else { 0 };
-        let planes = if breaker_v2 || physics_v3 { 3 } else { 2 };
+        let real_v4 = coverage_v1 && std::env::var("IGOR_WATER_REAL").as_deref() == Ok("1");
+        let physics_v3 = real_v4 || (coverage_v1 && std::env::var("IGOR_WATER_PHYSICS").as_deref() == Ok("1"));
+        let water_mode = if real_v4 { 4 } else if physics_v3 { 3 } else if breaker_v2 { 2 } else if coverage_v1 { 1 } else { 0 };
+        let planes = if real_v4 { 4 } else if breaker_v2 || physics_v3 { 3 } else { 2 };
         let limits = device.limits();
         if ocean_sample_bytes(size, planes)
             > u64::from(limits.max_storage_buffer_binding_size)
@@ -707,6 +717,10 @@ impl OceanRenderer {
             if simulate {
                 pass.set_pipeline(&compute.surf_bin);
                 pass.dispatch_workgroups(SURF_COUNT.div_ceil(64), 1, 1);
+                if real_v4 {
+                    pass.set_pipeline(&compute.surf_density);
+                    pass.dispatch_workgroups(SURF_COUNT.div_ceil(64), 1, 1);
+                }
                 pass.set_pipeline(&compute.surf_step);
                 pass.dispatch_workgroups(SURF_COUNT.div_ceil(64), 1, 1);
                 pass.set_pipeline(&compute.surf_project);
@@ -719,6 +733,12 @@ impl OceanRenderer {
             } else if !coverage_v1 {
                 pass.set_pipeline(&compute.spray);
                 pass.dispatch_workgroups(64, 1, 48);
+            }
+            // Keep the continuous overturning sheet even outside the local
+            // particle domain; mode 4 has an independent screen depth plane.
+            if real_v4 {
+                pass.set_pipeline(&compute.breaker);
+                pass.dispatch_workgroups(1024, 8, 1);
             }
             pass.set_pipeline(&compute.surface);
             pass.dispatch_workgroups(size[0].div_ceil(TILE), size[1].div_ceil(TILE), 1);

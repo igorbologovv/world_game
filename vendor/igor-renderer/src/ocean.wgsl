@@ -645,6 +645,129 @@ fn shade(pixel: vec2<i32>, relative: vec3<f32>, ray: vec3<f32>, up: vec3<f32>, n
     return mix(clean, white, foam * 0.93);
 }
 
+// Exact unpolarized dielectric Fresnel for air -> water. The screen-space
+// ray still sees only opaque geometry already present in the view.
+fn water_fresnel(cos_i: f32) -> f32 {
+    let ci = clamp(cos_i, 0.0, 1.0);
+    let ct = sqrt(max(1.0 - (1.0 - ci*ci)/(1.333*1.333), 0.0));
+    let rs = (ci - 1.333*ct) / max(ci + 1.333*ct, 0.0001);
+    let rp = (1.333*ci - ct) / max(1.333*ci + ct, 0.0001);
+    return 0.5 * (rs*rs + rp*rp);
+}
+
+struct RefractionHit {
+    color: vec3<f32>,
+    path: f32,
+    valid: bool,
+}
+fn trace_water_refraction(at: vec3<f32>, direction: vec3<f32>, z: f32, limit: f32) -> RefractionHit {
+    let invalid = RefractionHit(vec3<f32>(0.0),limit,false);
+    let offset = vec2<i32>(p.viewport.zw);
+    var low = 0.0;
+    // Quadratically spaced steps concentrate work near the interface.
+    for (var i = 1u; i <= 8u; i++) {
+        let f = f32(i)/8.0;
+        var high = limit*f*f;
+        let pos = at + direction*high;
+        let depth = dot(pos,p.forward.xyz);
+        if depth <= p.forward.w { return invalid; }
+        let uv = project(pos,depth);
+        if !in_view(uv) { return invalid; }
+        var target = vec2<i32>(uv)+offset;
+        let opaque = scene_z(target);
+        // Reject foreground geometry on the air side of the water.
+        if opaque > z + 0.025 && depth >= opaque {
+            for (var j = 0u; j < 3u; j++) {
+                let mid = 0.5*(low+high);
+                let probe = at + direction*mid;
+                let probe_z = dot(probe,p.forward.xyz);
+                let probe_uv = project(probe,probe_z);
+                if !in_view(probe_uv) { break; }
+                let q = vec2<i32>(probe_uv)+offset;
+                let scene = scene_z(q);
+                if scene > z + 0.025 && probe_z >= scene {
+                    high = mid;
+                    target = q;
+                } else { low = mid; }
+            }
+            return RefractionHit(textureLoad(scene_color,target,0).rgb,high,true);
+        }
+        low = high;
+    }
+    return invalid;
+}
+fn shade_physical(pixel: vec2<i32>, at: vec3<f32>, ray: vec3<f32>, up: vec3<f32>, normal: vec3<f32>, bed: Bed, foam: f32, z: f32, sheet: bool) -> vec3<f32> {
+    let fresnel = water_fresnel(dot(normal,-ray));
+    let reflected = reflect(ray,normal);
+    let refracted = refract(ray,normal,1.0/1.333);
+    let vertical_depth = max(elevation(at)-bed.height,0.0);
+    let geometric_path = min(vertical_depth/max(-dot(refracted,up),0.08),45.0);
+    // The projected sheet has no second reconstructed interface yet.
+    // Approximate its finite thickness, not the entire seabed depth.
+    let path_limit = select(geometric_path,clamp(0.18/max(abs(dot(normal,refracted)),0.2),0.18,0.9),sheet);
+    let offset = vec2<i32>(p.viewport.zw);
+    let source_pixel = pixel+offset;
+    let original_depth = scene_z(source_pixel);
+    var path = path_limit;
+    var bottom = vec3<f32>(0.0);
+    var has_bottom = false;
+    if !sheet && geometric_path < 18.0 && length(at)*pixel_angle() < 0.25 {
+        let hit = trace_water_refraction(at,refracted,z,min(geometric_path*1.35+0.15,20.0));
+        if hit.valid {
+            bottom = hit.color;
+            path = hit.path;
+            has_bottom = true;
+        }
+    }
+    if sheet {
+        // Single-interface screen-space displacement for the falling sheet.
+        let probe = at + refracted*path;
+        let probe_z = dot(probe,p.forward.xyz);
+        if probe_z > p.forward.w {
+            let uv = project(probe,probe_z);
+            if in_view(uv) {
+                let q = vec2<i32>(uv)+offset;
+                if scene_z(q) > z+0.025 {
+                    bottom = textureLoad(scene_color,q,0).rgb;
+                    has_bottom = true;
+                }
+            }
+        }
+    }
+    if !has_bottom && original_depth > z+0.025 && original_depth < 1e5 {
+        let direct_path = (original_depth-z)/max(dot(ray,p.forward.xyz),0.15);
+        if sheet || direct_path <= geometric_path*1.8+0.5 {
+            bottom = textureLoad(scene_color,source_pixel,0).rgb;
+            if !sheet { path = min(path,direct_path); }
+            has_bottom = true;
+        }
+    }
+    let absorption = exp(-vec3<f32>(0.38,0.105,0.055)*max(path,0.0));
+    let scatter = vec3<f32>(0.018,0.108,0.115)*p.optics.x;
+    let transmitted = select(scatter,bottom*absorption+scatter*(1.0-absorption),has_bottom);
+    let reflection = reflect_sky(reflected,up)*p.optics.x;
+    let sun_visible = smoothstep(-0.035,0.09,dot(up,p.sun.xyz));
+    let ndl = max(dot(normal,p.sun.xyz),0.0);
+    let half_vector = unit(p.sun.xyz-ray,normal);
+    let roughness = mix(0.07,0.30,foam);
+    let a2 = roughness*roughness;
+    let ndh = max(dot(normal,half_vector),0.0);
+    let ggx = a2/(3.14159265*pow(1.0+(a2-1.0)*ndh*ndh,2.0));
+    let glint = min(3.0,ggx*(0.05+0.20*fresnel)*ndl)*sun_visible*p.optics.x;
+    let clear = mix(transmitted,reflection,fresnel)+vec3<f32>(1.0,0.85,0.67)*glint;
+    // Foam scatters light as a finite optical layer. Dense areas remain
+    // opaque; thin edges retain water color. Add world-anchored breakup.
+    let uv = p.optics.zw + vec2<f32>(dot(at,p.wind.xyz),dot(at,p.wave_side.xyz));
+    var pores = 0.55;
+    if foam > 0.02 && length(at)*pixel_angle() < 0.10 {
+        pores = foam_noise(uv*7.0,32767u);
+    }
+    let bubble_mass = foam * mix(0.65,1.25,pores);
+    let coverage = 1.0-exp(-3.8*bubble_mass);
+    let white = vec3<f32>(0.82,0.88,0.86)*(0.58+0.42*ndl*sun_visible)*p.optics.x;
+    return mix(clear,white,coverage);
+}
+
 // Dense, coherent breaking lip: samples span a traveling carrier crest
 // and its ballistic sheet, rather than unrelated airborne white particles.
 // Each age row is born at the historical crest position. The sheet's
@@ -785,6 +908,12 @@ fn crest_derivatives(base: vec3<f32>, direction: vec3<f32>, bed: Bed) -> vec2<f3
     return result;
 }
 
+fn breaker_plane() -> u32 {
+    let pixels = p.viewport.x * p.viewport.y;
+    let reduced = (p.viewport.xy + 3u) / 4u;
+    return 2u * pixels + select(0u, 4u * reduced.x * reduced.y, p.sun.w > 3.5);
+}
+
 fn breaker_span(i: u32) -> f32 {
     // Denser samples close to the camera. The distribution is not the
     // old airborne lattice of historical white spray rows.
@@ -852,8 +981,14 @@ fn generate_breaker_lip(
     let radius = breaker_anchor.radius;
     // Parametric overturning sheet. Forward coordinate increases and then
     // decreases as the lip curls down; this is not a single-valued height map.
-    let forward = radius * (1.5 * sin(theta * 0.5) + 0.9 * sin(theta));
-    let lift = radius * (sin(theta * 0.75) - 0.45 * (1.0 - cos(theta)));
+    var forward = radius * (1.5 * sin(theta * 0.5) + 0.9 * sin(theta));
+    var lift = radius * (sin(theta * 0.75) - 0.45 * (1.0 - cos(theta)));
+    if p.sun.w > 3.5 {
+        // A detached lip follows a forward/downward arch, leaving a hollow
+        // barrel beneath. A parametric visual closure, not a pressure solve.
+        forward = radius * (0.50 * theta + 1.15 * sin(theta));
+        lift = radius * (0.64 * sin(theta) + 0.70 * (cos(theta) - 1.0));
+    }
     let at = breaker_anchor.position + breaker_anchor.travel * forward
         + breaker_anchor.outward * lift;
     let z = dot(at, p.forward.xyz);
@@ -888,7 +1023,7 @@ fn generate_breaker_lip(
             if any(q < vec2<i32>(0)) || any(q >= vec2<i32>(p.viewport.xy)) { continue; }
             let delta = vec2<f32>(q) + 0.5 - projected;
             if dot(delta, delta) > support * support { continue; }
-            let index = 2u * p.viewport.x * p.viewport.y + u32(q.x) + u32(q.y) * p.viewport.x;
+            let index = breaker_plane() + u32(q.x) + u32(q.y) * p.viewport.x;
             atomicMax(&surface_samples[index], packed);
         }
     }
@@ -896,7 +1031,7 @@ fn generate_breaker_lip(
 
 fn breaker_sample(pixel: vec2<i32>) -> u32 {
     if any(pixel < vec2<i32>(0)) || any(pixel >= vec2<i32>(p.viewport.xy)) { return 0u; }
-    return atomicLoad(&surface_samples[2u * p.viewport.x * p.viewport.y + u32(pixel.x) + u32(pixel.y) * p.viewport.x]);
+    return atomicLoad(&surface_samples[breaker_plane() + u32(pixel.x) + u32(pixel.y) * p.viewport.x]);
 }
 
 fn breaker_normal(pixel: vec2<i32>, at: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
@@ -950,6 +1085,52 @@ fn bin_surf_particles(@builtin(global_invocation_id) id: vec3<u32>) {
     if slot < SURF_BUCKET_CAP {
         atomicStore(&surf_buckets[bucket + 1u + slot], id.x);
     }
+}
+
+// Compact weakly-compressible SPH for the emitted liquid parcels. The
+// underlying ocean still supplies an analytic, open boundary. h=1 m,
+// nominal parcel spacing=0.5 m, mass=125 kg, rho0=1000 kg/m^3.
+const SURF_H: f32 = 1.0;
+const SURF_MASS: f32 = 125.0;
+const SURF_RHO0: f32 = 1000.0;
+const SURF_DENSITY_OFFSET: u32 = 32u * 32u * 12u * 17u + 64u * 64u;
+fn surf_kernel(r2: f32) -> f32 {
+    let q = max(1.0 - r2 / (SURF_H * SURF_H), 0.0);
+    return 1.5666815 * q * q * q;
+}
+fn surf_density_at(i: u32) -> f32 {
+    return max(bitcast<f32>(atomicLoad(&surf_buckets[SURF_DENSITY_OFFSET + i])), 0.25 * SURF_RHO0);
+}
+fn surf_pressure(rho: f32) -> f32 {
+    // Linear weakly compressible EOS, no attractive tensile instability.
+    return 64.0 * max(rho - SURF_RHO0, 0.0);
+}
+@compute @workgroup_size(64)
+fn density_surf_particles(@builtin(global_invocation_id) id: vec3<u32>) {
+    if id.x >= SURF_COUNT { return; }
+    let item = surf_particles[surf_source() + id.x];
+    if item.position.w <= 0.0 || item.velocity.w >= 0.75 { return; }
+    let cell = surf_cell(item.position.xyz);
+    if !surf_inside(cell) { return; }
+    var rho = 0.0;
+    for (var z = -1; z <= 1; z++) {
+        for (var y = -1; y <= 1; y++) {
+            for (var x = -1; x <= 1; x++) {
+                let c = cell + vec3<i32>(x,y,z);
+                if !surf_inside(c) { continue; }
+                let bucket = surf_bucket(c);
+                let count = min(atomicLoad(&surf_buckets[bucket]), SURF_BUCKET_CAP);
+                for (var j = 0u; j < count; j++) {
+                    let neighbor = atomicLoad(&surf_buckets[bucket + 1u + j]);
+                    let other = surf_particles[surf_source() + neighbor];
+                    if other.velocity.w >= 0.75 { continue; }
+                    let delta = item.position.xyz - other.position.xyz;
+                    rho += SURF_MASS * surf_kernel(dot(delta,delta));
+                }
+            }
+        }
+    }
+    atomicStore(&surf_buckets[SURF_DENSITY_OFFSET + id.x], bitcast<u32>(max(rho, SURF_MASS * surf_kernel(0.0))));
 }
 
 // Read the same wave field used by the base ocean. Local particle positions
@@ -1023,6 +1204,13 @@ fn step_surf_particles(@builtin(global_invocation_id) id: vec3<u32>) {
     var foam = old.velocity.w;
     var life = old.position.w - dt;
     var acceleration = vec3<f32>(0.0, 0.0, -9.81);
+    let density_mode = p.sun.w > 3.5;
+    var rho = SURF_RHO0;
+    if density_mode && foam < 0.75 { rho = surf_density_at(id.x); }
+    let pressure = surf_pressure(rho);
+    var flow = vec3<f32>(0.0);
+    var flow_weight = 0.0;
+    var curl = vec3<f32>(0.0);
     let cell = surf_cell(pos);
     if !surf_inside(cell) {
         surf_particles[dst + id.x] = SURF_EMPTY;
@@ -1043,7 +1231,26 @@ fn step_surf_particles(@builtin(global_invocation_id) id: vec3<u32>) {
                     let other = surf_particles[src + neighbor];
                     let delta = pos - other.position.xyz;
                     let dist = length(delta);
-                    if dist > 0.001 && dist < 0.75 {
+                    if density_mode {
+                        if dist <= 0.001 || dist >= SURF_H { continue; }
+                        let weight = 1.0 - dist / SURF_H;
+                        flow += other.velocity.xyz * weight * weight;
+                        flow_weight += weight * weight;
+                        if foam < 0.75 && other.velocity.w < 0.75 {
+                            let other_rho = surf_density_at(neighbor);
+                            let other_p = surf_pressure(other_rho);
+                            // Symmetric pressure force (spiky gradient) and
+                            // dissipative viscosity. Curl estimates resolved shear.
+                            let grad = -14.323945 * weight * weight * delta / dist;
+                            acceleration -= SURF_MASS * (pressure/(rho*rho) + other_p/(other_rho*other_rho)) * grad;
+                            acceleration += 0.12 * SURF_MASS / other_rho * 14.323945 * weight * (other.velocity.xyz - vel);
+                            curl += SURF_MASS / other_rho * cross(other.velocity.xyz - vel, grad);
+                            // Sparse free-surface parcels have no bulk pressure.
+                            // A small short-range contact force keeps the
+                            // coarse open-boundary parcels from collapsing.
+                            acceleration += delta / dist * (9.0 * weight * weight);
+                        }
+                    } else if dist > 0.001 && dist < 0.75 {
                         let weight = 1.0 - dist / 0.75;
                         acceleration += delta / dist * (55.0 * weight * weight)
                             + (other.velocity.xyz - vel) * (2.0 * weight);
@@ -1055,7 +1262,11 @@ fn step_surf_particles(@builtin(global_invocation_id) id: vec3<u32>) {
     let surface = surf_surface(pos);
     // Foam that has landed is carried by the local orbital flow and decays.
     if foam >= 0.75 && pos.z <= surface.height + 0.12 {
-        vel = mix(vel, surface.velocity, clamp(dt * 5.0, 0.0, 1.0));
+        var drift = surface.velocity;
+        if density_mode && flow_weight > 0.01 {
+            drift = mix(drift, flow / flow_weight, 0.42);
+        }
+        vel = mix(vel, drift, clamp(dt * 5.0, 0.0, 1.0));
         vel.z = 0.0;
         pos += vel * dt;
         let next_surface = surf_surface(pos);
@@ -1085,7 +1296,8 @@ fn step_surf_particles(@builtin(global_invocation_id) id: vec3<u32>) {
             vel.z = 0.0;
             foam = 1.0;
         } else {
-            foam = min(0.70, foam + dt * 0.24);
+            let shear = select(0.0, min(length(curl) * 0.18, 0.6), density_mode);
+            foam = min(0.70, foam + dt * (0.24 + shear));
         }
     }
     if !surf_inside(surf_cell(pos)) || life <= 0.0 {
@@ -1120,7 +1332,14 @@ fn deposit_surf_foam(item: SurfParticle) {
             let pos = (vec2<f32>(q) + 0.5) * 0.5 - 16.0;
             let w = 1.0 - smoothstep(0.0, 1.0, length(pos - item.position.xy));
             let addr = FOAM_OFFSET + u32(q.x + 64 * q.y);
-            atomicMax(&surf_buckets[addr], u32(round(strength * w * 65535.0)));
+            let amount = u32(round(strength * w * 65535.0));
+            if p.sun.w > 3.5 {
+                // Add bubble mass from overlapping parcels, not only the
+                // strongest parcel. 4096 * 65535 fits in u32.
+                atomicAdd(&surf_buckets[addr], amount);
+            } else {
+                atomicMax(&surf_buckets[addr], amount);
+            }
         }
     }
 }
@@ -1139,6 +1358,10 @@ fn physical_foam(relative: vec3<f32>) -> f32 {
         mix(foam_cell(q + vec2<i32>(0,1)), foam_cell(q + vec2<i32>(1,1)), f.x), f.y);
     let world_uv = p.optics.zw + vec2<f32>(dot(relative,p.wind.xyz),dot(relative,p.wave_side.xyz));
     let lace = smoothstep(0.23,0.70,foam_noise(world_uv*2.8,8191u));
+    if p.sun.w > 3.5 {
+        // Beer-like conversion of accumulated bubble mass to coverage.
+        return (1.0 - exp(-1.6 * density)) * mix(0.62, 1.0, lace);
+    }
     return clamp(density * mix(0.45,1.15,lace),0.0,1.0);
 }
 struct SurfBounds { low: vec2<i32>, high: vec2<i32>, valid: bool }
@@ -1355,7 +1578,11 @@ fn generate_ocean(
             if dot(normal, ray) > 0.0 { normal = -normal; }
             var foam = optical.foam;
             if p.sun.w > 2.5 { foam = max(foam, physical_foam(at)); }
-            color = shade(pixel, at, ray, resolved_up, normal, resolved_bed, foam, z);
+            if p.sun.w > 3.5 {
+                color = shade_physical(pixel,at,ray,resolved_up,normal,resolved_bed,foam,z,false);
+            } else {
+                color = shade(pixel, at, ray, resolved_up, normal, resolved_bed, foam, z);
+            }
         }
         if p.sun.w <= 0.5 {
             // Composite only the nearest visible droplet, using the existing
@@ -1387,7 +1614,10 @@ fn generate_ocean(
                     if bed.ocean > 0.025 && elevation(at) > bed.height + 0.005 {
                         var normal = surf_layer_normal(pixel,at,up);
                         if dot(normal,ray)>0.0 { normal=-normal; }
-                        let liquid = shade(pixel,at,ray,up,normal,bed,layer.foam,layer.depth);
+                        var liquid = shade(pixel,at,ray,up,normal,bed,layer.foam,layer.depth);
+                        if p.sun.w > 3.5 {
+                            liquid = shade_physical(pixel,at,ray,up,normal,bed,layer.foam,layer.depth,true);
+                        }
                         let background = select(textureLoad(scene_color,frame_pixel,0).rgb,color,d>0.0);
                         color=mix(background,liquid,smoothstep(0.15,0.65,layer.confidence));
                         // Avoid writing nearly transparent edges as opaque water.
@@ -1395,7 +1625,8 @@ fn generate_ocean(
                     }
                 }
             }
-        } else if p.sun.w > 1.5 && p.sun.w < 2.5 {
+        }
+        if (p.sun.w > 1.5 && p.sun.w < 2.5) || p.sun.w > 3.5 {
             let key = breaker_sample(pixel);
             let lip_depth = bitcast<f32>(key & 0xffffff00u);
             if lip_depth > max(d, p.forward.w / opaque_z) {
@@ -1407,7 +1638,11 @@ fn generate_ocean(
                     var normal = breaker_normal(pixel, at, up);
                     if dot(normal, ray) > 0.0 { normal = -normal; }
                     let foam = f32(key & 255u) / 255.0;
-                    color = shade(pixel, at, ray, up, normal, bed, foam, z);
+                    if p.sun.w > 3.5 {
+                        color = shade_physical(pixel,at,ray,up,normal,bed,foam,z,true);
+                    } else {
+                        color = shade(pixel, at, ray, up, normal, bed, foam, z);
+                    }
                     d = lip_depth;
                 }
             }
