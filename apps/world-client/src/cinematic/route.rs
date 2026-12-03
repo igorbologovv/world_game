@@ -593,6 +593,15 @@ impl Route {
             + self.coast.along * (0.21 * orbit)
             + self.coast.offshore * (0.09 * orbit + 0.00005 * landing))
             .normalize();
+        let eye = up * (RADIUS + altitude);
+        const ROLL_START: f64 = 9.0;
+        if t <= ROLL_START {
+            return Pose {
+                eye,
+                rotation: rotation(-up, DVec3::Y),
+                sun,
+            };
+        }
         // Interpolate local heading and pitch explicitly instead of
         // slerping unrelated orbit/north-up and low-altitude orientations.
         // Keep the center ray intersecting the planet for the entire descent.
@@ -600,7 +609,7 @@ impl Route {
         let local_heading = (heading - up * heading.dot(up)).normalize();
         let north = if north.length_squared() > 0.5 { north } else { local_heading };
         let turn = up.dot(north.cross(local_heading)).atan2(north.dot(local_heading));
-        let roll = smooth(((t - 9.0) / 12.0).clamp(0.0, 1.0));
+        let roll = smooth(((t - ROLL_START) / 12.0).clamp(0.0, 1.0));
         let angle = turn * roll;
         let tangent = (north * angle.cos() + up.cross(north) * angle.sin()).normalize();
         let blend = smooth(((t - 16.0) / 9.0).clamp(0.0, 1.0));
@@ -613,7 +622,7 @@ impl Route {
         let forward = tangent * cos + up * sin;
         let view_up = up * cos - tangent * sin;
         Pose {
-            eye: up * (RADIUS + altitude),
+            eye,
             rotation: rotation(forward, view_up),
             sun,
         }

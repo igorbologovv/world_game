@@ -35,7 +35,7 @@ use world_core::{
     },
 };
 use world_terrain::{PresentationSun, TerrainResidency};
-use world_vegetation::{ForestRenderStats, PresentationForest};
+use world_vegetation::PresentationForest;
 
 use route::{CHAPTERS, Coast, END, Pose, Route};
 
@@ -127,9 +127,7 @@ fn pace(view: Res<PresentationView>, mut limit: ResMut<FrameLimit>) {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage {
-    WarmForest,
-    WarmCoast,
-    WarmOrbit,
+    Warmup,
     Ready,
     Playing,
     Hold,
@@ -186,7 +184,7 @@ impl Director {
             ground_ready: false,
             survey: None,
             route_error: None,
-            stage: Stage::WarmForest,
+            stage: Stage::Warmup,
             queued: false,
             enter_on_launch: true,
             stable_frames: 0,
@@ -251,7 +249,7 @@ impl Director {
 
 fn plan(mut director: ResMut<Director>, forest: PresentationForest, heights: Res<SurfaceHeights>) {
     if director.gameplay.is_none()
-        || director.stage != Stage::WarmForest
+        || director.stage != Stage::Warmup
         || director.route_error.is_some()
     {
         return;
@@ -317,54 +315,31 @@ fn update(world: &mut World) {
             }
         }
 
-        let waited = director.stage_started.elapsed() >= Duration::from_secs(15);
-        let terrain = world.resource::<TerrainResidency>();
-        let gpu = world.resource::<Pipelines>().0.load(Ordering::Relaxed);
-        // Keep rendering while optional pipelines and background refinement settle.
-        let terrain_ready = terrain.tiles >= 24 && ((terrain.pending == 0 && gpu) || waited);
-        let forest_ready = world
-            .resource::<ForestRenderStats>()
-            .levels()
-            .into_iter()
-            .any(|count| count > 0);
-        let canopy_ready = world
-            .get_resource::<ForestCanopy>()
-            .is_some_and(|canopy| canopy.layout.fade.w >= 1.0);
-
         let walking = director.stage == Stage::Playing && director.route.is_walking(director.elapsed);
         let mut pose = match director.stage {
-            Stage::WarmForest => {
+            Stage::Warmup => {
                 if director.route_error.take().is_some() {
                     leave(world, &mut director);
                     return;
                 }
-                // Point stats count visible trees. A coastal view can look out
-                // through a gap while the surveyed trees are already loaded.
+                let waited = director.stage_started.elapsed() >= Duration::from_secs(15);
+                let terrain = world.resource::<TerrainResidency>();
+                let gpu = world.resource::<Pipelines>().0.load(Ordering::Relaxed);
+                let canopy_ready = world
+                    .get_resource::<ForestCanopy>()
+                    .is_some_and(|canopy| canopy.layout.fade.w >= 1.0);
                 let ready = director.prepared
-                    && terrain_ready
-                    && ((forest_ready && director.ground_ready) || waited);
-                if director.stable(ready, 16) {
-                    director.set_stage(Stage::WarmCoast);
-                    info!("Cinematic forest and nearby terrain ready");
-                }
-                director.route.sample(76.0)
-            }
-            Stage::WarmCoast => {
-                if director.stable(terrain_ready, 24) {
-                    director.set_stage(Stage::WarmOrbit);
-                    director.route.sample(0.0)
-                } else {
-                    director.route.sample(114.0)
-                }
-            }
-            Stage::WarmOrbit => {
-                if director.stable(terrain_ready && (canopy_ready || waited), 24) {
+                    && terrain.tiles >= 24
+                    && ((terrain.pending == 0 && gpu && canopy_ready && director.ground_ready)
+                        || waited);
+                if director.stable(ready, 24) {
                     director.set_stage(Stage::Ready);
                     info!("Cinematic ready. Press F10 to begin.");
                     if director.queued {
                         director.restart();
                     }
                 }
+                // Preload the ground locations independently of the visible opening shot.
                 director.route.sample(0.0)
             }
             Stage::Ready => director.route.sample(0.0),
@@ -469,7 +444,7 @@ fn enter(world: &mut World, director: &mut Director) -> bool {
     });
     director.enter_on_launch = false;
     director.queued = false;
-    director.set_stage(Stage::WarmForest);
+    director.set_stage(Stage::Warmup);
     info!("Cinematic warming renderer and preloading route at {:?}", director.coast.up);
     true
 }
