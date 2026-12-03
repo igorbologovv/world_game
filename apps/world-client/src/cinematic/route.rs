@@ -318,22 +318,24 @@ impl Route {
             }
         }
 
-        // Survey low, dry clearings inside the existing tree-clearance region.
+        // Survey wooded ground just behind the shore.
         let sun = sun_direction_at(self.sample(82.0).sun);
         let bearings = [0.0_f64, 45.0, 90.0, 135.0, 180.0, 225.0, 270.0, 315.0];
         let mut sites = Vec::new();
         for cx in [-215.0_f64, -175.0, -255.0, -135.0, -295.0, -95.0, -335.0, -55.0, 0.0, 55.0] {
-            for cz in [-25.0_f64, -45.0, -65.0, -85.0, -110.0, -140.0, -170.0, 0.0, 25.0] {
+            for cz in [
+                -25.0_f64, -45.0, -65.0, -85.0, -110.0, -140.0, -170.0, -205.0, -245.0, 0.0, 25.0,
+            ] {
                 let up = self.coast.direction(cx, cz);
                 let Some(h) = heights.sample(up) else { continue; };
                 if h < WATER_SURFACE_ELEVATION + 0.35
-                    || h > WATER_SURFACE_ELEVATION + 18.0
+                    || h > WATER_SURFACE_ELEVATION + 32.0
                     || heights.water_at(up, h).is_some()
                 { continue; }
                 let eye = up * (RADIUS + h + WALK_EYE);
                 if trees.iter().any(|tree| tree.intersects(eye, 1.5)) { continue; }
                 // Use the nearest sampled sea both for habitat and for framing.
-                let sea = [15.0_f64, 30.0, 50.0, 75.0, 100.0]
+                let sea = [15.0_f64, 30.0, 50.0, 75.0, 100.0, 125.0]
                     .into_iter()
                     .find_map(|distance| {
                         bearings.iter().copied().find_map(|bearing| {
@@ -348,6 +350,27 @@ impl Route {
                 let Some((wet_distance, sea_yaw)) = sea else {
                     continue;
                 };
+                let (s, c) = sea_yaw.to_radians().sin_cos();
+                let wooded = |toward_sea: f64, across_shore: f64| {
+                    let p = self.coast.direction(
+                        cx + c * toward_sea - s * across_shore,
+                        cz + s * toward_sea + c * across_shore,
+                    );
+                    heights.sample(p).is_some_and(|ground| {
+                        let point = p * (RADIUS + ground + 4.0);
+                        trees.iter().any(|tree| tree.intersects(point, 8.0))
+                    })
+                };
+                // Require trees on the inland side and around the opening.
+                // Trees toward the sea put the clearing behind the tree line.
+                let trees_seaward = wooded(12.0, 0.0)
+                    || wooded(10.0, -12.0)
+                    || wooded(10.0, 12.0);
+                let trees_on_both_sides = wooded(0.0, -15.0) && wooded(0.0, 15.0);
+                let inside_tree_line = trees_seaward || (wet_distance >= 30.0 && trees_on_both_sides);
+                if !inside_tree_line || !wooded(-14.0, 0.0) {
+                    continue;
+                }
                 let shadow = [3.0_f64, 8.0, 15.0, 25.0]
                     .into_iter().filter(|d| {
                         trees.iter().any(|tree| tree.intersects(eye + sun * *d, 0.5))
@@ -358,23 +381,14 @@ impl Route {
                         trees.iter().any(|tree| tree.intersects(eye + up * *height, 2.5))
                     })
                     .count() as f64;
-                // Favor vegetation at the edge of the opening.
-                let foliage = [(-12.0, -14.0), (0.0, -14.0), (12.0, -14.0),
-                    (-16.0, 0.0), (16.0, 0.0)]
-                    .into_iter().filter(|(dx, dz)| {
-                        let p = self.coast.direction(cx + *dx, cz + *dz);
-                        heights.sample(p).is_some_and(|g| trees.iter().any(|tree| {
-                            tree.intersects(p * (RADIUS + g + 4.0), 3.0)
-                        }))
-                    }).count() as f64;
-                let score = (wet_distance - 30.0).abs() + 22.0 * shadow + 18.0 * canopy
-                    + (h - WATER_SURFACE_ELEVATION - 3.0).abs() * 2.0
-                    - 5.0 * foliage + (cx + 215.0).abs() * 0.025;
+                let score = (wet_distance - 65.0).abs() + 16.0 * shadow + 12.0 * canopy
+                    + (h - WATER_SURFACE_ELEVATION - 8.0).abs() * 0.5
+                    - if trees_seaward { 20.0 } else { 0.0 };
                 sites.push((score, cx, cz, wet_distance, sea_yaw));
             }
         }
         sites.sort_by(|a, b| a.0.total_cmp(&b.0));
-        info!("Cinematic coastal clearing survey: {} candidates", sites.len());
+        info!("Cinematic shore-side forest survey: {} candidates", sites.len());
 
         // The aerial path is independent of the pedestrian insert. Validate
         // it once, not for every coastal clearing. A safe cut is preferable
@@ -386,9 +400,10 @@ impl Route {
         let mut full_checks = 0;
         'sites: for (_, cx, cz, wet_distance, sea_yaw) in sites {
             for length in [20.0, 12.0, 6.0, 3.0] {
-                for heading in [0.0_f64, 180.0, 25.0, 155.0, -25.0, -155.0] {
+                for turn in [0.0_f64, 180.0, 25.0, 155.0, -25.0, -155.0] {
                     attempts += 1;
                     if attempts > 160 { break 'sites; }
+                    let heading = sea_yaw - 90.0 + turn;
                     let Some(keys) = self.walk_keys(
                         &original, heights, trees, (cx, cz), heading, length, sea_yaw,
                     ) else {
@@ -407,13 +422,13 @@ impl Route {
                     self.keys = keys;
                     full_checks += 1;
                     if self.check_clearance(heights, trees).is_ok() {
-                        info!("Cinematic coastal clearing: walk {:.0} m, sea within {:.0} m; continuous descent", length, wet_distance);
+                        info!("Cinematic shore-side forest: walk {:.0} m, sea within {:.0} m; continuous descent", length, wet_distance);
                         return Ok(());
                     }
                     if aerial_safe {
                         self.keys.clone_from(&aerial);
                         self.ground_insert = Some(ground);
-                        info!("Cinematic coastal clearing: walk {:.0} m, sea within {:.0} m; first-person insert", length, wet_distance);
+                        info!("Cinematic shore-side forest: walk {:.0} m, sea within {:.0} m; first-person insert", length, wet_distance);
                         return Ok(());
                     }
                     if full_checks >= 8 { break 'sites; }
@@ -421,7 +436,7 @@ impl Route {
             }
         }
         // Never silently replace the wildlife scene with another flyover.
-        Err(format!("No safe coastal clearing found after {attempts} corridor checks; no inland fallback"))
+        Err(format!("No safe walk found in the shore-side forest after {attempts} corridor checks"))
     }
 
     pub(super) fn is_walking(&self, t: f64) -> bool {
@@ -450,8 +465,8 @@ impl Route {
         let mut keys: Vec<Key> = original.iter().copied().filter(|key| key.seconds < 61.0).collect();
         let first = -length * 0.5;
         let last = length * 0.5;
-        let toward_sea = (sea_yaw - heading + 180.0).rem_euclid(360.0) - 180.0;
-        let look_yaw = heading + (toward_sea * 0.5).clamp(-40.0, 40.0);
+        let toward_forest = (sea_yaw - heading).rem_euclid(360.0) - 180.0;
+        let look_yaw = heading + (toward_forest * 0.3).clamp(-28.0, 28.0);
         for (seconds, distance, above, yaw, pitch) in [
             (61.0, first - 8.0, 26.0, heading - 20.0, -8.0),
             (66.0, first - 3.0, 10.0, heading - 10.0, -5.0),
@@ -465,9 +480,11 @@ impl Route {
             let seconds = WALK_START + (WALK_END - WALK_START) * fraction;
             let (x, z) = at(first + length * smooth(fraction));
             let (up, h) = sample(x, z)?;
+            let eye = up * (RADIUS + h + WALK_EYE);
             if h < WATER_SURFACE_ELEVATION + 0.35
                 || heights.water_at(up, h).is_some()
-                || trees.iter().any(|tree| tree.intersects(up * (RADIUS + h + WALK_EYE), WALK_MARGIN))
+                || trees.iter().any(|tree| tree.intersects(eye, WALK_MARGIN))
+                || !trees.iter().any(|tree| tree.intersects(eye + up * 2.0, 16.0))
             { return None; }
             let sweep = (fraction * std::f64::consts::TAU).sin();
             let yaw = look_yaw + 26.0 * sweep;
