@@ -99,7 +99,7 @@ struct Params {
     shelf_origin: [f32; 4],
     shelf_east: [f32; 4],
     shelf_north: [f32; 4],
-    waves: [Wave; 8],
+    waves: [Wave; 16],
     physics_origin: [f32; 4],
     physics_east: [f32; 4],
     physics_north: [f32; 4],
@@ -118,15 +118,25 @@ impl Params {
             .cross(wind)
             .normalize_or_zero();
         // Sum the individual variances A²/2. Four standard deviations give Hs ≈ 5 m.
-        let wavelengths: [f64; 8] = [132.0, 97.0, 68.0, 46.0, 31.0, 19.0, 8.0, 3.8];
-        let heights = [1.12, 1.02, 0.86, 0.72, 0.55, 0.39, 0.20, 0.09];
-        let headings: [f64; 8] = [-0.26, 0.14, 0.42, -0.55, 0.78, -0.88, 1.03, -1.11];
-        let phases = [0.4, 3.2, 1.7, 5.2, 1.1, 4.4, 1.9, 3.1];
+        // Four irregular directional bands: swell, wind sea, short gravity
+        // waves and optical ripples. Keep the older modes' spectrum intact.
+        let (wavelengths, heights, headings, phases): ([f64; 16], [f32; 16], [f64; 16], [f64; 16]) =
+            if water_mode == 4 {
+                ([126.0, 93.0, 61.0, 44.0, 26.0, 17.0, 12.7, 8.6, 5.1, 3.3, 2.1, 1.3, 0.82, 0.48, 0.26, 0.14],
+                 [0.97, 0.80, 0.65, 0.52, 0.42, 0.29, 0.18, 0.12, 0.075, 0.045, 0.026, 0.014, 0.009, 0.0045, 0.002, 0.001],
+                 [-0.17, 0.24, -0.42, 0.09, 0.31, -0.66, 0.79, -0.31, 1.04, -0.91, 0.55, -1.19, 0.17, 1.21, -0.42, -1.01],
+                 [0.4, 3.2, 1.7, 5.2, 1.1, 4.4, 1.9, 3.1, 5.7, 0.8, 2.3, 4.8, 1.3, 5.1, 3.7, 2.6])
+            } else {
+                ([132.0, 97.0, 68.0, 46.0, 31.0, 19.0, 8.0, 3.8, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+                 [1.12, 1.02, 0.86, 0.72, 0.55, 0.39, 0.20, 0.09, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                 [-0.26, 0.14, 0.42, -0.55, 0.78, -0.88, 1.03, -1.11, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                 [0.4, 3.2, 1.7, 5.2, 1.1, 4.4, 1.9, 3.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+            };
         let waves = std::array::from_fn(|i| {
             let (sin, cos) = headings[i].sin_cos();
             let direction = wind * cos + side * sin;
             let k = std::f64::consts::TAU / wavelengths[i];
-            let omega = (9.81 * k).sqrt();
+            let omega = (9.81 * k + if water_mode == 4 { 0.000073 * k * k * k } else { 0.0 }).sqrt();
             let phase = (k * direction.dot(eye) - omega * view.time + phases[i])
                 .rem_euclid(std::f64::consts::TAU) as f32;
             Wave {
@@ -284,7 +294,8 @@ fn storage(read_only: bool) -> wgpu::BindingType {
 
 const SURF_COUNT: u32 = 4096;
 // 32 x 32 x 12 one-meter buckets, 16 particle indices per bucket.
-const SURF_GRID_WORDS: u64 = 32 * 32 * 12 * 17 + 64 * 64 + SURF_COUNT as u64; // density scratch
+const SURF_SCRATCH_WORDS: u64 = 32 * 32 * 12 * 17 + 64 * 64 + SURF_COUNT as u64;
+const SURF_GRID_WORDS: u64 = SURF_SCRATCH_WORDS + 2 * 64 * 64; // persistent foam ping-pong
 const SURF_RECORD_BYTES: u64 = 32;
 
 struct SurfSimulation {
@@ -329,6 +340,7 @@ impl SurfSimulation {
             self.parity = 0;
             self.tick = 0;
             encoder.clear_buffer(&self.particles, 0, None);
+            encoder.clear_buffer(&self.buckets, 0, None);
         }
         let anchor = self.anchor.expect("active surf domain has an anchor");
         let up = anchor.normalize();
@@ -342,7 +354,7 @@ impl SurfSimulation {
         params.physics_up = direction_and_w(up.as_vec3().to_array(), (self.tick % 65536) as f32);
         self.parity ^= 1;
         self.tick = self.tick.wrapping_add(1);
-        encoder.clear_buffer(&self.buckets, 0, None);
+        encoder.clear_buffer(&self.buckets, 0, Some(SURF_SCRATCH_WORDS * 4));
         true
     }
 }
@@ -357,6 +369,7 @@ struct Compute {
     surf_step: wgpu::ComputePipeline,
     surf_project: wgpu::ComputePipeline,
     surf_blend: wgpu::ComputePipeline,
+    foam_advect: wgpu::ComputePipeline,
     surface: wgpu::ComputePipeline,
 }
 
@@ -512,6 +525,7 @@ impl OceanRenderer {
         let surf_step = make("step_surf_particles");
         let surf_project = make("project_surf_particles");
         let surf_blend = make("blend_surf_particles");
+        let foam_advect = make("advect_foam");
         let surface = make("generate_ocean");
         Compute {
             layout,
@@ -523,6 +537,7 @@ impl OceanRenderer {
             surf_step,
             surf_project,
             surf_blend,
+            foam_advect,
             surface,
         }
     }
@@ -725,8 +740,13 @@ impl OceanRenderer {
                 pass.dispatch_workgroups(SURF_COUNT.div_ceil(64), 1, 1);
                 pass.set_pipeline(&compute.surf_project);
                 pass.dispatch_workgroups(SURF_COUNT, 1, 1);
-                pass.set_pipeline(&compute.surf_blend);
-                pass.dispatch_workgroups(SURF_COUNT, 1, 1);
+                if real_v4 {
+                    pass.set_pipeline(&compute.foam_advect);
+                    pass.dispatch_workgroups(8, 8, 1);
+                } else {
+                    pass.set_pipeline(&compute.surf_blend);
+                    pass.dispatch_workgroups(SURF_COUNT, 1, 1);
+                }
             } else if breaker_v2 && !physics_v3 {
                 pass.set_pipeline(&compute.breaker);
                 pass.dispatch_workgroups(1024, 8, 1);
