@@ -89,6 +89,9 @@ struct TerrainMaterial {
     biome_enabled: u32,
     #[uniform(18)]
     point_transition: Vec4,
+    #[texture(19)]
+    #[sampler(20)]
+    distant_crowns: Option<Handle<Image>>,
 }
 
 impl TerrainMaterial {
@@ -128,6 +131,7 @@ impl TerrainMaterial {
             canopy_layout: CanopyLayout::default(),
             crown_detail: None,
             globe_canopy: None,
+            distant_crowns: None,
         }
     }
 }
@@ -195,14 +199,106 @@ impl Material for TerrainMaterial {
     }
 }
 
+// Bake one periodic, reusable crown relief tile at startup. R/G encode
+// signed analytic slopes, B encodes diffuse shade. Mips average the
+// linear quantities before shading, suppressing distant sparkle.
+fn distant_crown_texture() -> Image {
+    use bevy::{
+        asset::RenderAssetUsages,
+        render::render_resource::{Extent3d, TextureDimension, TextureFormat},
+    };
+    const SIDE: usize = 512;
+    const CELLS: i32 = 32;
+    fn hash(x: i32, y: i32, salt: u32) -> f32 {
+        let mut h = (x.rem_euclid(CELLS) as u32)
+            .wrapping_mul(0x9e3779b9)
+            ^ (y.rem_euclid(CELLS) as u32).wrapping_mul(0x85ebca6b)
+            ^ salt;
+        h ^= h >> 16;
+        h = h.wrapping_mul(0x7feb352d);
+        h ^= h >> 15;
+        h = h.wrapping_mul(0x846ca68b);
+        h ^= h >> 16;
+        (h >> 8) as f32 / 16_777_216.0
+    }
+    fn quantize(v: f32) -> u8 {
+        (v.clamp(0.0, 1.0) * 255.0).round() as u8
+    }
+    let mut pixels = Vec::<[u8; 4]>::with_capacity(SIDE * SIDE * 4 / 3);
+    for y in 0..SIDE {
+        for x in 0..SIDE {
+            let uv = Vec2::new(x as f32 + 0.5, y as f32 + 0.5)
+                * (CELLS as f32 / SIDE as f32);
+            let cell = uv.floor().as_ivec2();
+            let local = uv - cell.as_vec2();
+            let mut top = 0.0f32;
+            let mut grad = Vec2::ZERO;
+            let mut tone = 0.0;
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    let ix = cell.x + dx;
+                    let iy = cell.y + dy;
+                    let hx = hash(ix, iy, 17);
+                    let hy = hash(ix, iy, 71);
+                    let hz = hash(ix, iy, 137);
+                    let d = local - Vec2::new(dx as f32, dy as f32)
+                        - (Vec2::new(hx, hy) - Vec2::splat(0.5)) * 0.34;
+                    let radius = 0.58 + 0.19 * hz;
+                    let height = 0.72 + 0.40 * hx;
+                    let peak = height * (1.0 - d.length_squared() / (radius * radius)).max(0.0);
+                    if peak > top {
+                        top = peak;
+                        grad = d * (-0.52 * height / (radius * radius));
+                        tone = hy - 0.5;
+                    }
+                }
+            }
+            let t = ((top - 0.02) / 0.82).clamp(0.0, 1.0);
+            let shade = 0.46 + 0.86 * t * t * (3.0 - 2.0 * t)
+                + tone * 0.18 * (top * 3.0).min(1.0);
+            pixels.push([quantize(0.5 + grad.x * 0.5),
+                quantize(0.5 + grad.y * 0.5), quantize(shade * 0.5), 255]);
+        }
+    }
+    let mut side = SIDE;
+    let mut offset = 0;
+    while side > 1 {
+        for y in (0..side).step_by(2) {
+            for x in (0..side).step_by(2) {
+                let i = offset + y * side + x;
+                let taps = [pixels[i], pixels[i+1], pixels[i+side], pixels[i+side+1]];
+                pixels.push(std::array::from_fn(|c| {
+                    ((taps.iter().map(|p| u16::from(p[c])).sum::<u16>() + 2) / 4) as u8
+                }));
+            }
+        }
+        offset += side * side;
+        side /= 2;
+    }
+    let mut image = Image::new_uninit(
+        Extent3d { width: SIDE as u32, height: SIDE as u32, depth_or_array_layers: 1 },
+        TextureDimension::D2, TextureFormat::Rgba8Unorm, RenderAssetUsages::default(),
+    );
+    image.texture_descriptor.mip_level_count = SIDE.ilog2() + 1;
+    image.data = Some(pixels.into_iter().flatten().collect());
+    let mut sampler = ImageSamplerDescriptor::linear();
+    sampler.address_mode_u = ImageAddressMode::Repeat;
+    sampler.address_mode_v = ImageAddressMode::Repeat;
+    image.sampler = ImageSampler::Descriptor(sampler);
+    image
+}
+
 fn setup(
     mut commands: Commands,
     root: Res<PlanetRoot>,
     mut materials: ResMut<Assets<TerrainMaterial>>,
     mut mediums: ResMut<Assets<ScatteringMedium>>,
+    mut images: ResMut<Assets<Image>>,
     assets: Res<AssetServer>,
 ) {
-    let material = materials.add(TerrainMaterial::load(&assets));
+    let mut terrain_material = TerrainMaterial::load(&assets);
+    terrain_material.distant_crowns = Some(images.add(distant_crown_texture()));
+    let material = materials.add(terrain_material);
     let biome_materials = std::env::var_os("WORLD_TERRAIN_LEGACY_DETAIL").is_none();
     commands.insert_resource(SurfaceTextures::request(
         material.clone(),

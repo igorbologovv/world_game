@@ -48,6 +48,10 @@ var globe_canopy: texture_cube<f32>;
 var globe_sampler: sampler;
 @group(constants::MATERIAL_BIND_GROUP) @binding(18)
 var<uniform> point_transition: vec4<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(19)
+var distant_crowns: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(20)
+var distant_crown_sampler: sampler;
 
 // Sand, grass, dirt, rock, snow. Distances are in meters.
 const MATERIAL_PERIODS = array(96.0, 128.0, 112.0, 160.0, 96.0);
@@ -308,37 +312,12 @@ fn crown_shading(direction: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>, sun: vec3<f
     return CrownDetail(vec4<f32>(mix(vec3<f32>(1.0), grove, strength), gaps),strength);
 }
 
-// World-anchored broadleaf crown relief. Four candidates suffice:
-// jitter <= .17 and radius <= .77 in grid units.
-fn distant_crown_hash(cell: vec2<f32>) -> vec3<f32> {
-    var h=fract(vec3<f32>(cell.x,cell.y,cell.x)*vec3<f32>(0.1031,0.1030,0.0973));
-    h+=dot(h,h.yxz+33.33);
-    return fract((h.xxy+h.yzz)*h.zyx);
-}
+// A single filtered texture lookup replaces the four hashed crown
+// candidates per projection. The tile is baked once at startup.
 struct CrownProfile { gradient: vec2<f32>, tone: f32, }
-fn distant_crown_profile(uv: vec2<f32>) -> CrownProfile {
-    let cell=floor(uv);
-    let local=fract(uv);
-    var top=0.0;
-    var grad=vec2<f32>(0.0);
-    var tone=0.0;
-    for (var y=0u;y<2u;y++) {
-        for (var x=0u;x<2u;x++) {
-            let corner=vec2<f32>(f32(x),f32(y));
-            let h=distant_crown_hash(cell+corner);
-            let d=local-corner-(h.xy-0.5)*0.34;
-            let radius=mix(0.58,0.77,h.z);
-            let rr=dot(d,d)/(radius*radius);
-            let peak=mix(0.72,1.12,h.x)*max(1.0-rr,0.0);
-            if peak>top {
-                top=peak;
-                grad=-2.0*d*mix(0.72,1.12,h.x)/(radius*radius);
-                tone=h.y-0.5;
-            }
-        }
-    }
-    let shade=mix(0.46,1.32,smoothstep(0.02,0.84,top))+tone*0.18*min(top*3.0,1.0);
-    return CrownProfile(grad*0.26,shade);
+fn distant_crown_profile(uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> CrownProfile {
+    let sample=textureSampleGrad(distant_crowns,distant_crown_sampler,uv/32.0,dx/32.0,dy/32.0);
+    return CrownProfile(sample.rg*2.0-1.0,sample.b*2.0);
 }
 struct DistantCanopy { gradient: vec3<f32>, shade: f32, }
 fn distant_canopy_band(projections: array<Projection,3>, period: f32, strength: f32) -> DistantCanopy {
@@ -349,7 +328,7 @@ fn distant_canopy_band(projections: array<Projection,3>, period: f32, strength: 
     for (var i=0u;i<3u;i++) {
         let p=projections[i];
         if p.weight<=0.015 { continue; }
-        let crown=distant_crown_profile(p.uv/period);
+        let crown=distant_crown_profile(p.uv/period,p.dx/period,p.dy/period);
         gradient+=(p.tangent*crown.gradient.x+p.bitangent*crown.gradient.y)*p.weight;
         shade+=crown.tone*p.weight;
         total+=p.weight;
