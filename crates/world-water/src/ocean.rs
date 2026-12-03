@@ -380,6 +380,42 @@ fn local_surf_possible(shelf: &Shelf, eye: DVec3) -> bool {
     false
 }
 
+// A lower bound in the shelf's tangent plane. Unknown coverage outside
+// the unblended fine grid is always considered potentially wet.
+fn min_water_distance(shelf: &Shelf, eye: DVec3) -> f32 {
+    let relative=eye-DVec3::from_array(shelf.frame.anchor);
+    let east=DVec3::from_array(shelf.frame.east.map(f64::from));
+    let north=DVec3::from_array(shelf.frame.north.map(f64::from));
+    let step=f64::from(shelf.frame.steps[0]);
+    let n=SHELF_SIZE as usize;
+    let half=(n/2) as f64;
+    let x=relative.dot(east);
+    let y=relative.dot(north);
+    let fine=half*step*0.78;
+    let mut best=fine-x.abs().max(y.abs());
+    if best<=14.0 { return 0.0; }
+    for j in 0..n-1 {
+        let cy=(j as f64-half+0.5)*step;
+        let dy=((cy-y).abs()-step*0.5).max(0.0);
+        if dy>=best { continue; }
+        for i in 0..n-1 {
+            let cx=(i as f64-half+0.5)*step;
+            let dx=((cx-x).abs()-step*0.5).max(0.0);
+            let d2=dx*dx+dy*dy;
+            if d2>=best*best { continue; }
+            let k=j*n+i;
+            let corners=[shelf.texels[k],shelf.texels[k+1],shelf.texels[k+n],shelf.texels[k+n+1]];
+            let wet=corners.iter().any(|v| v[1]>0.0);
+            let low=corners.iter().any(|v| v[0]<=14.0);
+            if wet && low {
+                best=d2.sqrt();
+                if best<=14.0 { return 0.0; }
+            }
+        }
+    }
+    (best-14.0).max(0.0) as f32
+}
+
 #[derive(Default)]
 struct RenderOcean {
     renderer: Option<OceanRenderer>,
@@ -456,6 +492,13 @@ fn draw(
     renderer.set_local_surf_possible(
         std::env::var("IGOR_WATER_OCCLUSION").as_deref()==Ok("0")
             || state_shelf.as_ref().is_none_or(|shelf| local_surf_possible(shelf,frame.eye)),
+    );
+    renderer.set_min_water_distance(
+        if std::env::var("IGOR_WATER_OCCLUSION").as_deref()==Ok("0") {
+            0.0
+        } else {
+            state_shelf.as_ref().map_or(0.0,|shelf| min_water_distance(shelf,frame.eye))
+        },
     );
     let rotation = view.world_from_view.rotation();
     let view = OceanView {

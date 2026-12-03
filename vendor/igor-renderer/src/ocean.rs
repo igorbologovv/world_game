@@ -417,6 +417,7 @@ pub struct OceanRenderer {
     targets: Option<Targets>,
     surf: Option<SurfSimulation>,
     local_surf_possible: bool,
+    min_water_distance: f32,
 }
 
 impl OceanRenderer {
@@ -457,12 +458,18 @@ impl OceanRenderer {
             targets: None,
             surf: None,
             local_surf_possible: true,
+            min_water_distance: 0.0,
         }
     }
 
     /// A conservative host-side dry-domain test. Does not affect ocean geometry.
     pub fn set_local_surf_possible(&mut self, possible: bool) {
         self.local_surf_possible = possible;
+    }
+
+    /// Conservative lower bound from the host's fine bathymetry.
+    pub fn set_min_water_distance(&mut self, distance: f32) {
+        self.min_water_distance = distance.max(0.0);
     }
 
     /// Replace the local, two-resolution coastal bathymetry grids.
@@ -675,6 +682,9 @@ impl OceanRenderer {
         // camera orientation and of the graphics sampling density.
         // OceanView is consumed by Params::new, so update with its values first.
         let mut params = Params::new(&view, angular, water_mode);
+        if real_v4 && std::env::var("IGOR_WATER_OCCLUSION").as_deref() != Ok("0") {
+            params.waves[15].phase[3] = self.min_water_distance;
+        }
         let simulate = if real_v4 && !self.local_surf_possible {
             // Do not advance or allocate work for an entirely dry local domain.
             surf.anchor = None;

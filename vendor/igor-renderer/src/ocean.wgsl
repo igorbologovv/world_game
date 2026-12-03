@@ -471,6 +471,25 @@ fn ocean_occlusion_base() -> u32 {
     return 3u*p.viewport.x*p.viewport.y+4u*reduced.x*reduced.y;
 }
 var<workgroup> ocean_far_depth: atomic<u32>;
+const OCEAN_DRY_TILE: u32 = 1u;
+fn ocean_tile_dry(q: vec2<u32>) -> bool {
+    let dims=ocean_occlusion_dims();
+    return atomicLoad(&surface_samples[ocean_occlusion_base()+q.x+q.y*dims.x])==OCEAN_DRY_TILE;
+}
+fn tile_cannot_see_water(group: vec2<u32>, far_z: f32) -> bool {
+    let min_distance=p.waves[15].phase.w;
+    let lo=vec2<f32>(group*32u)-vec2<f32>(5.0);
+    let hi=vec2<f32>(min((group+1u)*32u,p.viewport.xy))+vec2<f32>(5.0);
+    let a=camera_ray(lo);
+    let b=camera_ray(vec2<f32>(hi.x,lo.y));
+    let c=camera_ray(vec2<f32>(lo.x,hi.y));
+    let d=camera_ray(hi);
+    let max_ray=max(max(length(a),length(b)),max(length(c),length(d)));
+    if min_distance>0.0 && far_z*max_ray+0.1<min_distance { return true; }
+    let outward=min(min(dot(a,p.radial.xyz),dot(b,p.radial.xyz)),
+        min(dot(c,p.radial.xyz),dot(d,p.radial.xyz)));
+    return outward>=0.0 && p.radial.w+min_distance*outward/max(max_ray,1.0)>WAVE_BOUND+2.0;
+}
 // Max forward depth across all 1024 pixels of a tile. Zero is reserved
 // for disabled/uninitialized data; sky has the existing far depth sentinel.
 @compute @workgroup_size(8,8)
@@ -492,13 +511,15 @@ fn ocean_occlusion_tiles(@builtin(workgroup_id) group: vec3<u32>,
     workgroupBarrier();
     if index==0u {
         let dims=ocean_occlusion_dims();
-        atomicStore(&surface_samples[ocean_occlusion_base()+group.x+group.y*dims.x],atomicLoad(&ocean_far_depth));
+        let raw=atomicLoad(&ocean_far_depth);
+        let value=select(raw,OCEAN_DRY_TILE,tile_cannot_see_water(group.xy,bitcast<f32>(raw)));
+        atomicStore(&surface_samples[ocean_occlusion_base()+group.x+group.y*dims.x],value);
     }
 }
 fn ocean_tile_blocks(q: vec2<i32>, near_z: f32) -> bool {
     let dims=ocean_occlusion_dims();
     let raw=atomicLoad(&surface_samples[ocean_occlusion_base()+u32(q.x)+u32(q.y)*dims.x]);
-    return raw!=0u && bitcast<f32>(raw)+0.05<near_z;
+    return raw==OCEAN_DRY_TILE || (raw!=0u && bitcast<f32>(raw)+0.05<near_z);
 }
 fn sphere_occluded(center: vec3<f32>, radius: f32) -> bool {
     if p.sun.w<=3.5 { return false; }
@@ -603,6 +624,7 @@ fn generate_surface_points(
     let outward = radial(base);
     let bed = seabed(base, outward);
     if bed.ocean < 0.025 { return; }
+    if p.sun.w>3.5 && bed.height>WAVE_BOUND+2.0 { return; }
     let displacement = wave_displacement(base, outward, bed);
     let at = base + outward * displacement.height + displacement.horizontal;
     // In the surf the displaced point may move onto the beach or back into
@@ -945,8 +967,8 @@ fn shade_attached_sheet(at: vec3<f32>, ray: vec3<f32>, up: vec3<f32>, normal: ve
     let clean = mix(behind*trans+scatter*(1.0-trans), reflect_sky(reflect(ray,normal),up)*p.optics.x,fresnel);
     let uv = p.optics.zw + vec2<f32>(dot(at,p.wind.xyz),dot(at,p.wave_side.xyz));
     let pores = foam_noise(uv*5.0,32767u);
-    let mass = foam*mix(0.6,1.3,pores);
-    let coverage = 1.0-exp(-3.2*mass*mass);
+    let mass = foam*mix(0.78,1.25,pores);
+    let coverage = 1.0-exp(-5.6*mass*mass);
     let light = 0.65+0.35*max(dot(normal,p.sun.xyz),0.0);
     return mix(clean,vec3<f32>(0.91,0.96,0.97)*light*p.optics.x,coverage);
 }
@@ -1194,8 +1216,13 @@ fn generate_breaker_lip(
     let bubbles = foam_noise(uv * 2.0, 8191u);
     // The attached part is water. Air entrainment increases on the falling
     // portion, rather than whitening the entire wave.
-    let foam = smoothstep(0.30, 0.85, t) * mix(0.65, 1.0, bubbles)
+    var foam = smoothstep(0.30, 0.85, t) * mix(0.65, 1.0, bubbles)
         * smoothstep(0.10, 0.45, breaker_anchor.strength);
+    if p.sun.w>3.5 {
+        let curl=smoothstep(0.16,0.70,t);
+        let strength=smoothstep(0.10,0.45,breaker_anchor.strength);
+        foam=max(foam,curl*mix(0.78,1.0,bubbles)*strength);
+    }
     let packed = (bitcast<u32>(p.forward.w / z) & 0xffffff00u)
         | max(1u, u32(round(255.0 * foam)));
     let center = vec2<i32>(floor(projected));
@@ -1754,15 +1781,20 @@ fn surf_layer_normal(pixel: vec2<i32>, at: vec3<f32>, fallback: vec3<f32>) -> ve
 }
 
 var<workgroup> tile_visible: atomic<u32>;
+var<workgroup> tile_dry: u32;
 @compute @workgroup_size(8, 8)
 fn generate_ocean(
     @builtin(global_invocation_id) id: vec3<u32>,
     @builtin(workgroup_id) group: vec3<u32>,
     @builtin(local_invocation_index) lane: u32,
 ) {
-    if lane == 0u { atomicStore(&tile_visible, 0u); }
+    if lane == 0u {
+        atomicStore(&tile_visible, 0u);
+        tile_dry=0u;
+        if p.sun.w>3.5 && ocean_tile_dry(group.xy/4u) { tile_dry=1u; }
+    }
     workgroupBarrier();
-    if all(id.xy < p.viewport.xy) {
+    if tile_dry==0u && all(id.xy < p.viewport.xy) {
         let pixel = vec2<i32>(id.xy);
         let frame_pixel = pixel + vec2<i32>(p.viewport.zw);
         let primary = camera_ray(vec2<f32>(pixel) + 0.5);
