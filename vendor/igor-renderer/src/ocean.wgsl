@@ -1851,18 +1851,12 @@ fn surf_layer_normal(pixel: vec2<i32>, at: vec3<f32>, fallback: vec3<f32>) -> ve
 fn orbital_water(primary: vec3<f32>, opaque_z: f32) -> vec4<f32> {
     let ray_length = length(primary);
     let ray = primary / ray_length;
-    // Solve in units of planet radius to keep the discriminant well scaled.
-    let radius_ratio = eye_radius() / p.sea.x;
-    let b = radius_ratio * dot(p.radial.xyz, ray);
-    let c = (radius_ratio - 1.0) * (radius_ratio + 1.0);
-    let discriminant = b*b - c;
-    if discriminant < 0.0 || b >= 0.0 { return vec4<f32>(0.0); }
-    let t = (c / max(-b + sqrt(discriminant), 0.000001)) * p.sea.x;
-    let z = t / ray_length;
+    let z = ray_sphere(ray, 0.0).x / ray_length;
     if z <= p.forward.w || z >= opaque_z { return vec4<f32>(0.0); }
-    let up = normalize(p.radial.xyz * radius_ratio + ray * (t / p.sea.x));
+    let up = radial(primary * z);
     let bed = global_bed(up);
-    if bed.ocean < 0.025 || bed.height > 0.0 { return vec4<f32>(0.0); }
+    // Match the sea-level coverage of the orbital pass throughout the blend.
+    if bed.height > 0.0 { return vec4<f32>(0.0); }
     let color = orbital_water_color(ray, up, bed);
     return vec4<f32>(color, p.forward.w / z);
 }
@@ -1975,12 +1969,6 @@ fn generate_ocean(
             } else {
                 color = shade(pixel, at, ray, resolved_up, normal, resolved_bed, foam, z);
             }
-            // Match the orbital representation on descent. Nearby water
-            // and its foam/optics are unchanged below 2 km camera altitude.
-            let orbit_blend = smoothstep(2000.0, ORBIT_OCEAN_ALTITUDE, p.radial.w);
-            if orbit_blend > 0.0 {
-                color = mix(color, orbital_water_color(ray, resolved_up, global_bed(resolved_up)), orbit_blend);
-            }
         }
         if p.sun.w <= 0.5 {
             // Composite only the nearest visible droplet, using the existing
@@ -2044,6 +2032,22 @@ fn generate_ocean(
                     }
                     d = lip_depth;
                 }
+            }
+        }
+        // Keep the depth-tested mean sea visible while detailed coverage and
+        // optics take over. Pixels without a detailed sample fade to the scene.
+        let orbit_blend = smoothstep(2000.0, ORBIT_OCEAN_ALTITUDE, p.radial.w);
+        if orbit_blend > 0.0 {
+            let mean_water = orbital_water(primary, opaque_z);
+            if mean_water.w > 0.0 {
+                if d == 0.0 {
+                    color = textureLoad(scene_color, frame_pixel, 0).rgb;
+                    d = mean_water.w;
+                }
+                color = mix(color, mean_water.xyz, orbit_blend);
+            } else if d > 0.0 {
+                let up = radial(primary * (p.forward.w / d));
+                color = mix(color, orbital_water_color(ray, up, global_bed(up)), orbit_blend);
             }
         }
         textureStore(point_depth, pixel, vec4<f32>(d));

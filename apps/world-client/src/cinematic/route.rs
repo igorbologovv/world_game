@@ -318,10 +318,9 @@ impl Route {
             }
         }
 
-        // Choose an actual coastal clearing. Use a small, bounded survey
-        // inside the existing tree-clearance region, rather than starting
-        // 350 m inland or scanning thousands of candidate corridors.
+        // Survey low, dry clearings inside the existing tree-clearance region.
         let sun = sun_direction_at(self.sample(82.0).sun);
+        let bearings = [0.0_f64, 45.0, 90.0, 135.0, 180.0, 225.0, 270.0, 315.0];
         let mut sites = Vec::new();
         for cx in [-215.0_f64, -175.0, -255.0, -135.0, -295.0, -95.0, -335.0, -55.0, 0.0, 55.0] {
             for cz in [-25.0_f64, -45.0, -65.0, -85.0, -110.0, -140.0, -170.0, 0.0, 25.0] {
@@ -333,28 +332,33 @@ impl Route {
                 { continue; }
                 let eye = up * (RADIUS + h + WALK_EYE);
                 if trees.iter().any(|tree| tree.intersects(eye, 1.5)) { continue; }
-                // Distance to real sea, not the authored shoreline axis.
-                // Keep the entire scene in dragonfly-sized coastal habitat.
-                let mut wet_distance = f64::INFINITY;
-                for d in [15.0_f64, 30.0, 50.0, 75.0, 100.0] {
-                    let wet = [(0.0, d), (d, 0.0), (-d, 0.0), (0.0, -d),
-                        (d*0.707, d*0.707), (-d*0.707, d*0.707),
-                        (d*0.707, -d*0.707), (-d*0.707, -d*0.707)]
-                        .into_iter().any(|(dx, dz)| {
-                            let p = self.coast.direction(cx + dx, cz + dz);
-                            heights.sample(p).is_some_and(|bed| {
-                                bed < WATER_SURFACE_ELEVATION && heights.ocean_near_direction(p)
+                // Use the nearest sampled sea both for habitat and for framing.
+                let sea = [15.0_f64, 30.0, 50.0, 75.0, 100.0]
+                    .into_iter()
+                    .find_map(|distance| {
+                        bearings.iter().copied().find_map(|bearing| {
+                            let (s, c) = bearing.to_radians().sin_cos();
+                            let p = self.coast.direction(cx + c * distance, cz + s * distance);
+                            heights.sample(p).and_then(|bed| {
+                                (bed < WATER_SURFACE_ELEVATION && heights.ocean_near_direction(p))
+                                    .then_some((distance, bearing))
                             })
-                        });
-                    if wet { wet_distance = d; break; }
-                }
-                if !wet_distance.is_finite() { continue; }
+                        })
+                    });
+                let Some((wet_distance, sea_yaw)) = sea else {
+                    continue;
+                };
                 let shadow = [3.0_f64, 8.0, 15.0, 25.0]
                     .into_iter().filter(|d| {
                         trees.iter().any(|tree| tree.intersects(eye + sun * *d, 0.5))
                     }).count() as f64;
-                // Prefer a sunny opening next to vegetation, rather than a
-                // completely empty beach or a closed canopy.
+                let canopy = [5.0, 10.0, 17.0]
+                    .into_iter()
+                    .filter(|height| {
+                        trees.iter().any(|tree| tree.intersects(eye + up * *height, 2.5))
+                    })
+                    .count() as f64;
+                // Favor vegetation at the edge of the opening.
                 let foliage = [(-12.0, -14.0), (0.0, -14.0), (12.0, -14.0),
                     (-16.0, 0.0), (16.0, 0.0)]
                     .into_iter().filter(|(dx, dz)| {
@@ -363,10 +367,10 @@ impl Route {
                             tree.intersects(p * (RADIUS + g + 4.0), 3.0)
                         }))
                     }).count() as f64;
-                let score = (wet_distance - 30.0).abs() + 22.0 * shadow
+                let score = (wet_distance - 30.0).abs() + 22.0 * shadow + 18.0 * canopy
                     + (h - WATER_SURFACE_ELEVATION - 3.0).abs() * 2.0
                     - 5.0 * foliage + (cx + 215.0).abs() * 0.025;
-                sites.push((score, cx, cz, wet_distance));
+                sites.push((score, cx, cz, wet_distance, sea_yaw));
             }
         }
         sites.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -380,12 +384,14 @@ impl Route {
             && self.check_clearance_range(heights, trees, WALK_END + 0.025, END, 40.0).is_ok();
         let mut attempts = 0;
         let mut full_checks = 0;
-        'sites: for (_, cx, cz, wet_distance) in sites {
+        'sites: for (_, cx, cz, wet_distance, sea_yaw) in sites {
             for length in [20.0, 12.0, 6.0, 3.0] {
                 for heading in [0.0_f64, 180.0, 25.0, 155.0, -25.0, -155.0] {
                     attempts += 1;
                     if attempts > 160 { break 'sites; }
-                    let Some(keys) = self.walk_keys(&original, heights, trees, cx, cz, heading, length) else {
+                    let Some(keys) = self.walk_keys(
+                        &original, heights, trees, (cx, cz), heading, length, sea_yaw,
+                    ) else {
                         continue;
                     };
                     let ground: Vec<Key> = keys.iter().copied().filter(|key| key.ground).collect();
@@ -430,10 +436,10 @@ impl Route {
         original: &[Key],
         heights: &SurfaceHeights,
         trees: &[TreeClearance],
-        cx: f64,
-        cz: f64,
+        (cx, cz): (f64, f64),
         heading: f64,
         length: f64,
+        sea_yaw: f64,
     ) -> Option<Vec<Key>> {
         let (s, c) = heading.to_radians().sin_cos();
         let at = |distance: f64| (cx + c * distance, cz + s * distance);
@@ -444,6 +450,8 @@ impl Route {
         let mut keys: Vec<Key> = original.iter().copied().filter(|key| key.seconds < 61.0).collect();
         let first = -length * 0.5;
         let last = length * 0.5;
+        let toward_sea = (sea_yaw - heading + 180.0).rem_euclid(360.0) - 180.0;
+        let look_yaw = heading + (toward_sea * 0.5).clamp(-40.0, 40.0);
         for (seconds, distance, above, yaw, pitch) in [
             (61.0, first - 8.0, 26.0, heading - 20.0, -8.0),
             (66.0, first - 3.0, 10.0, heading - 10.0, -5.0),
@@ -454,18 +462,16 @@ impl Route {
         }
         for n in 0..=18 {
             let fraction = f64::from(n) / 18.0;
-            let seconds = 70.0 + 27.0 * fraction;
+            let seconds = WALK_START + (WALK_END - WALK_START) * fraction;
             let (x, z) = at(first + length * smooth(fraction));
             let (up, h) = sample(x, z)?;
             if h < WATER_SURFACE_ELEVATION + 0.35
                 || heights.water_at(up, h).is_some()
                 || trees.iter().any(|tree| tree.intersects(up * (RADIUS + h + WALK_EYE), WALK_MARGIN))
             { return None; }
-            // Small, slow look-around; no close-up tracking or camera shake.
-            let toward_sea = (90.0 - heading + 180.0).rem_euclid(360.0) - 180.0;
-            let yaw = heading + toward_sea.clamp(-28.0, 28.0)
-                + 20.0 * (fraction * std::f64::consts::TAU).sin();
-            let pitch = -9.0 + 5.0 * (fraction * std::f64::consts::TAU).sin();
+            let sweep = (fraction * std::f64::consts::TAU).sin();
+            let yaw = look_yaw + 26.0 * sweep;
+            let pitch = -7.0 + 5.0 * sweep;
             keys.push(Key { ground: true, ..key(seconds, x, z, h + WALK_EYE, yaw, pitch) });
         }
         let (x, z) = at(last + 5.0);
