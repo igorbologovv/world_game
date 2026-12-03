@@ -8,10 +8,11 @@ use bevy::{
  renderer::{RenderContext,RenderDevice,RenderQueue,ViewQuery},sync_world::RenderEntity,
  view::{ExtractedView,ViewDepthStencilTexture,ViewTarget},Extract,ExtractSchedule,RenderApp},
 };
-use igor_renderer::{PipelineKey,terrain::TerrainView,plant_gpu::{PlantRenderer,PlantGeometry,SourceVertex,PlantPatch}};
+use igor_renderer::{PipelineKey,terrain::TerrainView,plant_gpu::{ClusterLod,PlantRenderer,PlantGeometry,SourceVertex,PlantPatch}};
 use world_core::{planet::RADIUS,runtime::{Explorer,GridCell,OpaquePointRendering,ReferenceFrames,WorldCamera},SurfaceHeights};
 use super::{birds, MeshBuilder,ground_cover::{self,GroundCover},fern::{self,FernWorld},insects,
  hybrid::ModelLoading,streaming::ForestStream};
+use super::ground_cover::distant::{self, GroundClusters};
 pub(super) fn enabled()->bool{std::env::var("IGOR_PLANT_POINTS").as_deref()==Ok("1")}
 pub(super) fn geometry(mesh:&MeshBuilder,spacing:f32,max_points:usize)->Arc<PlantGeometry>{
  let vertices:Vec<_>=mesh.positions.iter().enumerate().map(|(i,&position)|SourceVertex{
@@ -20,7 +21,7 @@ pub(super) fn geometry(mesh:&MeshBuilder,spacing:f32,max_points:usize)->Arc<Plan
  Arc::new(igor_renderer::plant_gpu::bake(&vertices,&mesh.indices,spacing,max_points))
 }
 #[derive(Resource,Default)]
-struct Frame{camera:Option<Entity>,eye:DVec3,patches:Vec<PlantPatch>,sun:Vec3,time:f32,debug:bool}
+struct Frame{camera:Option<Entity>,eye:DVec3,patches:Vec<PlantPatch>,clusters:Vec<PlantPatch>,sun:Vec3,time:f32,debug:bool}
 pub(super) fn install(app:&mut App){
  if !enabled()&&!insects::bees_enabled()&&!insects::dragonflies_enabled()&&!birds::enabled(){return;}
  if let Some(render)=app.get_sub_app_mut(RenderApp){
@@ -29,19 +30,20 @@ pub(super) fn install(app:&mut App){
  }
 }
 fn extract(mut frame:ResMut<Frame>,
- cover:Extract<Res<GroundCover>>,ferns:Extract<Res<FernWorld>>,
+ cover:Extract<Res<GroundCover>>,ferns:Extract<Res<FernWorld>>,clusters:Extract<Res<GroundClusters>>,
  cameras:Extract<Query<(Entity,RenderEntity,&GridCell,&Transform),With<WorldCamera>>>,
  explorers:Extract<Query<(&GridCell,&Transform),With<Explorer>>>,
  frames:Extract<ReferenceFrames>,lights:Extract<Query<(&DirectionalLight,&GlobalTransform)>>,time:Extract<Res<Time>>,
  heights:Extract<Res<SurfaceHeights>>,mut butterflies:Local<Option<super::butterflies::Butterflies>>,
  mut fauna:Local<insects::Fauna>,mut birds:Local<birds::Birds>,
  forest:Extract<Res<ForestStream>>,models:Extract<Res<ModelLoading>>){
- frame.camera=None;frame.patches.clear();
+ frame.camera=None;frame.patches.clear();frame.clusters.clear();
  let Ok((entity,render_entity,cell,transform))=cameras.single() else{return;};
  let Some(grid)=frames.parent_frame(entity) else{return;};
  let eye=grid.grid_position_double(cell,transform);frame.eye=eye;
  if enabled(){
-  ground_cover::point_patches(&cover,eye,&mut frame.patches);
+  ground_cover::point_patches(&cover,&clusters,eye,&mut frame.patches);
+  clusters.append(&mut frame.clusters);
   fern::point_patches(&ferns,&mut frame.patches);
   if std::env::var("IGOR_BUTTERFLIES").as_deref()==Ok("1"){
    butterflies.get_or_insert_with(super::butterflies::Butterflies::new)
@@ -63,7 +65,7 @@ fn extract(mut frame:ResMut<Frame>,
 struct State{renderer:Option<PlantRenderer>,failed:bool,last_report:Option<std::time::Instant>,last_error:Option<std::time::Instant>}
 fn draw(view:ViewQuery<(&ExtractedCamera,&ExtractedView,&ViewTarget,&ViewDepthStencilTexture,&Msaa,Option<&TemporalJitter>,Option<&MainPassResolutionOverride>)>,
  frame:Res<Frame>,device:Res<RenderDevice>,queue:Res<RenderQueue>,mut ctx:RenderContext,mut state:Local<State>){
- if frame.camera!=Some(view.entity())||frame.patches.is_empty()||state.failed{return;}
+ if frame.camera!=Some(view.entity())||(frame.patches.is_empty()&&frame.clusters.is_empty())||state.failed{return;}
  let (camera,view,color,depth,msaa,jitter,resolution)=view.into_inner();
  let viewport=Viewport::from_viewport_and_override(camera.viewport.as_ref(),resolution);
  let size=viewport.as_ref().map_or(view.viewport.zw(),|v|v.physical_size);
@@ -87,7 +89,11 @@ fn draw(view:ViewQuery<(&ExtractedCamera,&ExtractedView,&ViewTarget,&ViewDepthSt
  let renderer=state.renderer.as_mut().unwrap();
  let encoder=ctx.command_encoder();
  let timer=diagnostics.time_span(encoder,"igor_plant_prepare");
- let work=renderer.prepare(gpu,&queue,encoder,key,v,&frame.patches,frame.time);
+ let ground=(!frame.clusters.is_empty()).then(|| {
+  let focal=(clip.x_axis.x.abs()*size.x as f32).max(clip.y_axis.y.abs()*size.y as f32)*0.5;
+  ClusterLod{patches:&frame.clusters,detail_blend:distant::DETAIL_BLEND,reach:distant::reach(focal)}
+ });
+ let work=renderer.prepare_with_clusters(gpu,&queue,key,v,&frame.patches,frame.time,ground);
  timer.end(encoder);
  let work=match work{
   Ok(w)=>{state.last_error=None;w},
@@ -103,6 +109,7 @@ fn draw(view:ViewQuery<(&ExtractedCamera,&ExtractedView,&ViewTarget,&ViewDepthSt
  };
  if state.last_report.is_none()||(std::env::var("IGOR_PLANT_GPU_STATS").as_deref()==Ok("1")&&state.last_report.is_some_and(|t|t.elapsed().as_secs_f32()>=1.0)){
   info!("Colibri GPU plants: {} batches/instances, {} selected points, {} geometry upload bytes, CPU {:.3} ms, {} resident models, {} pending models, {} deferred instances, {} cache MiB; NO mesh fallback",work.patches,work.cells,work.upload_bytes,work.cpu_ms,work.resident_models,work.pending_models,work.deferred_instances,work.cache_bytes/1048576);
+  if !frame.clusters.is_empty(){info!("Colibri distant ground cover: {} resident clusters, {} selected points",frame.clusters.len(),work.cluster_points);}
   state.last_report=Some(std::time::Instant::now());
  }
  if work.cells==0{return;}

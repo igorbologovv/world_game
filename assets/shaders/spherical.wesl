@@ -687,15 +687,26 @@ fn fragment(input: VertexOutput) -> FragmentOutput {
 
     if ground_cover_layout.fade.y > 0.0 && forest_distance > ground_cover_layout.fade.x
         && height > 1.1 && height < 3400.0 && slope < 0.81 {
-        let pixel = max(sqrt(pixel_dx * pixel_dy), footprint * 0.33);
-        let low = low_vegetation(direction, pixel);
         let native_surface = select(1.0,
             smoothstep(point_transition.x, point_transition.x * 1.35, forest_distance), point_transition.z > 0.5);
-        let transition = smoothstep(ground_cover_layout.fade.x, ground_cover_layout.fade.y, forest_distance)
-            * native_surface;
+        var transition = smoothstep(ground_cover_layout.fade.x, ground_cover_layout.fade.y, forest_distance);
+        if ground_cover_layout.fade.w > 0.5 {
+            let focal = max(abs(view.clip_from_view[0].x) * view.viewport.z,
+                abs(view.clip_from_view[1].y) * view.viewport.w) * 0.5;
+            let view_depth = -(view.view_from_world * vec4<f32>(input.world_position.xyz, 1.0)).z;
+            // Ground derivatives stretch with grazing angles. Camera depth tracks the scale
+            // of the upright plants whose points are still visible above that ground.
+            let meters_per_pixel = view_depth / max(focal, 1.0);
+            transition = smoothstep(0.76, 1.62, meters_per_pixel);
+        }
+        let pixel = max(sqrt(pixel_dx * pixel_dy), footprint * 0.33);
+        var low = vec4<f32>(0.0);
+        if transition > 0.0 {
+            low = low_vegetation(direction, pixel);
+        }
         let exposed = smoothstep(1.1, 2.2, height) * (1.0 - smoothstep(0.50, 0.81, slope))
             * (1.0 - smoothstep(3000.0, 3400.0, height)) * (1.0 - weights[4]);
-        let cover = low.a * transition * exposed;
+        let cover = low.a * transition * native_surface * exposed;
         if cover > 0.001 {
             let relief_weight = 1.0 - smoothstep(0.7, 5.2, pixel);
             var shade = 1.0;

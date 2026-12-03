@@ -17,11 +17,9 @@ Tree templates record upward-facing branch contacts during loading. Birds approa
 
 ## Ground cover
 
-Close plants use the existing detailed point clouds. Projected point density decreases with distance. On the way to the 120 m point-cover limit the terrain material fades in color and coverage from a cached atlas.
+With `IGOR_PLANT_POINTS=1`, detailed plants hand off to compact point clusters between roughly 66 and 110 m. Cluster tiles use the same canonical sites and authored plant samples, and share compact templates for the procedural undergrowth. The background placement traverses each patch in a distributed order so a dense coastal reed bed uses its budget across the patch. Each tile caches its point geometry. The renderer selects a progressive prefix by projected surface area, then fades each plant as its projected span approaches a pixel. At 1280 × 720, the tested coastline camera requested clusters to about 1.8 km. Individual plants fade at different distances according to their size.
 
-The three regional scales use approximately 12 m, 100 m and 780 m texels. The finest tiles summarize the same deterministic plant patches and species chosen by the local streamer. The coarser tiles estimate coverage from the same species and habitat weights. Flowering patches use one shared field to influence both local plant choices and distant color. The planet-wide cubemap uses averaged vegetation coverage and color. Closely spaced individual flowers resolve into color and coverage at long range.
-
-Regional tiles crossfade within overlapping footprints. The terrain material filters premultiplied color and coverage using the projected footprint, and adds a small mipmapped relief texture where it is visible. The terrain fragment shader applies the foliage before lighting and before the distant forest canopy blend. All projections use planet-space directions, including after a floating-origin change.
+The terrain material adds atlas coverage as smaller plants become subpixel, using view depth and focal length. Taller plants can still contribute point silhouettes during that handoff. Regional atlas tiles crossfade within overlapping footprints. The atlas filters premultiplied color and coverage by projected footprint and adds a mipmapped relief texture where visible. The finest 12 m tiles summarize deterministic local plant patches. The 100 m and 780 m layers and planet-wide cubemap estimate coverage from the same habitat and flowering rules. All projections use planet-space directions, including after a floating-origin change.
 
 ## Validation
 
@@ -46,3 +44,16 @@ At 960 × 540 with the small-plant point renderer and the original insect popula
 | Both | 4.34–5.50 | 15.40 | 18.78 | 18.47 | 22.60 |
 
 Bird extraction was about 0.02 ms CPU on active routes. With the bird renderer isolated, the point pass medians were 0.018–0.022 ms GPU across the three active scenes. At a fixed flight pose, the opaque pass median was 3.847 ms without the horizon contribution and 3.923 ms with it. These are offscreen samples with the point-forest option disabled for matched pacing runs. Regional tile preparation runs on background workers and atlas transfers happen as tiles arrive. Travel into new terrain can still affect frame pacing.
+
+
+### Extended ground cover at the coastline
+
+At 1280 × 720 on the RX 6750 XT, the matched 72 m coastline view used a 64 MiB plant point cache before and after the extension. Median plant GPU time was 0.025 ms before and 0.325 ms after. Median offscreen frame time changed from 12.649 to 14.618 ms, and p95 from 15.192 to 16.470 ms. At 138 m camera height, the plant pass still drew the compact cover and took 0.328 ms median. Geometry uploads settled to zero bytes per frame in both views. The point forest was disabled for these measurements.
+
+```sh
+WGPU_BACKEND=vulkan IGOR_POINT_FOREST=0 IGOR_PLANT_POINTS=1 \
+IGOR_GROUND_COVER_HORIZON=1 IGOR_PLANT_GPU_STATS=1 \
+TERRAIN_CAPTURE_CASE=coastline TERRAIN_CAPTURE_VIEW=along-shore,along-shore-high \
+TERRAIN_CAPTURE_DIR=target/coast-cover-after \
+cargo test --release --locked --offline -p world-client terrain_material_sweep -- --ignored --nocapture
+```

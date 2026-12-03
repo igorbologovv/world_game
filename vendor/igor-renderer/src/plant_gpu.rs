@@ -70,7 +70,16 @@ struct TileDesc{offset:[f32;4],rotation:[f32;4],scale:[f32;4],lo:[f32;4],extent:
 #[derive(Clone,Copy,Pod,Zeroable)]
 struct Params{clip:[[f32;4];4],eye:[f32;4],right:[f32;4],up:[f32;4],forward:[f32;4],light:[f32;4],clearing:[f32;4],extent:[u32;4],tasks:[u32;4]}
 #[derive(Default,Debug)]
-pub struct PlantWork{pub patches:usize,pub cells:usize,pub upload_bytes:u64,pub cpu_ms:f64,pub resident_models:usize,pub pending_models:usize,pub deferred_instances:usize,pub cache_bytes:u64}
+pub struct PlantWork{pub patches:usize,pub cells:usize,pub upload_bytes:u64,pub cpu_ms:f64,pub resident_models:usize,pub pending_models:usize,pub deferred_instances:usize,pub cache_bytes:u64,pub cluster_points:usize}
+/// Ground-cover handoff from detailed patches to static, size-tagged point clusters.
+pub struct ClusterLod<'a> {
+    /// Compact clouds with each plant's span in the packed color's high byte, in units of 4/255 m.
+    pub patches: &'a [PlantPatch],
+    /// Start and end of the complementary fade from detailed ground cover, in meters.
+    pub detail_blend: [f32; 2],
+    /// Outer distance of the compact point stream, in meters.
+    pub reach: f32,
+}
 struct Buffer{gpu:wgpu::Buffer,capacity:u64}
 impl Buffer{
  fn new(d:&wgpu::Device,label:&str,size:u64,usage:wgpu::BufferUsages)->Self{
@@ -150,7 +159,7 @@ impl PlantRenderer{
  }
  /// Select a prefix from the progressive cloud, based on the projected surface
  /// area. There is no global point budget or triangle/coverage reconstruction.
- fn count(g:&PlantGeometry,p:&PlantPatch,view:&TerrainView,eye:DVec3)->usize{
+ fn count(g:&PlantGeometry,p:&PlantPatch,view:&TerrainView,eye:DVec3,cluster:bool)->usize{
   let scale=Vec3::from_array(p.scale).abs();
   let radius=(g.extent*scale).length()*0.5+0.25;
   let rotation=glam::Quat::from_array(p.rotation);
@@ -162,16 +171,21 @@ impl PlantRenderer{
   let x=center.dot(Vec3::from_array(view.right));let y=center.dot(Vec3::from_array(view.up));
   let ax=view.clip[0][0].abs();let ay=view.clip[1][1].abs();
   if ax*x.abs()>z+radius*(1.0+ax*ax).sqrt()+0.01||ay*y.abs()>z+radius*(1.0+ay*ay).sqrt()+0.01{return 0;}
-  let depth=(z-radius).max(0.05);
+  let depth = (z - radius * if cluster { 0.26 } else { 1.0 }).max(0.05);
   let density=(focal/depth).powi(2);
   let area=g.area*(scale.x*scale.y).max(scale.y*scale.z).max(scale.x*scale.z);
   // Extra samples counter projected holes for thin leaves; never splat >1 pixel.
   ((area*density*3.0).ceil() as usize).max(128).min(g.points.len())
  }
  pub fn prepare(&mut self,d:&wgpu::Device,q:&wgpu::Queue,_encoder:&mut wgpu::CommandEncoder,key:PipelineKey,view:TerrainView,patches:&[PlantPatch],time:f32)->Result<PlantWork>{
+  self.prepare_with_clusters(d,q,key,view,patches,time,None)
+ }
+ /// Prepare detail patches and optional ground clusters in the same point pass.
+ pub fn prepare_with_clusters(&mut self,d:&wgpu::Device,q:&wgpu::Queue,key:PipelineKey,view:TerrainView,patches:&[PlantPatch],time:f32,clusters:Option<ClusterLod<'_>>)->Result<PlantWork>{
   let clock=Instant::now();
   for page in &mut self.pages{page.bind=None;page.vertices=0;}
-  if patches.is_empty()||view.size.contains(&0){return Ok(PlantWork::default());}
+  let ground = clusters.as_ref().map_or(&[][..], |lod| lod.patches);
+  if (patches.is_empty() && ground.is_empty()) || view.size.contains(&0){return Ok(PlantWork::default());}
   let limits=d.limits();let limit=u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
   self.frame=self.frame.wrapping_add(1);
   let eye=DVec3::from_array(view.eye);
@@ -179,15 +193,15 @@ impl PlantRenderer{
   if page_bytes<16{return Err("plant page size unsupported".into());}
   // Keep the entire currently streamed set protected, including off-screen
   // instances. A camera turn therefore cannot evict their models.
-  let active:HashSet<_>=patches.iter().map(|p|identity(&p.geometry)).collect();
+  let active:HashSet<_>=patches.iter().chain(ground).map(|p|identity(&p.geometry)).collect();
   for id in &active{if let Some(r)=self.resident.get_mut(id){r.last_used=self.frame;}}
   let mut visible=Vec::new();
   let mut needed=HashMap::<usize,(Arc<PlantGeometry>,f64)>::new();
-  for (i,p) in patches.iter().enumerate(){
+  for (p,cluster) in patches.iter().map(|p|(p,false)).chain(ground.iter().map(|p|(p,true))){
    if p.coverage<=0.0||p.geometry.points.is_empty(){continue;}
-   let n=Self::count(&p.geometry,p,&view,eye);
+   let n=Self::count(&p.geometry,p,&view,eye,cluster);
    if n==0{continue;}
-   visible.push((i,n));
+   visible.push((p,n,cluster));
    let id=identity(&p.geometry);
    let dist=eye.distance_squared(DVec3::from_array(p.anchor));
    needed.entry(id).and_modify(|v|v.1=v.1.min(dist)).or_insert_with(||(Arc::clone(&p.geometry),dist));
@@ -233,9 +247,9 @@ impl PlantRenderer{
   }
   let mut tiles:Vec<Vec<TileDesc>>=(0..self.pages.len()).map(|_|Vec::new()).collect();
   let mut jobs:Vec<Vec<[u32;2]>>=(0..self.pages.len()).map(|_|Vec::new()).collect();
-  let mut selected=0usize;let mut deferred=0usize;
-  for (index,n) in visible{
-   let p=&patches[index];let g=&p.geometry;
+  let mut selected=0usize;let mut deferred=0usize;let mut cluster_points=0usize;
+  for (p,n,cluster) in visible{
+   let g=&p.geometry;
    let Some(r)=self.resident.get(&identity(g)) else{deferred+=1;continue;};
    // A newly streamed model waits for its requested prefix, never draws
    // uninitialized storage. Once resident, its density is unchanged.
@@ -243,11 +257,13 @@ impl PlantRenderer{
    let (page,offset)=(r.page,r.offset);
    let id=u32::try_from(tiles[page].len())?;let n32=u32::try_from(n)?;
    tiles[page].push(TileDesc{offset:(DVec3::from_array(p.anchor)-eye).as_vec3().extend(p.coverage).to_array(),rotation:p.rotation,
-    scale:Vec3::from_array(p.scale).extend(p.phase).to_array(),lo:g.min.extend(0.0).to_array(),extent:g.extent.extend(0.0).to_array(),data:[offset,n32,u32::from(p.instance_wind),0]});
+    scale:Vec3::from_array(p.scale).extend(p.phase).to_array(),lo:g.min.extend(0.0).to_array(),extent:g.extent.extend(0.0).to_array(),data:[offset,n32,u32::from(p.instance_wind),u32::from(cluster)]});
    for start in (0..n32).step_by(128){jobs[page].push([id,start]);}
    selected+=n;
+   if cluster { cluster_points += n; }
   }
-  let params=Params{clip:view.clip,eye:eye.as_vec3().extend(view.radius).to_array(),right:Vec3::from_array(view.right).extend(0.0).to_array(),up:Vec3::from_array(view.up).extend(0.0).to_array(),forward:Vec3::from_array(view.forward).extend(0.0).to_array(),light:Vec3::from_array(view.sun).extend(view.exposure).to_array(),clearing:[time,0.0,0.0,0.0],extent:[view.size[0],view.size[1],0,0],tasks:[0,0,u32::from(view.debug),0]};
+  let settings = clusters.map_or([time, 0.0, 0.0, 0.0], |lod| [time, lod.detail_blend[0], lod.detail_blend[1], lod.reach]);
+  let params=Params{clip:view.clip,eye:eye.as_vec3().extend(view.radius).to_array(),right:Vec3::from_array(view.right).extend(0.0).to_array(),up:Vec3::from_array(view.up).extend(0.0).to_array(),forward:Vec3::from_array(view.forward).extend(0.0).to_array(),light:Vec3::from_array(view.sun).extend(view.exposure).to_array(),clearing:settings,extent:[view.size[0],view.size[1],0,0],tasks:[0,0,u32::from(view.debug),0]};
   q.write_buffer(&self.uniform.gpu,0,bytemuck::bytes_of(&params));
   for (i,page) in self.pages.iter_mut().enumerate(){
    if jobs[i].is_empty(){continue;}
@@ -268,7 +284,7 @@ impl PlantRenderer{
     multisample:wgpu::MultisampleState{count:key.samples,..Default::default()},multiview_mask:None,cache:None})
   });
 
-  Ok(PlantWork{patches:patches.len(),cells:selected,upload_bytes:uploaded,cpu_ms:clock.elapsed().as_secs_f64()*1000.0,resident_models:self.resident.len(),pending_models:pending,deferred_instances:deferred,cache_bytes:self.pages.len() as u64*page_bytes})
+  Ok(PlantWork{patches:patches.len()+ground.len(),cells:selected,upload_bytes:uploaded,cpu_ms:clock.elapsed().as_secs_f64()*1000.0,resident_models:self.resident.len(),pending_models:pending,deferred_instances:deferred,cache_bytes:self.pages.len() as u64*page_bytes,cluster_points})
  }
  pub fn draw(&self,pass:&mut wgpu::RenderPass<'_>,key:PipelineKey){
   if let Some(pipeline)=self.draws.get(&key){

@@ -54,7 +54,7 @@ pub const GROUND_COVER_LAYERS: usize = 6;
 pub struct GroundCoverLayout {
     /// Two tangent-plane layers per scale, ordered from finest to coarsest.
     pub layers: [CanopyCascade; GROUND_COVER_LAYERS],
-    /// Point-to-ground fade distances in XY and planet atlas opacity in Z.
+    /// Legacy fade distances in XY, planet atlas opacity in Z, and screen-size handoff in W.
     pub fade: Vec4,
 }
 

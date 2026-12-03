@@ -1,5 +1,6 @@
 //! Bounded ground-cover streaming, with two batched LODs at shared plant roots.
 
+pub(super) mod distant;
 mod ecology;
 mod horizon;
 mod plant_assets;
@@ -170,6 +171,7 @@ pub(super) fn install(app: &mut App) {
             Update,
             (plant_assets::finish, stream).chain().after(WorldMovement),
         );
+    distant::install(app);
     horizon::install(app);
 }
 
@@ -643,79 +645,174 @@ fn background(
     sites: &[(Site, &plant_assets::Model)],
     blooms: &mut Vec<(Vec3, f32, f32)>,
 ) -> MeshBuilder {
+    let mut mesh = MeshBuilder::default();
+    visit_background(
+        key,
+        heights,
+        origin,
+        inverse,
+        sites,
+        |plant, kind, wet, rng| {
+            if let Some(crowns) = kind.emit(&plant, &mut mesh, rng, wet) {
+                blooms.extend(crowns.map(|point| {
+                    (
+                        plant.root + point,
+                        (point.y * 0.11).clamp(0.0, 0.17),
+                        plant.phase,
+                    )
+                }));
+            }
+        },
+    );
+    mesh
+}
+
+fn visit_background(
+    key: Patch,
+    heights: &SurfaceHeights,
+    origin: DVec3,
+    inverse: Quat,
+    sites: &[(Site, &plant_assets::Model)],
+    mut visit: impl FnMut(Plant, BackgroundKind, f32, &mut Random),
+) {
     let up = origin.normalize();
     let patch_height = origin.length() - RADIUS;
     let (east, north) = tangent_basis(up);
     let wet = 0.51 + noise3(up.as_vec3() * 5.8 + Vec3::new(17.3, -4.7, 11.8));
     let temperature = 1.07 - 0.78 * up.y.abs() as f32 - patch_height.max(0.0) as f32 / 16_000.0;
-    let mut mesh = MeshBuilder::default();
+    let mut triangles = 0;
     let mut rng = Random::new(key.seed());
-    for y in 0..SAMPLE_GRID {
-        for x in 0..SAMPLE_GRID {
-            // Leave enough room for one legacy plant, including a fern.
-            if mesh.indices.len() / 3 + 216 > MAX_BACKGROUND_TRIANGLES {
-                return mesh;
-            }
-            let choice = rng.unit();
-            let offset = (DVec2::new(f64::from(x) + rng.unit64(), f64::from(y) + rng.unit64()))
-                / f64::from(SAMPLE_GRID);
-            let direction = key.direction(offset);
-            let Some(elevation) = heights.sample(direction) else {
+    let distribute = distant::enabled();
+    let phase = (key.seed() % u64::from(SAMPLE_GRID * SAMPLE_GRID)) as u32;
+    for sample in 0..SAMPLE_GRID * SAMPLE_GRID {
+        let cell = if distribute {
+            distributed_cell(sample, phase)
+        } else {
+            sample
+        };
+        let (x, y) = (cell % SAMPLE_GRID, cell / SAMPLE_GRID);
+        // Leave enough room for one legacy plant, including a fern.
+        if triangles + 216 > MAX_BACKGROUND_TRIANGLES {
+            return;
+        }
+        let choice = rng.unit();
+        let offset = (DVec2::new(f64::from(x) + rng.unit64(), f64::from(y) + rng.unit64()))
+            / f64::from(SAMPLE_GRID);
+        let direction = key.direction(offset);
+        let Some(elevation) = heights.sample(direction) else {
+            continue;
+        };
+        if !(1.35..3200.0).contains(&elevation)
+            || heights.open_water_at(direction, elevation).is_some()
+        {
+            continue;
+        }
+        let slope_step = 3.0 / RADIUS;
+        let east_height = heights
+            .sample((direction + east * slope_step).normalize())
+            .unwrap_or(elevation);
+        let north_height = heights
+            .sample((direction + north * slope_step).normalize())
+            .unwrap_or(elevation);
+        if (east_height - elevation).hypot(north_height - elevation) > 2.15 {
+            continue;
+        }
+        let bank = elevation < 9.0
+            || (choice < 0.22
+                && [east, north, -east, -north]
+                    .into_iter()
+                    .any(|axis| heights.is_river((direction + axis * (9.0 / RADIUS)).normalize())));
+        let ground = direction * (RADIUS + elevation);
+        if sites
+            .iter()
+            .any(|(site, _)| site.position.distance_squared(ground) < 1.05_f64.powi(2))
+        {
+            continue;
+        }
+        let cover = noise3(ground.as_vec3() * 0.21 + Vec3::new(4.1, 11.8, -7.3));
+        let density = (0.49 + 0.44 * wet + 1.34 * cover).clamp(0.12, 0.96);
+        let position = direction * (RADIUS + elevation - 0.13);
+        let root = inverse * (position - origin).as_vec3();
+        let plant = Plant {
+            root,
+            phase: rng.range(0.0, std::f32::consts::TAU),
+        };
+        let kind = if choice > density || (temperature < 0.16 && choice > 0.18) {
+            if choice >= density + 0.09 {
                 continue;
-            };
-            if !(1.35..3200.0).contains(&elevation)
-                || heights.open_water_at(direction, elevation).is_some()
-            {
-                continue;
             }
-            let slope_step = 3.0 / RADIUS;
-            let east_height = heights
-                .sample((direction + east * slope_step).normalize())
-                .unwrap_or(elevation);
-            let north_height = heights
-                .sample((direction + north * slope_step).normalize())
-                .unwrap_or(elevation);
-            if (east_height - elevation).hypot(north_height - elevation) > 2.15 {
-                continue;
-            }
-            let bank = elevation < 9.0
-                || (choice < 0.22
-                    && [east, north, -east, -north].into_iter().any(|axis| {
-                        heights.is_river((direction + axis * (9.0 / RADIUS)).normalize())
-                    }));
-            let ground = direction * (RADIUS + elevation);
-            if sites
-                .iter()
-                .any(|(site, _)| site.position.distance_squared(ground) < 1.05_f64.powi(2))
-            {
-                continue;
-            }
-            let cover = noise3(ground.as_vec3() * 0.21 + Vec3::new(4.1, 11.8, -7.3));
-            let density = (0.49 + 0.44 * wet + 1.34 * cover).clamp(0.12, 0.96);
-            let position = direction * (RADIUS + elevation - 0.13);
-            let root = inverse * (position - origin).as_vec3();
-            let plant = Plant {
-                root,
-                phase: rng.range(0.0, std::f32::consts::TAU),
-            };
-            if choice > density || (temperature < 0.16 && choice > 0.18) {
-                if choice < density + 0.09 {
-                    plant.gravel(&mut mesh, &mut rng, wet);
-                }
-            } else if bank {
-                plant.grass(&mut mesh, &mut rng, true, wet);
-            } else if sites.is_empty() && temperature > 0.33 && wet > 0.43 && choice < 0.18 {
-                plant.fern(&mut mesh, &mut rng);
-            } else if sites.is_empty() && temperature > 0.24 && choice < 0.27 {
-                blooms.extend(plant.flowers(&mut mesh, &mut rng).map(|point| {
-                    (plant.root + point, (point.y * 0.11).clamp(0.0, 0.17), plant.phase)
-                }));
-            } else {
-                plant.grass(&mut mesh, &mut rng, false, wet);
-            }
+            BackgroundKind::Gravel
+        } else if bank {
+            BackgroundKind::Reed
+        } else if sites.is_empty() && temperature > 0.33 && wet > 0.43 && choice < 0.18 {
+            BackgroundKind::Fern
+        } else if sites.is_empty() && temperature > 0.24 && choice < 0.27 {
+            BackgroundKind::Flower
+        } else {
+            BackgroundKind::Grass
+        };
+        triangles += kind.triangles();
+        visit(plant, kind, wet, &mut rng);
+    }
+}
+
+fn distributed_cell(sample: u32, phase: u32) -> u32 {
+    // A coprime stride visits the entire patch even when thick reeds exhaust
+    // the background budget. Scanline order left long, empty strips.
+    (sample * 37 + phase) % (SAMPLE_GRID * SAMPLE_GRID)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BackgroundKind {
+    Gravel,
+    Grass,
+    Reed,
+    Fern,
+    Flower,
+}
+
+impl BackgroundKind {
+    fn triangles(self) -> usize {
+        match self {
+            Self::Gravel => 15,
+            Self::Grass => 18,
+            Self::Reed => 42,
+            Self::Fern => 216,
+            Self::Flower => 64,
         }
     }
-    mesh
+
+    fn emit(
+        self,
+        plant: &Plant,
+        mesh: &mut MeshBuilder,
+        rng: &mut Random,
+        wet: f32,
+    ) -> Option<[Vec3; 4]> {
+        match self {
+            Self::Gravel => plant.gravel(mesh, rng, wet),
+            Self::Grass => plant.grass(mesh, rng, false, wet),
+            Self::Reed => plant.grass(mesh, rng, true, wet),
+            Self::Fern => plant.fern(mesh, rng),
+            Self::Flower => return Some(plant.flowers(mesh, rng)),
+        }
+        None
+    }
+
+    // Consume the same shape draws when instancing a compact template. Later
+    // roots depend on this stream, so the detailed and distant layouts agree.
+    fn advance(self, rng: &mut Random) {
+        let draws = match self {
+            Self::Gravel => 54,
+            Self::Grass => 36,
+            Self::Reed => 48,
+            Self::Fern => 12,
+            Self::Flower => 9,
+        };
+        for _ in 0..draws {
+            rng.next_u32();
+        }
+    }
 }
 
 struct Plant {
@@ -894,6 +991,32 @@ impl Plant {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_partial_background_budget_reaches_every_row_and_column() {
+        for phase in 0..SAMPLE_GRID * SAMPLE_GRID {
+            let cells: HashSet<_> = (0..SAMPLE_GRID * SAMPLE_GRID)
+                .map(|sample| distributed_cell(sample, phase))
+                .collect();
+            assert_eq!(cells.len() as u32, SAMPLE_GRID * SAMPLE_GRID);
+            let budgeted = (0..24).map(|sample| distributed_cell(sample, phase));
+            assert_eq!(
+                budgeted
+                    .clone()
+                    .map(|cell| cell / SAMPLE_GRID)
+                    .collect::<HashSet<_>>()
+                    .len() as u32,
+                SAMPLE_GRID
+            );
+            assert_eq!(
+                budgeted
+                    .map(|cell| cell % SAMPLE_GRID)
+                    .collect::<HashSet<_>>()
+                    .len() as u32,
+                SAMPLE_GRID
+            );
+        }
+    }
 
     #[test]
     fn ground_cover_patch_size_is_local_at_mars_radius() {
@@ -1139,19 +1262,32 @@ pub(super) fn blooms_near(cover: &GroundCover, eye: DVec3, radius: f64) -> Vec<B
     }).copied().filter(|bloom| eye.distance_squared(bloom.position) <= radius * radius).collect()
 }
 
-pub(super) fn point_patches(cover:&GroundCover,eye:DVec3,out:&mut Vec<igor_renderer::plant_gpu::PlantPatch>){
- let mut patches:Vec<_>=cover.patches.iter().collect();patches.sort_unstable_by_key(|(key,_)|**key);
- for (_,state) in patches{
-  let PatchState::Resident(p)=state else{continue;};
-  let distance=eye.distance(p.center) as f32;
-  let coverage=p.arrival*(1.0-super::lod::smoothstep(POINT_FADE_START,POINT_FADE_END,distance));
-  if coverage<=0.0{continue;}
-  for instance in &p.point_plants{
-   let mut instance=instance.clone();
-   // Preserve the original patch streaming fade. Shared clouds use
-   // independent per-instance screen density, not the old mesh LOD.
-   instance.coverage=coverage;
-   out.push(instance);
-  }
- }
+pub(super) fn point_patches(
+    cover: &GroundCover,
+    clusters: &distant::GroundClusters,
+    eye: DVec3,
+    out: &mut Vec<igor_renderer::plant_gpu::PlantPatch>,
+) {
+    let mut patches: Vec<_> = cover.patches.iter().collect();
+    patches.sort_unstable_by_key(|(key, _)| **key);
+    for (key, state) in patches {
+        let PatchState::Resident(p) = state else {
+            continue;
+        };
+        let distance = eye.distance(p.center) as f32;
+        let ordinary = 1.0 - super::lod::smoothstep(POINT_FADE_START, POINT_FADE_END, distance);
+        let [start, end] = distant::DETAIL_BLEND;
+        let reduced = 1.0 - super::lod::smoothstep(start, end, distance);
+        let coverage = p.arrival * (ordinary + (reduced - ordinary) * clusters.arrival(*key));
+        if coverage <= 0.0 {
+            continue;
+        }
+        for instance in &p.point_plants {
+            let mut instance = instance.clone();
+            // Preserve the original patch streaming fade. Shared clouds use
+            // independent per-instance screen density, not the old mesh LOD.
+            instance.coverage = coverage;
+            out.push(instance);
+        }
+    }
 }

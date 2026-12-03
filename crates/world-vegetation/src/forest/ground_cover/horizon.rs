@@ -126,7 +126,7 @@ fn setup(
         )),
         globe: images.add(atlas(GLOBE_SIDE, TextureViewDimension::Cube, 6)),
         layout: GroundCoverLayout {
-            fade: Vec4::new(far * 0.56, far, 0.0, 0.0),
+            fade: Vec4::new(far * 0.56, far, 0.0, f32::from(super::distant::enabled())),
             ..default()
         },
     });

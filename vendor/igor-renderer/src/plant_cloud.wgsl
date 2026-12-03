@@ -38,16 +38,32 @@ fn vs(@builtin(vertex_index) i:u32)->Out{
  let magnitude=max(abs(tile.scale.xyz),vec3<f32>(0.00001));
  let signed_scale=select(-magnitude,magnitude,tile.scale.xyz>=vec3<f32>(0.0));
  let normal=rotate((unpack4x8unorm(pt.z).xyz*2.0-1.0)/signed_scale,tile.rotation);
- return Out(clip,unpack4x8unorm(pt.w),vec4<f32>(normal,tile.offset.w),relative,pt.z>>24u);
+ let color=unpack4x8unorm(pt.w);
+ var coverage=tile.offset.w;
+ var material=pt.z>>24u;
+ if tile.data.w!=0u{
+  let focal=0.5*max(abs(p.clip[0].x)*f32(p.extent.x),abs(p.clip[1].y)*f32(p.extent.y));
+  // The spare color byte of a ground cluster stores a plant's physical span.
+  let pixels=color.a*4.0*focal/clip.w;
+  let distance=length(relative);
+  let detail=smoothstep(p.clearing.y,p.clearing.z,distance);
+  let outer=1.0-smoothstep(p.clearing.w*0.77,p.clearing.w,distance);
+  coverage*=detail*outer*smoothstep(0.82,1.55,pixels);
+  if coverage<=0.0{return invalid();}
+  material=6u;
+ }
+ return Out(clip,color,vec4<f32>(normal,coverage),relative,material);
 }
 @fragment
 fn fs(input:Out)->@location(0) vec4<f32>{
- let threshold=fract(52.9829189*fract(dot(floor(input.clip.xy),vec2<f32>(0.06711056,0.00583715))));
+ let noise=fract(52.9829189*fract(dot(floor(input.clip.xy),vec2<f32>(0.06711056,0.00583715))));
+ // The detailed and compact clouds use opposite ends of the same stable dither.
+ let threshold=select(noise,1.0-noise,input.material==6u);
  if threshold>=input.normal_fade.w{discard;}
  let normal=input.normal_fade.xyz/max(length(input.normal_fade.xyz),0.00001);
  var coverage=input.normal_fade.w;
  var sight=vec3<f32>(0.0);
- if input.material!=0u{
+ if input.material>0u&&input.material<6u{
   sight=-input.relative/max(length(input.relative),0.00001);
   // Keep the dither fixed in screen space, including across wing strokes.
   // The unfilled pixels retain the underlying scene and its depth.
@@ -64,7 +80,7 @@ fn fs(input:Out)->@location(0) vec4<f32>{
  let ambient=vec3<f32>(0.48,0.57,0.69)*(0.85+0.15*abs(dot(normal,radial)));
  let direct=vec3<f32>(1.05,0.93,0.73)*0.80*diffuse*daylight;
  var color=input.color.rgb*(ambient+direct);
- if input.material!=0u{
+ if input.material>0u&&input.material<6u{
   let half_vector=sun+sight;
   let half_dir=half_vector/max(length(half_vector),0.00001);
   let highlight=abs(dot(normal,half_dir));

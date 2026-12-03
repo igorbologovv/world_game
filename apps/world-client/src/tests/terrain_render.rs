@@ -42,6 +42,7 @@ fn terrain_material_sweep() {
     let output = Path::new(WORKSPACE_ROOT).join(output);
     fs::create_dir_all(&output).unwrap();
     let case = std::env::var("TERRAIN_CAPTURE_CASE").ok();
+    let view_filter = std::env::var("TERRAIN_CAPTURE_VIEW").ok();
 
     let assets = WorldAssets::new(Path::new(WORKSPACE_ROOT).join("assets"));
     let mut app = App::new();
@@ -112,17 +113,59 @@ fn terrain_material_sweep() {
         let poses: &[(&str, f64, f64)] = match site.name {
             "distant" => &[("aerial", 4800.0, 0.92)],
             "river-bank" => &[("ground", 2.35, 0.22), ("elevated", 36.0, 0.54)],
-            "coastline" | "lake-shore" => &[("ground", 2.35, 0.14), ("elevated", 62.0, 0.56)],
+            "coastline" => &[
+                ("ground", 2.35, 0.14),
+                ("elevated", 62.0, 0.56),
+                ("along-shore", 72.0, 0.26),
+                ("along-shore-high", 138.0, 0.27),
+            ],
+            "lake-shore" => &[("ground", 2.35, 0.14), ("elevated", 62.0, 0.56)],
             _ => &[("ground", 2.35, 0.24), ("elevated", 62.0, 0.72)],
         };
         for &(view, altitude, tilt) in poses {
-            let ground = set_camera(app.world_mut(), &site, altitude, tilt);
+            if view_filter
+                .as_deref()
+                .is_some_and(|filter| !filter.split(',').any(|name| view == name))
+            {
+                continue;
+            }
+            let along_shore;
+            let pose = if view.starts_with("along-shore") {
+                let palm = terrain_aligned_direction(PALM_COAST_REGION.spawn.direction);
+                let landward = (palm - site.direction * palm.dot(site.direction)).normalize();
+                let forward = (-site.direction.cross(landward) + landward * 0.13).normalize();
+                let heights = app.world().resource::<SurfaceHeights>();
+                let direction = (2..=90)
+                    .map(|step| project(site.direction, landward, f64::from(step) * 90.0))
+                    .find(|&up| {
+                        [0.0, 100.0, 220.0, 440.0].into_iter().all(|distance| {
+                            heights
+                                .sample(project(up, forward, distance))
+                                .is_some_and(|height| (4.0..28.0).contains(&height))
+                        })
+                    })
+                    .unwrap_or(palm);
+                let heading = (forward - direction * direction.dot(forward)).normalize();
+                along_shore = Site {
+                    direction,
+                    heading,
+                    ..site
+                };
+                &along_shore
+            } else {
+                &site
+            };
+            let ground = set_camera(app.world_mut(), pose, altitude, tilt);
             let label = format!("{}-{view}", site.name);
             println!(
                 "{label} direction={:?} surface={ground:.2}m",
                 site.direction
             );
-            for _ in 0..160 {
+            for _ in 0..if view.starts_with("along-shore") {
+                330
+            } else {
+                160
+            } {
                 render_frame(&mut app);
             }
             assert_material_pipeline(&app, "shaders/spherical.wesl");
@@ -352,29 +395,39 @@ fn assert_material_pipeline(app: &App, path: &'static str) {
 
 fn measure(app: &mut App, label: &str) {
     let opaque = DiagnosticPath::const_new("render/main_opaque_pass_3d/elapsed_gpu");
-    let measurement = |app: &App| {
+    let points = DiagnosticPath::const_new("render/igor_plant_material/elapsed_gpu");
+    let measurement = |app: &App, path: &DiagnosticPath| {
         app.world()
             .resource::<DiagnosticsStore>()
-            .get(&opaque)
+            .get(path)
             .and_then(|diagnostic| diagnostic.measurement())
             .map(|sample| (sample.time, sample.value))
     };
-    let mut previous = measurement(app).map(|sample| sample.0);
+    let mut previous = measurement(app, &opaque).map(|sample| sample.0);
+    let mut last_points = measurement(app, &points).map(|sample| sample.0);
     let mut frame_times = Vec::new();
     let mut opaque_times = Vec::new();
+    let mut point_times = Vec::new();
     for _ in 0..48 {
         let start = Instant::now();
         render_frame(app);
         frame_times.push(start.elapsed().as_secs_f64() * 1000.0);
-        if let Some((time, value)) = measurement(app) {
+        if let Some((time, value)) = measurement(app, &opaque) {
             if previous != Some(time) {
                 opaque_times.push(value);
                 previous = Some(time);
             }
         }
+        if let Some((time, value)) = measurement(app, &points) {
+            if last_points != Some(time) {
+                point_times.push(value);
+                last_points = Some(time);
+            }
+        }
     }
     frame_times.sort_by(f64::total_cmp);
     opaque_times.sort_by(f64::total_cmp);
+    point_times.sort_by(f64::total_cmp);
     assert!(
         !opaque_times.is_empty(),
         "GPU timestamps are required for the comparison"
@@ -385,4 +438,7 @@ fn measure(app: &mut App, label: &str) {
         frame_times[frame_times.len() / 2],
         frame_times[frame_times.len() * 95 / 100]
     );
+    if let Some(median) = point_times.get(point_times.len() / 2) {
+        println!("plant-gpu-timing,{label},{median:.3}");
+    }
 }
