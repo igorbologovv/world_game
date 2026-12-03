@@ -817,39 +817,28 @@ fn fragment(input: VertexOutput) -> FragmentOutput {
     let eye = position + (view.world_position.xyz - input.world_position.xyz);
     let sea_level = point_transition.w;
     let orbit_altitude = length(eye) - planet_radius - sea_level;
-    // Keep an orbital-color underlay throughout the overlap. At its upper
-    // boundary the point ocean is already the same color as this material.
-    let orbit_blend = smoothstep(2000.0, 12000.0, orbit_altitude);
-    if sea_level > -10000.0 && orbit_blend > 0.0 && height <= sea_level {
+    if sea_level > -10000.0 && orbit_altitude >= 12000.0 && height <= sea_level {
         let water_depth = max(sea_level - height, 0.0);
         let shallow = exp(-water_depth / 85.0);
-        // Match ocean.wgsl::orbital_water_color, including dielectric Fresnel.
-        let body = mix(vec3<f32>(0.012, 0.073, 0.105),
-                       vec3<f32>(0.032, 0.20, 0.19), shallow);
-        let toward_eye = normalize(eye - direction * (planet_radius + sea_level));
-        let ci = clamp(dot(direction, toward_eye), 0.0, 1.0);
-        let ct = sqrt(max(1.0 - (1.0 - ci*ci)/(1.333*1.333), 0.0));
-        let rs = (ci - 1.333*ct) / max(ci + 1.333*ct, 0.0001);
-        let rp = (1.333*ci - ct) / max(1.333*ci + ct, 0.0001);
-        let fresnel = 0.5 * (rs*rs + rp*rp);
+        let body = mix(vec3<f32>(0.012, 0.085, 0.145),
+                       vec3<f32>(0.035, 0.23, 0.23), shallow);
+        let toward_eye = normalize(eye - position);
+        let cos_view = clamp(dot(direction, toward_eye), 0.0, 1.0);
+        let fresnel = 0.0204 + 0.9796 * pow(1.0 - cos_view, 5.0);
         var sun = vec3<f32>(-0.57735, 0.57735, -0.57735);
         if lights.n_directional_lights > 0u {
             sun = normalize(lights.directional_lights[0].direction_to_light);
         }
         let ndl = max(dot(direction, sun), 0.0);
         let daylight = smoothstep(-0.09, 0.13, dot(direction, sun));
-        let reflected = reflect(-toward_eye, direction);
-        let h = clamp(dot(reflected, direction), 0.0, 1.0);
-        let sun_glow = pow(max(dot(reflected, sun), 0.0), 12.0);
-        let sky = mix(vec3<f32>(0.35, 0.43, 0.48),
-                      vec3<f32>(0.12, 0.20, 0.30), sqrt(h))
-            + vec3<f32>(0.78, 0.57, 0.34) * sun_glow * 0.32;
-        let half_vector = (sun + toward_eye) / max(length(sun + toward_eye), 0.000001);
+        let sky = mix(vec3<f32>(0.28, 0.37, 0.48),
+                      vec3<f32>(0.10, 0.18, 0.29), sqrt(cos_view));
+        let half_vector = normalize(sun + toward_eye + vec3<f32>(0.000001));
         let glint = pow(max(dot(direction, half_vector), 0.0), 96.0) * 0.32;
         let water = (mix(body * (0.50 + 0.50 * ndl), sky, fresnel)
             + vec3<f32>(1.0, 0.86, 0.70) * glint)
             * point_transition.y * mix(0.055, 1.0, daylight);
-        final_color = mix(final_color, vec4<f32>(water, 1.0), orbit_blend);
+        final_color = vec4<f32>(water, 1.0);
     }
 
     if terrain_debug_mode != 0u {

@@ -125,7 +125,7 @@ fn pace(view: Res<PresentationView>, mut limit: ResMut<FrameLimit>) {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage {
     WarmForest,
     WarmCoast,
@@ -156,10 +156,6 @@ struct Director {
     queued: bool,
     enter_on_launch: bool,
     stable_frames: u32,
-    stage_started: Instant,
-    last_warm_report: Instant,
-    route_prepared_at: Option<Instant>,
-    warm_visible: bool,
     elapsed: f64,
     chapter: usize,
     frame_times: Vec<f64>,
@@ -195,10 +191,6 @@ impl Director {
             queued: false,
             enter_on_launch: true,
             stable_frames: 0,
-            stage_started: Instant::now(),
-            last_warm_report: Instant::now(),
-            route_prepared_at: None,
-            warm_visible: false,
             elapsed: 0.0,
             chapter: 0,
             frame_times: Vec::with_capacity(1500),
@@ -215,8 +207,6 @@ impl Director {
     fn set_stage(&mut self, stage: Stage) {
         self.stage = stage;
         self.stable_frames = 0;
-        self.stage_started = Instant::now();
-        self.last_warm_report = self.stage_started;
     }
 
     fn stable(&mut self, ready: bool, frames: u32) -> bool {
@@ -276,9 +266,6 @@ fn plan(mut director: ResMut<Director>, forest: PresentationForest, heights: Res
                 Ok(route) => {
                     director.route = route;
                     director.prepared = true;
-                    director.route_prepared_at = Some(Instant::now());
-                    director.stage_started = Instant::now();
-                    info!("Cinematic route survey complete; warming selected coastal walking location");
                 }
                 Err(error) => {
                     error!("Cinematic route could not be cleared: {error}");
@@ -291,7 +278,6 @@ fn plan(mut director: ResMut<Director>, forest: PresentationForest, heights: Res
     let Some(trees) = forest.clearance(director.coast.forest_center(), 620.0) else {
         return;
     };
-    info!("Cinematic surveying route with {} tree clearance bounds", trees.len());
     let mut route = director.route.clone();
     let heights = heights.clone();
     director.survey = Some(AsyncComputeTaskPool::get().spawn(async move {
@@ -341,28 +327,6 @@ fn update(world: &mut World) {
             .get_resource::<ForestCanopy>()
             .is_some_and(|canopy| canopy.layout.fade.w >= 1.0);
 
-        // Warm-up used to leave a black window indefinitely if a coastal
-        // site had no resident plant patch or route/pipeline readiness stalled.
-        if matches!(director.stage, Stage::WarmForest | Stage::WarmCoast | Stage::WarmOrbit) {
-            let age = director.stage_started.elapsed();
-            if !director.warm_visible && age >= Duration::from_secs(8) {
-                reveal_window(world, &director);
-                director.warm_visible = true;
-            }
-            if director.last_warm_report.elapsed() >= Duration::from_secs(5) {
-                info!("Cinematic warm-up {:?}: route={} survey={} terrain={} gpu={} forest={} ground={} canopy={}",
-                    director.stage, director.prepared, director.survey.is_some(), mesh_ready, gpu,
-                    forest_ready, director.ground_ready, canopy_ready);
-                director.last_warm_report = Instant::now();
-            }
-            if age >= Duration::from_secs(90) {
-                error!("Cinematic warm-up timed out in {:?}; route={} terrain={} gpu={} forest={} ground={} canopy={}. Escape restores gameplay.",
-                    director.stage, director.prepared, mesh_ready, gpu, forest_ready, director.ground_ready, canopy_ready);
-                director.set_stage(Stage::Failed);
-                reveal_window(world, &director);
-                return;
-            }
-        }
         let walking = director.stage == Stage::Playing && director.route.is_walking(director.elapsed);
         let mut pose = match director.stage {
             Stage::WarmForest => {
@@ -371,16 +335,9 @@ fn update(world: &mut World) {
                     reveal_window(world, &director);
                     return;
                 }
-                // An open beach may legitimately have no nearby plants.
-                // Give ground cover time to stream, but never block on a
-                // nonempty patch forever. Keep mesh/GPU/route gates strict.
-                let cover_wait_done = director.route_prepared_at.is_some_and(|at| at.elapsed() >= Duration::from_secs(15));
-                let ready = director.prepared && mesh_ready && gpu && forest_ready
-                    && (director.ground_ready || cover_wait_done);
+                let ready =
+                    director.prepared && mesh_ready && gpu && forest_ready && director.ground_ready;
                 if director.stable(ready, 16) {
-                    if !director.ground_ready {
-                        warn!("Cinematic coastal walking site has no ready plant patch after warm-up; continuing with resident terrain and forest");
-                    }
                     director.set_stage(Stage::WarmCoast);
                     info!("Cinematic forest and nearby terrain ready");
                 }
@@ -531,8 +488,6 @@ fn enter(world: &mut World, director: &mut Director) -> bool {
     });
     director.enter_on_launch = false;
     director.queued = false;
-    director.warm_visible = false;
-    director.route_prepared_at = director.prepared.then(Instant::now);
     director.set_stage(Stage::WarmForest);
     info!("Cinematic warming renderer and preloading route at {:?}", director.coast.up);
     true

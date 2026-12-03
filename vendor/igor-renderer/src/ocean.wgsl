@@ -1979,11 +1979,7 @@ fn generate_ocean(
             // and its foam/optics are unchanged below 2 km camera altitude.
             let orbit_blend = smoothstep(2000.0, ORBIT_OCEAN_ALTITUDE, p.radial.w);
             if orbit_blend > 0.0 {
-                // Both modes evaluate the same mean sea-level palette.
-                // The terrain material provides a matching underlay where
-                // coarse depth or coverage rejects individual ocean pixels.
-                let orbit_up = radial(mean_position(at));
-                color = mix(color, orbital_water_color(ray, orbit_up, global_bed(orbit_up)), orbit_blend);
+                color = mix(color, orbital_water_color(ray, resolved_up, global_bed(resolved_up)), orbit_blend);
             }
         }
         if p.sun.w <= 0.5 {
