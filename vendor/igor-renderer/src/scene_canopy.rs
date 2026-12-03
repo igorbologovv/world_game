@@ -425,6 +425,7 @@ pub(super) struct Canopy {
     pub padding: f32,
 }
 
+#[derive(Default)]
 pub(super) struct Template {
     wood: Vec<Sample>,
     leaf: Vec<Sample>,

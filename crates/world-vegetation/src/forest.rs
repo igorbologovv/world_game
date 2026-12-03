@@ -12,6 +12,7 @@ mod palm;
 mod placement;
 mod streaming;
 mod textures;
+mod tropical_hd;
 
 use bevy::{
     asset::RenderAssetUsages,

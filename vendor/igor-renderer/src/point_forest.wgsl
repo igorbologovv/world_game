@@ -43,6 +43,7 @@ fn coarse_dims()->vec2<u32>{return (padded()+15u)/16u;}
 fn fine_base()->u32{return count()*2u+4u;}
 fn coarse_base()->u32{return fine_base()+fine_dims().x*fine_dims().y;}
 fn stable_normals()->bool{return (u32(p.atmosphere.y)&1024u)!=0u;}
+fn mixed_clouds()->bool{return (u32(p.atmosphere.y)&2048u)!=0u;}
 fn normal_base()->u32{return coarse_base()+coarse_dims().x*coarse_dims().y;}
 fn marks_base()->u32{return normal_base()+select(0u,count(),stable_normals());}
 @compute @workgroup_size(8,8)
@@ -178,7 +179,7 @@ fn deform_wind(rest:vec3<f32>,point_word:u32,job:Job)->vec3<f32>{
  var flutter=0.0;
  var vertical=0.0;
  if job.wind.w>0.0{
-  let color=unpack4x8unorm(palette[select(((job.pad>>16u)&127u)*256u,0u,p.lighting.w>3.5)+(point_word>>24u)]).rgb;
+  let color=unpack4x8unorm(palette[select(((job.pad>>16u)&127u)*256u,0u,p.lighting.w>3.5||mixed_clouds())+(point_word>>24u)]).rgb;
   // A color proxy, not semantic material data. Green and cyan foliage
   // receives more flutter; brown/grey wood mostly follows coherent bend.
   let leaf=clamp((min(color.g, max(color.g,color.b)*0.9)-color.r-0.025)*9.0,0.0,1.0);
@@ -338,6 +339,18 @@ fn local_sample(b:Block,j:u32,check_mask:bool,layer:u32)->LocalSample{
  let q=vec3<f32>(f32(pt&255u),f32((pt>>8u)&255u),f32((pt>>16u)&255u))/255.0;
  return LocalSample(b.lo+q*(b.hi-b.lo),pt,vec3<f32>(0.0),true,0u,vec2<f32>(0.0));
 }
+fn point_owner(s:LocalSample,b:Block,job:Job)->u32{
+ let tree=job.pad&65535u;
+ if p.lighting.w>1.5{
+  var color=s.rgb;
+  if p.lighting.w>2.5{color=detailed_rgb(s.descriptor,s.bary);}
+  let c=vec3<u32>(round(color*vec3<f32>(31.0,63.0,31.0)));
+  return (tree<<16u)|c.x|(c.y<<5u)|(c.z<<11u);
+ }
+ let shell=(b.count&0x80000000u)!=0u&&job.band>=1u;
+ if mixed_clouds(){return (tree<<16u)|(s.word>>24u)|select(0u,32768u,shell);}
+ return (job.pad<<8u)|(s.word>>24u)|select(0u,0x80000000u,shell);
+}
 fn sun_right()->vec3<f32>{return normalize(cross(vec3<f32>(0.0,1.0,0.0),p.sun.xyz));}
 fn sun_up()->vec3<f32>{return cross(p.sun.xyz,sun_right());}
 fn sun_region(cascade:u32)->vec4<f32>{return select(p.shadow0,p.shadow1,cascade==1u);}
@@ -469,16 +482,7 @@ fn paint(g:vec3<u32>,lane:u32,color_pass:bool,band:u32){
   if color_pass{if atomicLoad(&pixels[at])==key{
     // Depth is final; only check alpha coverage for depth winners.
     if p.lighting.w>2.5&&!mask_coverage(sample_point.descriptor,sample_point.bary){continue;}
-   // job.pad: tree ID in low 16 bits and model ID in next 7.
-   let shell=select(0u,0x80000000u,(local_block.count&0x80000000u)!=0u&&job.band>=1u);
-   if p.lighting.w>1.5{
-    var color=sample_point.rgb;
-    // Same mask in all passes: no second alpha rejection after depth wins.
-    if p.lighting.w>2.5{color=detailed_rgb(sample_point.descriptor,sample_point.bary);}
-    let c=vec3<u32>(round(color*vec3<f32>(31.0,63.0,31.0)));
-    let rgb=c.x|(c.y<<5u)|(c.z<<11u);
-    atomicMin(&pixels[count()+at],((job.pad&65535u)<<16u)|rgb);
-   }else{atomicMin(&pixels[count()+at],(job.pad<<8u)|(pt>>24u)|shell);}
+   atomicMin(&pixels[count()+at],point_owner(sample_point,local_block,job));
   }}
   else{
    if early_z{
@@ -514,8 +518,17 @@ fn depth3(@builtin(workgroup_id) g:vec3<u32>,@builtin(local_invocation_index) la
 fn owner(@builtin(workgroup_id) g:vec3<u32>,@builtin(local_invocation_index) lane:u32){paint(g,lane,true,0u);}
 // The owner stores palette index, instance identity, model identity and shell bit.
 // All pages bind the same global palette, so resolve can read any owner.
-fn owner_tree(o:u32)->u32{return select((o>>8u)&65535u,o>>16u,p.lighting.w>1.5);}
+fn owner_tree(o:u32)->u32{return select((o>>8u)&65535u,o>>16u,p.lighting.w>1.5||mixed_clouds());}
+fn owner_color_info(o:u32)->u32{
+ if (u32(p.atmosphere.y)&4096u)==0u||o==EMPTY{return 0u;}
+ // Resolve binding 3 holds dense palettes followed by palette IDs and flags.
+ return palette[32768u+owner_tree(o)];
+}
+fn captured_rgb(o:u32)->bool{return (owner_color_info(o)&256u)!=0u;}
+fn raw_scan_preview()->bool{return (u32(p.atmosphere.y)&8192u)!=0u;}
 fn owner_rgb(o:u32)->vec3<f32>{
+ let dense=owner_color_info(o)&255u;
+ if dense!=0u{return unpack4x8unorm(palette[(dense-1u)*256u+(o&255u)]).rgb;}
  if p.lighting.w>1.5{return vec3<f32>(f32(o&31u)/31.0,f32((o>>5u)&63u)/63.0,f32((o>>11u)&31u)/31.0);}
  return unpack4x8unorm(palette[((o>>24u)&127u)*256u+(o&255u)]).rgb;
 }
@@ -524,7 +537,11 @@ fn sample_at(q:vec2<i32>)->Sample{
  if any(q<vec2<i32>(0))||any(q>=vec2<i32>(padded())){return Sample(EMPTY,EMPTY);}
  let i=index(vec2<u32>(q));return Sample(atomicLoad(&pixels[i]),atomicLoad(&pixels[count()+i]));
 }
-fn shell_sample(s:Sample)->bool{return p.lighting.w<1.5&&s.d!=EMPTY&&s.owner!=EMPTY&&(s.owner&0x80000000u)!=0u;}
+fn shell_sample(s:Sample)->bool{
+ if s.d==EMPTY||s.owner==EMPTY{return false;}
+ if mixed_clouds(){return (owner_color_info(s.owner)&255u)!=0u&&(s.owner&32768u)!=0u;}
+ return p.lighting.w<1.5&&(s.owner&0x80000000u)!=0u;
+}
 // Interpolate only between two measured outer-shell points of the same tree.
 // A bounded gap, depth agreement and color agreement prevent most false bridges.
 // No synthetic samples feed Hi-Z or any subsequent reconstruction.
@@ -625,15 +642,25 @@ fn surface_tangent(q:vec2<i32>,dir:vec2<i32>,z:f32,owner_id:u32)->vec4<f32>{
  if vb{return vec4<f32>(point_world(q+dir,zb)-origin,1.0);}
  return vec4<f32>(0.0);
 }
-fn surface_normal(q:vec2<i32>,z:f32,owner_id:u32)->vec4<f32>{
+fn surface_normal(q:vec2<i32>,z:f32,owner_id:u32,reach:i32)->vec4<f32>{
  if owner_id==EMPTY{return vec4<f32>(0.0,1.0,0.0,0.0);}
- let x=surface_tangent(q,vec2<i32>(1,0),z,owner_id);
- let y=surface_tangent(q,vec2<i32>(0,1),z,owner_id);
+ let x=surface_tangent(q,vec2<i32>(reach,0),z,owner_id);
+ let y=surface_tangent(q,vec2<i32>(0,reach),z,owner_id);
  let n=cross(x.xyz,y.xyz);let n2=dot(n,n);
  if x.w*y.w==0.0||n2<1e-14{return vec4<f32>(0.0,1.0,0.0,0.0);}
  var normal=n*inverseSqrt(n2);
  if dot(normal,p.forward.xyz)>0.0{normal=-normal;}
  return vec4<f32>(normal,1.0);
+}
+fn scan_normal(q:vec2<i32>,z:f32,owner_id:u32)->vec4<f32>{
+ let fine=surface_normal(q,z,owner_id,1);
+ let wide=surface_normal(q,z,owner_id,2);
+ if fine.w==0.0{return vec4<f32>(wide.xyz,0.5*wide.w);}
+ if wide.w==0.0{return vec4<f32>(fine.xyz,0.5);}
+ let agreement=dot(fine.xyz,wide.xyz);
+ if abs(agreement)<0.7{return vec4<f32>(fine.xyz,0.35);}
+ let aligned=select(-wide.xyz,wide.xyz,agreement>=0.0);
+ return vec4<f32>(normalize(fine.xyz+aligned),abs(agreement));
 }
 fn ambient_visibility(q:vec2<i32>,z:f32)->f32{
  if p.lighting.y<0.5{return 1.0;}
@@ -664,13 +691,66 @@ fn shade_surface(rgb:vec3<f32>,world:vec3<f32>,n:vec4<f32>,ao:f32,ground:bool)->
  let transmission=vec3<f32>(0.12,0.19,0.045)*leaf*(0.25+0.75*vis);
  return sqrt(clamp(rgb*rgb*(ambient+direct+transmission),vec3<f32>(0.0),vec3<f32>(1.0)));
 }
+fn srgb_to_linear(c:vec3<f32>)->vec3<f32>{
+ return select(c/12.92,pow((c+0.055)/1.055,vec3<f32>(2.4)),c>vec3<f32>(0.04045));
+}
+fn linear_to_srgb(linear:vec3<f32>)->vec3<f32>{
+ let c=clamp(linear,vec3<f32>(0.0),vec3<f32>(1.0));
+ return select(c*12.92,1.055*pow(c,vec3<f32>(1.0/2.4))-0.055,c>vec3<f32>(0.0031308));
+}
+fn shade_scan(rgb:vec3<f32>,world:vec3<f32>,n:vec4<f32>,ao:f32)->vec3<f32>{
+ // The scan's photographed RGB already has shadows and ambient light.
+ // Add only a bounded, neutral response to the current sun and shadows.
+ // Treat measured foliage surfaces as two-sided because screen normals
+ // face the camera and do not tell us which side of a leaf is visible.
+ let facing=mix(0.55,abs(dot(n.xyz,p.sun.xyz)),n.w);
+ let daylight=smoothstep(-0.04,0.15,p.sun.y);
+ let vis=shadow_visibility(world,facing);
+ let gain=(1.0+0.22*daylight*(facing*vis-0.55))*mix(1.0,ao,0.12);
+ return linear_to_srgb(srgb_to_linear(rgb)*gain);
+}
+fn clipped_highlight(rgb:vec3<f32>)->bool{
+ let lo=min(rgb.r,min(rgb.g,rgb.b));
+ let hi=max(rgb.r,max(rgb.g,rgb.b));
+ return lo>=247.0/255.0&&hi-lo<=8.0/255.0;
+}
+fn scan_highlight_filter(q:vec2<i32>,z:f32,owner_id:u32,rgb:vec3<f32>)->vec3<f32>{
+ if !clipped_highlight(owner_rgb(owner_id)){return rgb;}
+ // Require several unclipped, depth-compatible neighbors before
+ // recovering a clipped spot. Preserve coherent white areas, silhouettes
+ // and real holes, and never sample the background or another tree.
+ let offsets=array<vec2<i32>,12>(
+  vec2<i32>(1,0),vec2<i32>(-1,0),vec2<i32>(0,1),vec2<i32>(0,-1),
+  vec2<i32>(1,1),vec2<i32>(1,-1),vec2<i32>(-1,1),vec2<i32>(-1,-1),
+  vec2<i32>(2,0),vec2<i32>(-2,0),vec2<i32>(0,2),vec2<i32>(0,-2));
+ let tolerance=clamp(0.012+2.5*z/p.screen.z,0.02,0.12);
+ var sum=vec3<f32>(0.0);var weights=0.0;
+ var valid=0u;var support=0u;var close_support=0u;
+ for(var i=0u;i<12u;i++){
+  let s=sample_at(q+offsets[i]);
+  if !same_tree(s,owner_id){continue;}
+  let dz=abs(bitcast<f32>(s.d)-z);
+  if dz>=tolerance{continue;}
+  valid+=1u;
+  let c=owner_rgb(s.owner);
+  if max(c.r,max(c.g,c.b))>=0.90{continue;}
+  support+=1u;
+  if i<8u{close_support+=1u;}
+  let d=vec2<f32>(offsets[i]);
+  let w=(1.0-dz/tolerance)/(1.0+dot(d,d));
+  sum+=srgb_to_linear(c)*w;weights+=w;
+ }
+ if support<3u||close_support<2u||support*3u<valid*2u||weights<=0.0{return rgb;}
+ return linear_to_srgb(sum/weights);
+}
 // Distance-weighted bilateral color filter. Only measured samples of the
 // same tree contribute, and no new coverage or depth is synthesized.
-fn far_filter(q:vec2<i32>,depth:f32,owner_id:u32,rgb:vec3<f32>)->vec3<f32>{
+fn far_filter(q:vec2<i32>,depth:f32,owner_id:u32,rgb:vec3<f32>,scan:bool)->vec3<f32>{
  if (u32(p.atmosphere.y)&64u)==0u||depth<=128.0||owner_id==EMPTY{return rgb;}
  let strength=0.85*smoothstep(128.0,512.0,depth);
  let tolerance=clamp(3.0*depth/p.screen.z,0.25,3.0);
  var sum=rgb*rgb*2.0;var weights=2.0;
+ if scan{sum=srgb_to_linear(rgb)*2.0;}
  for(var y=-1;y<=1;y++){for(var x=-1;x<=1;x++){
   if x==0&&y==0{continue;}
   let s=sample_at(q+vec2<i32>(x,y));
@@ -679,8 +759,11 @@ fn far_filter(q:vec2<i32>,depth:f32,owner_id:u32,rgb:vec3<f32>)->vec3<f32>{
   if dz>=tolerance{continue;}
   let c=owner_rgb(s.owner);let dc=c-rgb;
   let w=(1.0-dz/tolerance)/(1.0+4.0*dot(dc,dc)+0.5*f32(x*x+y*y));
-  sum+=c*c*w;weights+=w;
+  var linear=c*c;
+  if scan{linear=srgb_to_linear(c);}
+  sum+=linear*w;weights+=w;
  }}
+ if scan{return linear_to_srgb(mix(srgb_to_linear(rgb),sum/weights,strength));}
  return mix(rgb,sqrt(sum/weights),strength);
 }
 // Output only measured forest coverage. The host owns ground, sky, fog,
@@ -697,21 +780,32 @@ fn finish_pixel(id:vec2<u32>,center:vec2<i32>,depth_key:u32,base_rgb:vec3<f32>,o
   return;
  }
  let depth=bitcast<f32>(z);
- rgb=far_filter(winner_q,depth,owner_id,rgb);
+ let scan=captured_rgb(owner_id);
+ if scan&&raw_scan_preview(){
+  textureStore(result,vec2<i32>(id),vec4<f32>(owner_rgb(owner_id),1.0));
+  textureStore(depth_out,vec2<i32>(id),vec4<f32>(min(p.eye_near.w/depth,1.0),0.0,0.0,0.0));
+  return;
+ }
+ rgb=far_filter(winner_q,depth,owner_id,rgb,scan);
+ if scan{rgb=scan_highlight_filter(winner_q,depth,owner_id,rgb);}
  let world=point_world(winner_q,depth);
  if p.lighting.x>0.5{
-  var n=vec4<f32>(0.0,1.0,0.0,0.0);
-  var have_normal=false;
-  if stable_normals()&&owner_id!=EMPTY{
-   let code=atomicLoad(&pixels[normal_base()+index(vec2<u32>(winner_q))]);
-   if code!=0u{
-    // Keep source orientation: no view-dependent flipping or density-based
-    // normal reconstruction. Leaf wrapping remains in shade_surface.
-    n=vec4<f32>(oct_decode(code-1u),1.0);have_normal=true;
+  let ao=ambient_visibility(winner_q,depth);
+  if scan{
+   rgb=shade_scan(rgb,world,scan_normal(winner_q,depth,owner_id),ao);
+  }else{
+   var n=vec4<f32>(0.0,1.0,0.0,0.0);
+   var have_normal=false;
+   if stable_normals()&&owner_id!=EMPTY{
+    let code=atomicLoad(&pixels[normal_base()+index(vec2<u32>(winner_q))]);
+    if code!=0u{
+     // Keep the source orientation of scanned-in recipe normals.
+     n=vec4<f32>(oct_decode(code-1u),1.0);have_normal=true;
+    }
    }
+   if !have_normal{n=surface_normal(winner_q,depth,owner_id,1);}
+   rgb=shade_surface(rgb,world,n,ao,false);
   }
-  if !have_normal{n=surface_normal(winner_q,depth,owner_id);}
-  rgb=shade_surface(rgb,world,n,ambient_visibility(winner_q,depth),false);
  }
  textureStore(result,vec2<i32>(id),vec4<f32>(rgb,1.0));
  textureStore(depth_out,vec2<i32>(id),vec4<f32>(min(p.eye_near.w/depth,1.0),0.0,0.0,0.0));
@@ -748,6 +842,7 @@ fn resolve_smooth(@builtin(workgroup_id) group:vec3<u32>,
  var rgb=vec3<f32>(0.545,0.702,0.831);
  if z!=EMPTY{
   let winner=owner_rgb(owner_id);
+  let scan=captured_rgb(owner_id);
   let depth=bitcast<f32>(z);
   let tree=owner_tree(owner_id);
   // Accept only samples on the same instance and close in camera-space depth.
@@ -766,10 +861,15 @@ fn resolve_smooth(@builtin(workgroup_id) group:vec3<u32>,
    let range_weight=1.0/(1.0+8.0*dot(dc,dc));
    let depth_weight=1.0-dz/tolerance;
    let weight=depth_weight*range_weight/(1.0+0.5*f32(d2));
-   // Palette is gamma encoded; square/sqrt is a cheap linear-light approximation.
-   sum+=c*c*weight;weight_sum+=weight;
+   // Recipe colors retain their existing approximate filter. Captured
+   // sRGB uses the true transfer function, especially for dark foliage.
+   var linear=c*c;
+   if scan{linear=srgb_to_linear(c);}
+   sum+=linear*weight;weight_sum+=weight;
   }}
-  let filtered=sqrt(max(sum/max(weight_sum,0.000001),vec3<f32>(0.0)));
+  let mean=max(sum/max(weight_sum,0.000001),vec3<f32>(0.0));
+  var filtered=sqrt(mean);
+  if scan{filtered=linear_to_srgb(mean);}
   rgb=mix(winner,filtered,clamp(p.screen.w,0.0,1.0));
  }
  finish_pixel(id,vec2<i32>(id)+vec2<i32>(r),z,rgb,owner_id,winner_q);

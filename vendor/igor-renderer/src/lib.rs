@@ -4,6 +4,7 @@ mod gpu;
 mod dense_points;
 mod packed_points;
 mod packed_cache;
+pub mod las_import;
 mod procedural_points;
 mod directional_index;
 mod shadow_receiver;
@@ -71,6 +72,7 @@ pub struct Model {
     index: usize,
     scale: f32,
     bounds: Bounds,
+    root: Vec3,
 }
 
 impl Model {
@@ -171,7 +173,46 @@ impl Models {
     pub fn load_packed(&mut self, mesh: &Path, path: std::path::PathBuf) -> Result<Model, Box<dyn Error>> {
         let (max_points, max_blocks) = self.prebuilt_page_limits.ok_or("prebuilt point cache mode is required")?;
         let model = self.load(mesh)?;
-        self.point_sources.push(packed_cache::Source::Disk { path, count: self.point_count, max_points, max_blocks });
+        self.point_sources.push(packed_cache::Source::Disk {
+            path, count: self.point_count, max_points, max_blocks, captured_rgb: false,
+        });
+        Ok(model)
+    }
+
+    /// Register a dense IGP cache alongside the collection's other models.
+    /// The root and bounds are in packed coordinates. This model has no mesh
+    /// fallback and uses the existing point LOD pages for rendering and shadows.
+    /// Its palette is treated as photographed sRGB with baked illumination.
+    pub fn load_packed_cloud(
+        &mut self,
+        path: std::path::PathBuf,
+        count: usize,
+        max_points: usize,
+        max_blocks: usize,
+        source_scale: f32,
+        root: Vec3,
+    ) -> Result<Model, Box<dyn Error>> {
+        if self.point_count == 0 || !root.is_finite() || !source_scale.is_finite() || source_scale <= 0.0 {
+            return Err("invalid standalone packed point model".into());
+        }
+        let mut bounds = Bounds::empty();
+        packed_cache::load(&path, count, max_points, max_blocks, |level, _, blocks, _| {
+            if level == 0 {
+                for block in blocks {
+                    bounds.add(Vec3::from_array(block.lo));
+                    bounds.add(Vec3::from_array(block.hi));
+                }
+            }
+            Ok(())
+        })?;
+        let model = Model { index: self.draws.len(), scale: source_scale, bounds, root };
+        self.point_sources.push(packed_cache::Source::Disk {
+            path, count, max_points, max_blocks, captured_rgb: true,
+        });
+        self.draws.push(0..0);
+        self.mid.push(Draw::default());
+        self.templates.push(Template::default());
+        self.shadow_templates.push(Vec::new());
         Ok(model)
     }
 
@@ -217,7 +258,7 @@ impl Models {
                     packed_cache::prepare(&path, geometry, self.draws.len(), self.point_count,
                         packed_cache::MAX_POINTS, packed_cache::MAX_BLOCKS, mesh.lo, mesh.hi)?;
                     Ok(packed_cache::Source::Disk {
-                        path, count: self.point_count, max_points: packed_cache::MAX_POINTS, max_blocks: packed_cache::MAX_BLOCKS,
+                        path, count: self.point_count, max_points: packed_cache::MAX_POINTS, max_blocks: packed_cache::MAX_BLOCKS, captured_rgb: false,
                     })
                 }
             })();
@@ -251,6 +292,7 @@ impl Models {
                 lo: mesh.lo,
                 hi: mesh.hi,
             },
+            root: Vec3::new(8.0, 0.0, 8.0),
         };
         if let Some(source)=point_source{self.point_sources.push(source);}
         self.draws.push(start..end);
@@ -331,7 +373,7 @@ impl Region {
                 translation: Vec3::ZERO.extend(scale).to_array(),
                 rotation: [c, s, 0.0, 1.0],
             };
-            instance.translation = (tree.root - instance.world(Vec3::new(8.0, 0.0, 8.0)))
+            instance.translation = (tree.root - instance.world(tree.model.root))
                 .extend(scale)
                 .to_array();
             let mut tree_bounds = Bounds::empty();

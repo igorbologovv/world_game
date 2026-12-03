@@ -1,5 +1,4 @@
-//! Camera-only spatial LOD for existing PROC4 recipes. Repack at upload;
-//! persistent caches and descriptor offsets remain unchanged.
+//! Camera-only spatial LOD for shared recipes and dense point blocks.
 use crate::{Bounds,dense_points::Block};
 use glam::Vec3;
 use std::collections::BTreeMap;
@@ -8,6 +7,28 @@ pub(super) type Cell=[i32;3];
 #[derive(Clone,Copy)]
 pub(super) struct Run{
  pub cell:Cell,pub first:u32,pub end:u32,pub samples:u64,pub bounds:Bounds,
+}
+/// IGP's first five levels use aligned cells of 0.25, 0.5, 1, 2 and
+/// 4 m. All five therefore share a 4 m grid without splitting blocks.
+pub(super) fn packed_runs(blocks: &[Block]) -> Option<Vec<Run>> {
+    let mut runs: Vec<Run> = Vec::new();
+    for (i, block) in blocks.iter().enumerate() {
+        let bounds = Bounds { lo: block.lo.into(), hi: block.hi.into() };
+        let cell = (bounds.lo / 4.0).floor().as_ivec3();
+        if bounds.hi.cmpge((cell.as_vec3() + 1.0) * 4.0).any() {
+            return None;
+        }
+        let cell = cell.to_array();
+        let samples = u64::from(block.count & 0x7fff_ffff);
+        if let Some(run) = runs.last_mut().filter(|run| run.cell == cell) {
+            run.end += 1;
+            run.samples += samples;
+            run.bounds.merge(bounds);
+        } else {
+            runs.push(Run { cell, first: i as u32, end: i as u32 + 1, samples, bounds });
+        }
+    }
+    Some(runs)
 }
 #[derive(Default)]
 pub(super) struct Page{

@@ -33,7 +33,7 @@ use super::{
     generate_tree, library, packed_models,
     placement::{PatchKey, Site},
     streaming::ForestStream,
-    textures, MeshBuilder, Species, VegetationSettings, FOLIAGE_CUTOFF,
+    textures, tropical_hd, MeshBuilder, Species, VegetationSettings, FOLIAGE_CUTOFF,
 };
 
 // The native camera schedule deliberately does not execute Core3d's mesh,
@@ -142,6 +142,7 @@ impl TreeDimensions {
     }
 
     pub fn measure(root: &Path) -> io::Result<Self> {
+        tropical_hd::validate_render_mode().map_err(io::Error::other)?;
         let mut families = std::array::from_fn(|_| Vec::new());
         let packed = packed_models::enabled();
         for species in Species::ALL {
@@ -149,6 +150,16 @@ impl TreeDimensions {
             for variant in 0..species.variants() {
                 if packed && packed_models::model_index(species, variant).is_none() {
                     family.push(Self::UNPLACED);
+                    continue;
+                }
+                if let Some(path) = tropical_hd::model_path(species, variant) {
+                    let dimensions = ModelDimensions::measure_glb(&path)
+                        .map_err(|error| io::Error::other(format!("{}: {error}", path.display())))?;
+                    family.push(dimensions);
+                    continue;
+                }
+                if let Some(scan) = packed_models::scan_for_site(species, variant) {
+                    family.push(scan.dimensions());
                     continue;
                 }
                 if let Some(path) = tree_asset(root, species, variant) {
@@ -176,10 +187,11 @@ impl TreeDimensions {
 fn request_models(mut loading: ResMut<ModelLoading>, assets: Res<WorldAssets>) {
     let root = assets.directory().join("models");
     loading.task = Some(AsyncComputeTaskPool::get().spawn(async move {
+        tropical_hd::validate_render_mode()?;
         if packed_models::enabled() {
             load_prebuilt_models(&root)
         } else {
-            Ok(load_models(&root))
+            load_models(&root)
         }
     }));
 }
@@ -192,7 +204,7 @@ fn finish_models(mut loading: ResMut<ModelLoading>) {
     {
         match models {
             Ok(models) => loading.models = Some(Arc::new(models)),
-            Err(error) => error!("Could not load the 60M packed forest: {error}"),
+            Err(error) => error!("Could not load the Igor forest: {error}"),
         }
         loading.task = None;
     }
@@ -210,14 +222,29 @@ fn tree_asset(root: &Path, species: Species, variant: usize) -> Option<PathBuf> 
     Some(root.join(format!("vegetation/{path}_lod0.glb")))
 }
 
-fn load_models(root: &Path) -> ForestModels {
+fn load_models(root: &Path) -> Result<ForestModels, String> {
     let mut gpu = Models::new(Species::ALL.into_iter().map(Species::variants).sum());
     let bark = rgba(textures::bark_texture());
-    let families = Species::ALL.map(|species| {
+    let mut families = std::array::from_fn(|_| Vec::new());
+    for species in Species::ALL {
         let foliage = rgba(textures::canopy_texture(species));
         let (wood_color, leaf_color) = species.colors();
         let mut family = Vec::with_capacity(species.variants());
         for variant in 0..species.variants() {
+            if let Some(path) = tropical_hd::model_path(species, variant) {
+                let model = gpu.load(&path)
+                    .map_err(|error| format!("{}: {error}", path.display()))?;
+                if !gpu.point_enabled() {
+                    return Err(format!("Could not prepare 60M PROC4 points for {}", path.display()));
+                }
+                info!("Colibri tropical model {} uses {}", model.id(), path.display());
+                family.push(model);
+                continue;
+            }
+            if let Some(scan) = packed_models::scan_for_site(species, variant) {
+                family.push(scan.load(&mut gpu)?);
+                continue;
+            }
             if let Some(path) = tree_asset(root, species, variant) {
                 let is_library = library::asset(species, variant).is_some();
                 let result = if is_library { gpu.load_transient_points(&path) } else { gpu.load(&path) };
@@ -244,19 +271,19 @@ fn load_models(root: &Path) -> ForestModels {
                 .expect("procedural tree geometry fits the Igor atlas");
             family.push(model);
         }
-        family
-    });
+        families[species as usize] = family;
+    }
     info!("Igor forest model templates are ready: {} stock, {} library", Species::ALL.into_iter().map(Species::stock_variants).sum::<usize>(), library::ASSETS.len());
     let dimensions = TreeDimensions(std::array::from_fn(|i| {
         families[i].iter().map(|model| model.dimensions()).collect()
     }));
-    ForestModels {
+    Ok(ForestModels {
         gpu,
         families,
         packed: None,
         dimensions: Arc::new(dimensions),
         effects: Effects::default(),
-    }
+    })
 }
 
 fn load_prebuilt_models(root: &Path) -> Result<ForestModels, String> {
@@ -270,6 +297,10 @@ fn load_prebuilt_models(root: &Path) -> Result<ForestModels, String> {
     );
     let mut packed = Vec::with_capacity(packed_models::MODELS.len());
     for (id, (mesh, digest)) in packed_models::MODELS.iter().enumerate() {
+        if let Some(scan) = packed_models::scan_for_mesh(mesh) {
+            packed.push(scan.load(&mut gpu)?);
+            continue;
+        }
         let cache = packed_models::verified_cache(&directory, id, digest)?;
         let path = root.join(mesh);
         let model = gpu.load_packed(&path, cache)
