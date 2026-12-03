@@ -9,6 +9,8 @@ use wgpu::util::DeviceExt;
 use crate::PipelineKey;
 
 const TILE: u32 = 8;
+// Must match ORBIT_OCEAN_ALTITUDE in ocean.wgsl.
+const ORBIT_OCEAN_ALTITUDE: f64 = 12_000.0;
 const SURFACE: &str = include_str!("ocean.wgsl");
 const DRAW: &str = include_str!("ocean_present.wgsl");
 
@@ -688,7 +690,8 @@ impl OceanRenderer {
         if real_v4 && std::env::var("IGOR_WATER_OCCLUSION").as_deref() != Ok("0") {
             params.waves[15].phase[3] = self.min_water_distance;
         }
-        let simulate = if real_v4 && !self.local_surf_possible {
+        let orbital = DVec3::from_array(view.eye).length() - view.radius >= ORBIT_OCEAN_ALTITUDE;
+        let simulate = if orbital || (real_v4 && !self.local_surf_possible) {
             // Do not advance or allocate work for an entirely dry local domain.
             surf.anchor = None;
             surf.last_time = None;
@@ -763,6 +766,7 @@ impl OceanRenderer {
                 timestamp_writes: None,
             });
             pass.set_bind_group(0, &bindings, &[]);
+            if !orbital {
             if real_v4 && std::env::var("IGOR_WATER_OCCLUSION").as_deref() != Ok("0") {
                 pass.set_pipeline(&compute.ocean_occlusion);
                 pass.dispatch_workgroups(size[0].div_ceil(32), size[1].div_ceil(32), 1);
@@ -805,6 +809,7 @@ impl OceanRenderer {
             if real_v4 {
                 pass.set_pipeline(&compute.breaker);
                 pass.dispatch_workgroups(1024, 8, 1);
+            }
             }
             pass.set_pipeline(&compute.surface);
             pass.dispatch_workgroups(size[0].div_ceil(TILE), size[1].div_ceil(TILE), 1);

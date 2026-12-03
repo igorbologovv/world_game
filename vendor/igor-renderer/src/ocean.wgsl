@@ -45,6 +45,7 @@ struct SurfParticle {
 const TAU: f32 = 6.28318530718;
 const WAVE_BOUND: f32 = 12.0;
 const GEOMETRY_END: f32 = 2.5;
+const ORBIT_OCEAN_ALTITUDE: f32 = 12000.0;
 
 fn unit(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
     let length2 = dot(v, v);
@@ -1844,6 +1845,44 @@ fn surf_layer_normal(pixel: vec2<i32>, at: vec3<f32>, fallback: vec3<f32>) -> ve
     return unit(cross(va,vb),fallback);
 }
 
+// At orbital distances every wave is subpixel. Evaluate the connected
+// ocean directly in global radial coordinates, never the streamed local
+// shelf or wave reconstruction. The output remains a depth-tested point.
+fn orbital_water(primary: vec3<f32>, opaque_z: f32) -> vec4<f32> {
+    let ray_length = length(primary);
+    let ray = primary / ray_length;
+    // Solve in units of planet radius to keep the discriminant well scaled.
+    let radius_ratio = eye_radius() / p.sea.x;
+    let b = radius_ratio * dot(p.radial.xyz, ray);
+    let c = (radius_ratio - 1.0) * (radius_ratio + 1.0);
+    let discriminant = b*b - c;
+    if discriminant < 0.0 || b >= 0.0 { return vec4<f32>(0.0); }
+    let t = (c / max(-b + sqrt(discriminant), 0.000001)) * p.sea.x;
+    let z = t / ray_length;
+    if z <= p.forward.w || z >= opaque_z { return vec4<f32>(0.0); }
+    let up = normalize(p.radial.xyz * radius_ratio + ray * (t / p.sea.x));
+    let bed = global_bed(up);
+    if bed.ocean < 0.025 || bed.height > 0.0 { return vec4<f32>(0.0); }
+    let color = orbital_water_color(ray, up, bed);
+    return vec4<f32>(color, p.forward.w / z);
+}
+
+// Filtered water color for planetary scale. No local foam, refraction
+// search, or high-frequency phases at million-meter viewing distances.
+fn orbital_water_color(ray: vec3<f32>, up: vec3<f32>, bed: Bed) -> vec3<f32> {
+    let daylight = smoothstep(-0.09, 0.13, dot(up, p.sun.xyz));
+    let ndl = max(dot(up, p.sun.xyz), 0.0);
+    let fresnel = water_fresnel(dot(up, -ray));
+    let reflected = reflect(ray, up);
+    let shallow = exp(min(bed.height, 0.0) / 85.0);
+    let body = mix(vec3<f32>(0.012, 0.073, 0.105), vec3<f32>(0.032, 0.20, 0.19), shallow);
+    let sky = reflect_sky(reflected, up);
+    let half_vector = unit(p.sun.xyz - ray, up);
+    let glint = pow(max(dot(up, half_vector), 0.0), 96.0) * 0.32;
+    return (mix(body * (0.50 + 0.50 * ndl), sky, fresnel)
+        + vec3<f32>(1.0, 0.86, 0.70) * glint) * p.optics.x * mix(0.055, 1.0, daylight);
+}
+
 var<workgroup> tile_visible: atomic<u32>;
 var<workgroup> tile_dry: u32;
 @compute @workgroup_size(8, 8)
@@ -1855,7 +1894,7 @@ fn generate_ocean(
     if lane == 0u {
         atomicStore(&tile_visible, 0u);
         tile_dry=0u;
-        if p.sun.w>3.5 && ocean_tile_dry(group.xy/4u) { tile_dry=1u; }
+        if p.radial.w < ORBIT_OCEAN_ALTITUDE && p.sun.w>3.5 && ocean_tile_dry(group.xy/4u) { tile_dry=1u; }
     }
     workgroupBarrier();
     if tile_dry==0u && all(id.xy < p.viewport.xy) {
@@ -1865,6 +1904,14 @@ fn generate_ocean(
         let ray_length = length(primary);
         let ray = primary / ray_length;
         let opaque_z = scene_z(frame_pixel);
+        if p.radial.w >= ORBIT_OCEAN_ALTITUDE {
+            let water = orbital_water(primary, opaque_z);
+            textureStore(point_depth, pixel, vec4<f32>(water.w));
+            if water.w > 0.0 {
+                textureStore(point_color, pixel, vec4<f32>(water.xyz, 1.0));
+                atomicStore(&tile_visible, 1u);
+            }
+        } else {
         var d = sample_depth(pixel);
         let missing = d == 0.0;
         if missing {
@@ -1927,6 +1974,12 @@ fn generate_ocean(
                 color = shade_physical(pixel,at,ray,resolved_up,normal,resolved_bed,foam,z,false);
             } else {
                 color = shade(pixel, at, ray, resolved_up, normal, resolved_bed, foam, z);
+            }
+            // Match the orbital representation on descent. Nearby water
+            // and its foam/optics are unchanged below 2 km camera altitude.
+            let orbit_blend = smoothstep(2000.0, ORBIT_OCEAN_ALTITUDE, p.radial.w);
+            if orbit_blend > 0.0 {
+                color = mix(color, orbital_water_color(ray, resolved_up, global_bed(resolved_up)), orbit_blend);
             }
         }
         if p.sun.w <= 0.5 {
@@ -1997,6 +2050,7 @@ fn generate_ocean(
         if d > 0.0 {
             textureStore(point_color, pixel, vec4<f32>(color, 1.0));
             atomicStore(&tile_visible, 1u);
+        }
         }
     }
     workgroupBarrier();
