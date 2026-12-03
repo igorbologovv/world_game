@@ -673,8 +673,8 @@ fn trace_water_refraction(at: vec3<f32>, direction: vec3<f32>, z: f32, limit: f3
         if depth <= p.forward.w { return invalid; }
         let uv = project(pos,depth);
         if !in_view(uv) { return invalid; }
-        var target = vec2<i32>(uv)+offset;
-        let opaque = scene_z(target);
+        var hit_pixel = vec2<i32>(uv)+offset;
+        let opaque = scene_z(hit_pixel);
         // Reject foreground geometry on the air side of the water.
         if opaque > z + 0.025 && depth >= opaque {
             for (var j = 0u; j < 3u; j++) {
@@ -687,10 +687,10 @@ fn trace_water_refraction(at: vec3<f32>, direction: vec3<f32>, z: f32, limit: f3
                 let scene = scene_z(q);
                 if scene > z + 0.025 && probe_z >= scene {
                     high = mid;
-                    target = q;
+                    hit_pixel = q;
                 } else { low = mid; }
             }
-            return RefractionHit(textureLoad(scene_color,target,0).rgb,high,true);
+            return RefractionHit(textureLoad(scene_color,hit_pixel,0).rgb,high,true);
         }
         low = high;
     }
