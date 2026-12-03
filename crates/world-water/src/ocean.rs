@@ -73,6 +73,12 @@ struct Frame {
 }
 
 pub(super) fn install(app: &mut App) {
+    // Diagnostic A/B: skip both ocean GPU work and its bathymetry streaming.
+    // Other water/gameplay systems are installed independently.
+    if std::env::var("IGOR_OCEAN_DISABLE").as_deref() == Ok("1") {
+        info!("Colibri diagnostic: ocean renderer disabled");
+        return;
+    }
     let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
         return;
     };

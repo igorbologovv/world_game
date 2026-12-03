@@ -3,7 +3,7 @@ mod settlement;
 
 use std::path::Path;
 
-use bevy::{asset::AssetPlugin, prelude::*};
+use bevy::{asset::AssetPlugin, prelude::*, window::PresentMode};
 use world_core::{
     coordinates::terrain_aligned_direction,
     runtime::{WorldAssets, WorldSpacePlugin},
@@ -39,6 +39,15 @@ fn main() {
         executable.as_deref(),
         override_root.as_deref().map(Path::new),
     );
+    // Opt-in presentation controls for frame-pacing diagnosis. The default
+    // remains Bevy's normal window behavior, not an assumed universal fix.
+    let present_mode = match std::env::var("IGOR_PRESENT_MODE").as_deref() {
+        Ok("fifo") => PresentMode::Fifo,
+        Ok("vsync") => PresentMode::AutoVsync,
+        Ok("no_vsync") => PresentMode::AutoNoVsync,
+        _ => Window::default().present_mode,
+    };
+    info!("Colibri presentation: {:?}", present_mode);
     let mut app = App::new();
     app.add_plugins(
         DefaultPlugins
@@ -48,6 +57,7 @@ fn main() {
             .set(WindowPlugin {
                 primary_window: Some(Window {
                     title: format!("Planetary World | {location}"),
+                    present_mode,
                     ..default()
                 }),
                 ..default()
