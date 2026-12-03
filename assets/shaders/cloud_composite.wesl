@@ -1,5 +1,5 @@
 import bevy_core_pipeline::fullscreen_vertex_shader::FullscreenVertexOutput;
-import super::cloud_view::{cloud, view_ray, scene_view_depth, NO_OCCLUDER};
+import super::cloud_view::{cloud, view_ray, scene_view_depth, NO_OCCLUDER, orbital_cloud_weight};
 
 @group(1) @binding(0) var cloud_radiance: texture_2d<f32>;
 @group(1) @binding(1) var cloud_distances: texture_2d<f32>;
@@ -24,6 +24,19 @@ fn upscale_clouds(input: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     let subpixel = input.uv * vec2<f32>(size) - 0.5;
     let corner = vec2<i32>(floor(subpixel));
     let f = fract(subpixel);
+    let orbital = orbital_cloud_weight();
+    // At orbit the half-resolution cloud image already has analytic shell
+    // occlusion. Reapplying discontinuous scene-depth gates here creates
+    // scanline/rectangular dropouts and hard alpha edges.
+    if orbital >= 1.0 {
+        let p00 = clamp(corner, vec2<i32>(0), size - 1);
+        let p10 = clamp(corner + vec2<i32>(1, 0), vec2<i32>(0), size - 1);
+        let p01 = clamp(corner + vec2<i32>(0, 1), vec2<i32>(0), size - 1);
+        let p11 = clamp(corner + vec2<i32>(1, 1), vec2<i32>(0), size - 1);
+        let a = mix(textureLoad(cloud_radiance, p00, 0), textureLoad(cloud_radiance, p10, 0), f.x);
+        let b = mix(textureLoad(cloud_radiance, p01, 0), textureLoad(cloud_radiance, p11, 0), f.x);
+        return mix(a, b, f.y);
+    }
     let scene = scene_view_depth(input.uv);
     let shell_gap = max(cloud.eye.w - cloud.layers.w, 0.0);
     let cloud_texel = 2.0 * max(cloud.view_from_clip[0].x / f32(size.x),
@@ -37,6 +50,7 @@ fn upscale_clouds(input: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     }
     var color = vec4<f32>(0.0);
     var total = 0.0;
+    var continuous = vec4<f32>(0.0);
     for (var y = 0; y <= 1; y += 1) {
         for (var x = 0; x <= 1; x += 1) {
             let p = clamp(corner + vec2<i32>(x, y), vec2<i32>(0), size - 1);
@@ -61,9 +75,11 @@ fn upscale_clouds(input: FullscreenVertexOutput) -> @location(0) vec4<f32> {
             let visible = distances.x <= scene;
             let consistent = same_surface > 0.0 || min(near_depth, distances.x) == distances.x;
             let weight = bilinear * select(0.0, mix(0.30, 1.0, same_surface), visible && consistent);
-            color += textureLoad(cloud_radiance, p, 0) * weight;
+            let tap = textureLoad(cloud_radiance, p, 0);
+            color += tap * weight;
+            continuous += tap * bilinear;
             total += weight;
         }
     }
-    return color / max(total, 1e-4);
+    return mix(color / max(total, 1e-4), continuous, orbital);
 }

@@ -1,5 +1,5 @@
 import bevy_core_pipeline::fullscreen_vertex_shader::FullscreenVertexOutput;
-import super::cloud_view::{cloud, view_ray, scene_view_depth};
+import super::cloud_view::{cloud, view_ray, scene_view_depth, orbital_cloud_weight, NO_OCCLUDER};
 
 @group(1) @binding(0) var shape_field: texture_3d<f32>;
 @group(1) @binding(1) var shape_sampler: sampler;
@@ -279,6 +279,8 @@ fn march(ray: Ray, interval: vec2<f32>, ice: bool, result: ptr<function, Integra
     // Keep a minimum number of vertical samples at orbit, while making grazing
     // and distant rays cover more meters per step. The budget also bounds the
     // longest possible near-horizontal path inside a deck.
+    let orbital = orbital_cloud_weight();
+    let orbital_step = span / select(16.0, 8.0, ice);
     let min_step = span / f32(MAX_MARCH_STEPS);
     let max_step = max(span / select(10.0, 5.0, ice), min_step);
     var start = interval.x;
@@ -289,8 +291,10 @@ fn march(ray: Ray, interval: vec2<f32>, ice: bool, result: ptr<function, Integra
         let footprint = start * ray.footprint;
         let liquid_spacing = 88.0 + 34.0 * smoothstep(850.0, 2800.0, start);
         let spacing = max(select(liquid_spacing, 420.0, ice) + start * 0.013, footprint * 0.46);
-        let step_size = min(clamp(spacing, min_step, max_step), interval.y - start);
-        let t = start + step_size * ray.jitter;
+        // Uniform quadrature over the analytic deck at orbit: no changing
+        // sample count or weather-dependent skipping across adjacent pixels.
+        let step_size = min(mix(clamp(spacing, min_step, max_step), orbital_step, orbital), interval.y - start);
+        let t = start + step_size * mix(ray.jitter, 0.5, orbital);
         let p = cloud.eye.xyz + t * ray.direction;
         let sample_width = max(footprint, step_size * 0.53);
         let w = weather(p, sample_width);
@@ -301,7 +305,7 @@ fn march(ray: Ray, interval: vec2<f32>, ice: bool, result: ptr<function, Integra
             let skip_limit = select(0.18, 0.22, ice);
             let start_cover = select(w.x, w.z, ice);
             var clear = false;
-            if start_cover < skip_limit {
+            if orbital == 0.0 && start_cover < skip_limit {
                 let end = weather(cloud.eye.xyz + (start + skip) * ray.direction, sample_width);
                 clear = select(end.x, end.z, ice) < skip_limit;
                 if clear && skip > 2500.0 {
@@ -315,7 +319,7 @@ fn march(ray: Ray, interval: vec2<f32>, ice: bool, result: ptr<function, Integra
             let profile = liquid_profile(w);
             let above_deck = radius - (cloud.layers.x + profile.y);
             let cap_skip = min(min(step_size * 2.5, 1600.0), interval.y - start);
-            if !ice && cap_skip > step_size && above_deck > cap_skip + 200.0 {
+            if orbital == 0.0 && !ice && cap_skip > step_size && above_deck > cap_skip + 200.0 {
                 // Leave a margin for changes in the weather-driven cloud top.
                 start += cap_skip;
                 continue;
@@ -393,20 +397,27 @@ fn march_jitter(pixel: vec2<u32>, footprint: f32) -> f32 {
 fn march_clouds(input: FullscreenVertexOutput) -> Fragment {
     let p_view = view_ray(input.uv);
     let direction = normalize((cloud.planet_from_view * vec4<f32>(p_view, 0.0)).xyz);
-    let depth = scene_view_depth(input.uv);
+    let orbital = orbital_cloud_weight();
+    var depth = NO_OCCLUDER;
+    if orbital < 1.0 {
+        depth = scene_view_depth(input.uv);
+    }
     let clear = Fragment(vec4<f32>(0.0), vec2<f32>(0.0, depth));
     let scene_limit = depth / -p_view.z;
     let gap = max(cloud.layers.x - cloud.eye.w, cloud.eye.w - cloud.layers.w);
-    if scene_limit < gap {
+    if orbital == 0.0 && scene_limit < gap {
         return clear;
     }
     let line = sphere_line(cloud.eye.xyz, cloud.eye.w, direction);
     let outer = sphere_span(line, cloud.layers.w);
-    if outer.y <= 0.0 || outer.x > scene_limit {
+    if outer.y <= 0.0 || (orbital == 0.0 && outer.x > scene_limit) {
         return clear;
     }
     let ground = sphere_span(line, cloud.radii.y);
-    var limit = min(scene_limit, outer.y);
+    // Do not clip orbital clouds against coarse rasterized terrain/ocean
+    // depths: their LOD boundaries can cut horizontal holes in the decks.
+    // The sea-level sphere still prevents seeing through the planet.
+    var limit = mix(min(scene_limit, outer.y), outer.y, orbital);
     if ground.x > 0.0 {
         limit = min(limit, ground.x);
     }
