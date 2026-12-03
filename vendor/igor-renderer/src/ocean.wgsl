@@ -384,6 +384,7 @@ fn optical_surface(base: vec3<f32>, up: vec3<f32>, bed: Bed, surface_height: f32
     // White breaking crests, a slower moving foam wake, and lace in the
     // shore wash. Only evaluate texture in the active near-shore surf.
     var foam = 0.0;
+    var forward_wash=0.0;
     if depth < 10.0 && footprint < 2.5 && p.optics.y > 0.18 {
         let surf = 1.0 - smoothstep(3.0, 10.0, depth);
         let breaking = smoothstep(0.18, 0.62, surface_height / max(depth, 0.55));
@@ -401,6 +402,14 @@ fn optical_surface(base: vec3<f32>, up: vec3<f32>, bed: Bed, surface_height: f32
         let front = smoothstep(0.35, 1.12, front_sum * scale * envelope);
         let whitecap = surf * max(crest, front * 0.9) * max(breaking, compression * 0.85);
         let trail = surf * wake * mix(0.20, 1.0, lace) * 0.86;
+        if p.sun.w>3.5 {
+            // Analytic approximation outside the persistent local field:
+            // a broken tongue on the advancing face, not another crest.
+            let ahead=smoothstep(0.035,0.30,(front_sum-0.72*crest_sum)*scale*envelope);
+            forward_wash=surf*ahead*front*max(breaking,compression*0.65)
+                *mix(0.30,1.0,lace)*0.45*smoothstep(0.18,0.8,p.optics.y)
+                *(1.0-smoothstep(0.6,2.5,footprint));
+        }
         foam = clamp(max(whitecap * mix(0.88, 1.0, lace),
             max(trail, wash * mix(0.40, 1.0, lace)))
             * smoothstep(0.18, 0.8, p.optics.y)
@@ -428,7 +437,7 @@ fn optical_surface(base: vec3<f32>, up: vec3<f32>, bed: Bed, surface_height: f32
     if p.sun.w > 3.5 {
         // The analytic mask is a thin residual film; dense foam is supplied
         // by the deposited bubble field and the falling crest itself.
-        foam *= 0.16;
+        foam = max(foam*0.16,forward_wash);
     } else if p.sun.w > 2.5 { foam *= 0.48; }
     else if p.sun.w > 1.5 { foam *= 0.65; }
     return WaveOptics(corrected, foam);
@@ -944,11 +953,16 @@ fn shade_physical(pixel: vec2<i32>, at: vec3<f32>, ray: vec3<f32>, up: vec3<f32>
     if foam <= 0.002 { return clear; }
     let footprint=length(at)*pixel_angle();
     let drift=uv-vec2<f32>(p.sea.w*(31.0/128.0),0.0);
-    let warp=vec2<f32>(foam_noise(drift*1.6,8191u),foam_noise(drift*1.6+vec2<f32>(31.0,47.0),8191u))-0.5;
-    let patches=smoothstep(0.26,0.70,foam_noise(drift*2.1+warp,32767u));
+    // Wind-axis coordinates follow the dominant breaking direction.
+    // Lower spatial frequency along travel gives long, not round, films.
+    // Keep the immediate swash rim and dense foam relatively isotropic.
+    let elongation=(1.0-smoothstep(0.65,0.95,foam))*smoothstep(0.08,0.4,vertical_depth);
+    let stretched=mix(drift,drift*vec2<f32>(0.5,1.25),elongation);
+    let warp=vec2<f32>(foam_noise(stretched*1.6,8191u),foam_noise(stretched*1.6+vec2<f32>(31.0,47.0),8191u))-0.5;
+    let patches=smoothstep(0.26,0.70,foam_noise(stretched*2.1+warp,32767u));
     var network=0.45;
     if footprint<0.13 {
-        network=mix(foam_cells(drift*6.0+warp*2.0),0.45,smoothstep(0.035,0.13,footprint));
+        network=mix(foam_cells(stretched*6.0+warp*2.0),0.45,smoothstep(0.035,0.13,footprint));
     }
     let dense=smoothstep(0.42,0.85,foam);
     let mass=foam*mix(0.65,1.35,patches);
@@ -1482,7 +1496,10 @@ fn step_surf_particles(@builtin(global_invocation_id) id: vec3<u32>) {
         if density_mode && flow_weight > 0.01 {
             drift = mix(drift, flow / flow_weight, 0.42);
         }
-        vel = mix(vel, drift, clamp(dt * 5.0, 0.0, 1.0));
+        // A collapsed lip retains forward momentum before relaxing into
+        // the orbital current. Old foam then follows the return flow.
+        let relaxation=select(5.0,mix(2.4,0.85,smoothstep(0.76,1.0,foam)),density_mode);
+        vel = mix(vel, drift, 1.0-exp(-dt*relaxation));
         vel.z = 0.0;
         pos += vel * dt;
         let next_surface = surf_surface(pos);
@@ -1508,8 +1525,17 @@ fn step_surf_particles(@builtin(global_invocation_id) id: vec3<u32>) {
         // Reentry creates persistent foam instead of deleting the crest tip.
         if pos.z <= next_surface.height + 0.02 && vel.z <= next_surface.velocity.z {
             pos.z = next_surface.height + 0.025;
-            vel = next_surface.velocity;
-            vel.z = 0.0;
+            if density_mode {
+                // Transfer part of the falling jet's horizontal momentum
+                // into a surface parcel instead of stopping it at impact.
+                let incoming=vel.xy;
+                let travel=surf_local(p.wind.xyz).xy;
+                let jet=mix(next_surface.velocity.xy,incoming,0.68)+travel*0.35;
+                vel=vec3<f32>(jet*min(1.0,5.5/max(length(jet),0.001)),0.0);
+            } else {
+                vel = next_surface.velocity;
+                vel.z = 0.0;
+            }
             foam = 1.0;
         } else {
             let shear = select(0.0, min(length(curl) * 0.18, 0.6), density_mode);
@@ -1542,12 +1568,24 @@ fn deposit_surf_foam(item: SurfParticle) {
     // opaque disc floating above it. Splat with a compact smooth kernel.
     let center = vec2<i32>(floor((item.position.xy + 16.0) * 2.0));
     let strength = item.velocity.w * smoothstep(0.0, 0.65, item.position.w);
+    let speed=length(item.velocity.xy);
+    let axis=item.velocity.xy/max(speed,0.001);
+    let stretch=1.0+0.65*smoothstep(0.35,3.0,speed);
     for (var y = -2; y <= 2; y++) {
         for (var x = -2; x <= 2; x++) {
             let q = center + vec2<i32>(x, y);
             if any(q < vec2<i32>(0)) || any(q >= vec2<i32>(64)) { continue; }
             let pos = (vec2<f32>(q) + 0.5) * 0.5 - 16.0;
-            let w = 1.0 - smoothstep(0.0, 1.0, length(pos - item.position.xy));
+            var w = 1.0 - smoothstep(0.0, 1.0, length(pos - item.position.xy));
+            if p.sun.w>3.5 && speed>0.001 {
+                let delta=pos-item.position.xy;
+                let along=dot(delta,axis);
+                let across=dot(delta,vec2<f32>(-axis.y,axis.x));
+                // Forward-biased ellipse, normalized to avoid creating
+                // more bubble mass just because a patch is stretched.
+                let shifted=along-0.18*smoothstep(0.35,3.0,speed);
+                w=(1.0-smoothstep(0.0,1.0,length(vec2<f32>(shifted/stretch,across/0.85))))/(stretch*0.85);
+            }
             let addr = FOAM_OFFSET + u32(q.x + 64 * q.y);
             let amount = u32(round(strength * w * 65535.0));
             if p.sun.w > 3.5 {
@@ -1564,11 +1602,14 @@ fn foam_cell(q: vec2<i32>) -> f32 {
     if any(q < vec2<i32>(0)) || any(q >= vec2<i32>(64)) { return 0.0; }
     return f32(atomicLoad(&surf_buckets[FOAM_OFFSET + u32(q.x + 64 * q.y)])) / 65535.0;
 }
-fn foam_history_cell(q: vec2<i32>, bank: u32) -> f32 {
-    if any(q<vec2<i32>(0)) || any(q>=vec2<i32>(64)) { return 0.0; }
-    return f32(atomicLoad(&surf_buckets[FOAM_HISTORY+bank*4096u+u32(q.x+64*q.y)]))/65535.0;
+// Two concentrations in the existing 32-bit cell: total bubble mass and
+// its fresh (recently aerated) subset. 20000 units per mass, max 2.5.
+fn foam_history_cell(q: vec2<i32>, bank: u32) -> vec2<f32> {
+    if any(q<vec2<i32>(0)) || any(q>=vec2<i32>(64)) { return vec2<f32>(0.0); }
+    let raw=atomicLoad(&surf_buckets[FOAM_HISTORY+bank*4096u+u32(q.x+64*q.y)]);
+    return vec2<f32>(f32(raw&65535u),f32(raw>>16u))/20000.0;
 }
-fn foam_history_sample(uv: vec2<f32>, bank: u32) -> f32 {
+fn foam_history_sample(uv: vec2<f32>, bank: u32) -> vec2<f32> {
     let q=vec2<i32>(floor(uv));
     let f=fract(uv);
     return mix(mix(foam_history_cell(q,bank),foam_history_cell(q+vec2<i32>(1,0),bank),f.x),
@@ -1590,12 +1631,18 @@ fn advect_foam(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let dt=p.physics_east.w;
     let wind=surf_local(p.wind.xyz).xy;
-    let velocity=surface.velocity.xy+wind*0.18;
+    let travel=wind/max(length(wind),0.001);
+    let deposited=foam_cell(vec2<i32>(id.xy));
+    let shallow=1.0-smoothstep(1.2,6.0,depth);
+    let local_history=foam_history_cell(vec2<i32>(id.xy),previous);
+    // Approximate surface roller/Stokes drift. Strongest in freshly
+    // aerated water; fades as the foam ages and allows the backwash.
+    let roller=shallow*clamp(0.85*local_history.y+0.35*deposited,0.0,1.65);
+    let velocity=surface.velocity.xy+travel*(0.18+roller);
     let old_mass=foam_history_sample(uv-velocity*dt*2.0,previous);
     // Long-lived wash and shorter offshore streaks. Deposited parcels feed
     // mass per second rather than accumulating the same particle every frame.
     let decay=mix(0.16,0.38,smoothstep(0.6,4.0,depth));
-    let deposited=foam_cell(vec2<i32>(id.xy));
     let crest=smoothstep(0.27,0.65,surface.height/max(depth,0.45))
         *smoothstep(0.23,0.85,surface.height)
         *(1.0-smoothstep(2.0,7.0,depth));
@@ -1609,9 +1656,14 @@ fn advect_foam(@builtin(global_invocation_id) id: vec3<u32>) {
         *max(0.22,smoothstep(0.12,1.25,length(velocity)))
         *mix(0.5,1.0,advancing)*swash_activity;
     let variation=0.45+0.55*foam_noise((p.optics.zw+vec2<f32>(dot(surf_world(pos),p.wind.xyz),dot(surf_world(pos),p.wave_side.xyz)))*1.3,8191u);
-    let injection=0.7*min(deposited,2.0)+variation*(crest*0.45+wash*1.15);
-    let mass=clamp(old_mass*exp(-decay*dt)+injection*dt,0.0,2.5);
-    atomicStore(&surf_buckets[addr],u32(round(mass*65535.0)));
+    // Source is strongest where parcels land. The sheet spreading forward
+    // becomes residual lace as the fresh component decays into old foam.
+    let injection=0.95*min(deposited,2.0)+variation*(crest*0.45+wash*1.15);
+    let added=injection*dt;
+    let mass=clamp(old_mass.x*exp(-decay*dt)+added,0.0,2.5);
+    let fresh=clamp(old_mass.y*exp(-(decay+0.95)*dt)+added,0.0,mass);
+    let packed=u32(round(mass*20000.0))|(u32(round(fresh*20000.0))<<16u);
+    atomicStore(&surf_buckets[addr],packed);
 }
 fn physical_foam(relative: vec3<f32>) -> f32 {
     if p.physics_origin.w == 0.0 { return 0.0; }
@@ -1621,7 +1673,9 @@ fn physical_foam(relative: vec3<f32>) -> f32 {
     if p.sun.w > 3.5 {
         let mass=foam_history_sample(uv,1u-u32(p.physics_north.w));
         let edge=1.0-smoothstep(13.5,16.0,max(abs(local_pos.x),abs(local_pos.y)));
-        return (1.0-exp(-1.25*mass))*edge;
+        // Recent bubbles are optically thick; old bubbles retain a thin
+        // porous trace rather than vanishing with the passing crest.
+        return (1.0-exp(-0.90*mass.x-0.75*mass.y))*edge;
     }
     let q = vec2<i32>(floor(uv));
     let f = fract(uv);
