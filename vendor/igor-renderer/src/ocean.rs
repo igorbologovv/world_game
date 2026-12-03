@@ -13,6 +13,7 @@ const TILE: u32 = 8;
 const ORBIT_OCEAN_ALTITUDE: f64 = 12_000.0;
 const SURFACE: &str = include_str!("ocean.wgsl");
 const DRAW: &str = include_str!("ocean_present.wgsl");
+const ORBIT_DRAW: &str = include_str!("ocean_orbit.wgsl");
 
 /// Sea-relative seabed elevation and connected-ocean coverage per texel.
 pub struct Bathymetry<'a> {
@@ -417,6 +418,11 @@ pub struct OceanRenderer {
     draw_layout: wgpu::BindGroupLayout,
     draw_shader: wgpu::ShaderModule,
     draws: HashMap<PipelineKey, wgpu::RenderPipeline>,
+    orbital: bool,
+    orbit_layout: wgpu::BindGroupLayout,
+    orbit_shader: wgpu::ShaderModule,
+    orbit_draws: HashMap<PipelineKey, wgpu::RenderPipeline>,
+    orbit_bindings: Option<wgpu::BindGroup>,
     targets: Option<Targets>,
     surf: Option<SurfSimulation>,
     local_surf_possible: bool,
@@ -458,6 +464,24 @@ impl OceanRenderer {
                 source: wgpu::ShaderSource::Wgsl(DRAW.into()),
             }),
             draws: HashMap::new(),
+            orbital: false,
+            orbit_layout: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("Colibri orbital ocean"),
+                entries: &[
+                    bind(0, wgpu::ShaderStages::FRAGMENT, wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    }),
+                    bind(1, wgpu::ShaderStages::FRAGMENT, color),
+                ],
+            }),
+            orbit_shader: device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("Colibri orbital sea surface"),
+                source: wgpu::ShaderSource::Wgsl(ORBIT_DRAW.into()),
+            }),
+            orbit_draws: HashMap::new(),
+            orbit_bindings: None,
             targets: None,
             surf: None,
             local_surf_possible: true,
@@ -649,6 +673,71 @@ impl OceanRenderer {
         scene: &wgpu::TextureView,
         depth: &wgpu::TextureView,
     ) -> Result<(), Box<dyn Error>> {
+        self.orbital = DVec3::from_array(view.eye).length() - view.radius >= ORBIT_OCEAN_ALTITUDE;
+        if self.orbital {
+            // No local geometry, sample buffers, indirect point list or
+            // simulation dispatches are required at planetary scale.
+            if let Some(surf) = &mut self.surf {
+                surf.anchor = None;
+                surf.last_time = None;
+            }
+            let params = Params::new(&view, 0, 4);
+            queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
+            if self.orbit_bindings.is_none() {
+                self.orbit_bindings = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("Colibri orbital atlas"),
+                    layout: &self.orbit_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: self.params.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&self.atlas) },
+                    ],
+                }));
+            }
+            self.orbit_draws.entry(key).or_insert_with(|| {
+                let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("Colibri orbital ocean layout"),
+                    bind_group_layouts: &[Some(&self.orbit_layout)],
+                    immediate_size: 0,
+                });
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("Colibri continuous orbital ocean"),
+                    layout: Some(&layout),
+                    vertex: wgpu::VertexState {
+                        module: &self.orbit_shader,
+                        entry_point: Some("vs"),
+                        compilation_options: Default::default(),
+                        buffers: &[],
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &self.orbit_shader,
+                        entry_point: Some("fs"),
+                        compilation_options: Default::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: key.color, blend: None, write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        cull_mode: None,
+                        ..Default::default()
+                    },
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: key.depth,
+                        depth_write_enabled: Some(true),
+                        depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                        stencil: Default::default(),
+                        bias: Default::default(),
+                    }),
+                    multisample: wgpu::MultisampleState {
+                        count: key.samples,
+                        ..Default::default()
+                    },
+                    multiview_mask: None,
+                    cache: None,
+                })
+            });
+            return Ok(());
+        }
         let size = view.size;
         let coverage_v1 = std::env::var("IGOR_WATER_V1").as_deref() != Ok("0");
         let breaker_v2 = coverage_v1 && std::env::var("IGOR_WATER_V2").as_deref() == Ok("1");
@@ -690,8 +779,7 @@ impl OceanRenderer {
         if real_v4 && std::env::var("IGOR_WATER_OCCLUSION").as_deref() != Ok("0") {
             params.waves[15].phase[3] = self.min_water_distance;
         }
-        let orbital = DVec3::from_array(view.eye).length() - view.radius >= ORBIT_OCEAN_ALTITUDE;
-        let simulate = if orbital || (real_v4 && !self.local_surf_possible) {
+        let simulate = if real_v4 && !self.local_surf_possible {
             // Do not advance or allocate work for an entirely dry local domain.
             surf.anchor = None;
             surf.last_time = None;
@@ -766,7 +854,6 @@ impl OceanRenderer {
                 timestamp_writes: None,
             });
             pass.set_bind_group(0, &bindings, &[]);
-            if !orbital {
             if real_v4 && std::env::var("IGOR_WATER_OCCLUSION").as_deref() != Ok("0") {
                 pass.set_pipeline(&compute.ocean_occlusion);
                 pass.dispatch_workgroups(size[0].div_ceil(32), size[1].div_ceil(32), 1);
@@ -809,7 +896,6 @@ impl OceanRenderer {
             if real_v4 {
                 pass.set_pipeline(&compute.breaker);
                 pass.dispatch_workgroups(1024, 8, 1);
-            }
             }
             pass.set_pipeline(&compute.surface);
             pass.dispatch_workgroups(size[0].div_ceil(TILE), size[1].div_ceil(TILE), 1);
@@ -863,6 +949,14 @@ impl OceanRenderer {
 
     /// Draw the compacted point list into the pre-existing scene attachments.
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, key: PipelineKey) {
+        if self.orbital {
+            if let Some(bindings) = &self.orbit_bindings {
+                pass.set_pipeline(&self.orbit_draws[&key]);
+                pass.set_bind_group(0, bindings, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            return;
+        }
         let Some(target) = &self.targets else { return };
         pass.set_pipeline(&self.draws[&key]);
         pass.set_bind_group(0, &target.draw, &[]);
