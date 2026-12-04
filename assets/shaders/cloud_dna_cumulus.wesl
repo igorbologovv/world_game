@@ -26,9 +26,9 @@ fn physical_vector(v:vec3<f32>)->vec3<f32>{
  let vertical=dna.up.xyz*dot(v,dna.up.xyz);
  return (v-vertical)*HORIZONTAL_SCALE+vertical*VERTICAL_SCALE;
 }
-// Maximum displacement per component: 30+13+6=49 m.
+// Maximum displacement per component: 40+20+7=67 m.
 // Conservative bound for this smaller fair-weather recipe.
-const WARP_BOUND:f32=86.0;
+const WARP_BOUND:f32=118.0;
 struct WarpedSegment {
  origin_gain:vec4<f32>, // relative to the advected eye, w = density multiplier
  direction_length:vec4<f32>, // unit direction, length in warped coordinates
@@ -48,8 +48,8 @@ fn turbulence(p:vec3<f32>,footprint:f32)->vec4<f32>{
  let a=1.0-smoothstep(90.0,420.0,footprint);
  let b=1.0-smoothstep(25.0,110.0,footprint);
  let c=1.0-smoothstep(8.0,38.0,footprint);
- let displacement=(broad.rga*2.0-1.0)*(30.0*a)
-     +(middle.agr*2.0-1.0)*(13.0*b)+(fine.gar*2.0-1.0)*(6.0*c);
+ let displacement=(broad.rga*2.0-1.0)*(40.0*a)
+     +(middle.agr*2.0-1.0)*(20.0*b)+(fine.gar*2.0-1.0)*(7.0*c);
  // Erode in low-density eddies, leaving condensed regions largely intact.
  let erosion=smoothstep(0.31,0.70,0.55*middle.b+0.45*fine.b);
  let gain=clamp(1.0+(broad.a-0.5)*0.65*a
@@ -58,7 +58,7 @@ fn turbulence(p:vec3<f32>,footprint:f32)->vec4<f32>{
  // A shared broad mask cuts channels through neighbouring lobes; small
  // eddies rip the edges of those channels into thinner wisps.
  let dry=0.58*broad.b+0.29*middle.b+0.13*fine.b;
- let holes=mix(1.0,1.0-0.65*smoothstep(0.52,0.76,dry),a);
+ let holes=mix(1.0,1.0-0.82*smoothstep(0.46,0.72,dry),a);
  let fringe=mix(1.0,0.24+0.76*smoothstep(0.23,0.57,fine.r),c);
  let broken_gain=gain*holes*mix(fringe,1.0,smoothstep(0.35,0.85,holes));
  // A gently irregular condensation floor. Unlike clipping spheres,
@@ -204,16 +204,37 @@ fn lighting(index:u32,local:vec3<f32>,radius:f32,peak:f32,sun:vec3<f32>,direct:v
  let sun_recipe=recipe_vector(sun);
  let sun_scale=max(length(sun_recipe),1e-6);
  let self_depth=compact_depth(-local,radius,peak*DENSITY_SCALE/sun_scale,sun_recipe/sun_scale,0.0,1e9);
- let tau=max(0.0,other+self_depth);
+ // Recover shadows from dominant cores missed by the coarse corner cache.
+ var core_shadow=0.0;
+ if index<FINE{
+  let first=(index/CHILDREN)*CHILDREN;
+  let p=dna.centers[index].xyz+local;
+  for(var j=0u;j<3u;j+=1u){
+   let i=first+j;
+   if i==index{continue;}
+   let c=dna.centers[i];
+   let rel=c.xyz-p;
+   let mid=dot(rel,sun);
+   let perpendicular=rel-sun*mid;
+   let impact=dot(perpendicular,perpendicular)/(c.w*c.w);
+   if impact>=1.0{continue;}
+   let half=c.w*sqrt(max(0.0,1.0-impact));
+   let a=max(0.0,mid-half);let b=mid+half;
+   if b<=a{continue;}
+   let q=(0.5*(a+b)-mid)/c.w;
+   core_shadow+=(b-a)*dna.properties[i].x*kernel(impact+q*q)*0.72;
+  }
+ }
+ let tau=max(0.0,max(other,core_shadow)+self_depth);
  let beam=exp(-tau);
  // Approximate successive scattering orders. Retain the directional
  // contrast of the condensed edge and a dim, cool shadowed interior.
- let diffuse=exp(-0.14*tau);
- let multiple=(0.16+phase.y)*diffuse*(1.0-beam);
- let normal=normalize(recipe_vector(local)+vec3<f32>(1e-8));
+ let diffuse=exp(-0.19*tau);
+ let multiple=(0.125+phase.y)*diffuse*(1.0-beam);
+ let normal=local/max(length(local),1e-5);
  let facing=max(0.0,dot(normal,sun));
- let edge_light=0.075*facing*exp(-0.65*self_depth)*exp(-0.4*other);
- let sky_visibility=0.55+0.45*exp(-0.10*tau);
+ let edge_light=0.025*facing*exp(-0.65*self_depth)*exp(-0.4*other);
+ let sky_visibility=0.36+0.64*exp(-0.14*tau);
  return ambient*sky_visibility+direct*(beam*phase.x+multiple+edge_light);
 }
 fn add_lobe(index:u32,fraction:f32,eye:vec3<f32>,dir:vec3<f32>,range:vec2<f32>,step_size:f32,ray_scale:f32,

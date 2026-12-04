@@ -105,14 +105,14 @@ impl DnaUniform{
   // Eight independent fair-weather clouds at different distances,
   // heights and sizes. Each group has its own condensation floor.
   let layout=if cumulus{[
-   (-3100.0,-3100.0,210.0,220.0,0.82),
-   (-1250.0,-1700.0,330.0,310.0,1.0),
-   (850.0,-2600.0,170.0,175.0,0.73),
-   (2850.0,-750.0,430.0,350.0,0.96),
-   (-4750.0,2250.0,530.0,270.0,0.90),
-   (-1800.0,3700.0,680.0,380.0,1.0),
-   (1700.0,5100.0,380.0,255.0,0.80),
-   (5250.0,3100.0,620.0,300.0,0.92),
+   (-2100.0,-5100.0,510.0,330.0,0.88),
+   (-750.0,-2400.0,340.0,440.0,1.0),
+   (2350.0,-3000.0,260.0,185.0,0.64),
+   (3650.0,1200.0,460.0,420.0,0.95),
+   (-5350.0,3100.0,370.0,280.0,0.78),
+   (-2800.0,6200.0,520.0,540.0,0.97),
+   (1050.0,4200.0,310.0,300.0,0.87),
+   (6200.0,7200.0,440.0,380.0,0.72),
   ]}else{[
    (-1510.0,-420.0,470.0,640.0,1.0),(-820.0,170.0,790.0,730.0,1.0),
    (-370.0,-280.0,1320.0,490.0,0.86),(380.0,390.0,300.0,370.0,0.54),
@@ -124,8 +124,47 @@ impl DnaUniform{
    let c=origin+right*x+forward*z+up*y;
    let floor=if cumulus{y-0.64*radius}else{0.0};
    let lift=|p:Vec3,r:f32|p+up*(floor+0.50*r-(p-origin).dot(up)).max(0.0);
+   if cumulus{
+    // Three unequal, overlapping convective cores instead of a single sphere.
+    let angle=rng.range(0.0,std::f32::consts::TAU);
+    let axis=right*angle.cos()+forward*angle.sin();
+    let across=up.cross(axis).normalize();
+    let width=[1.45,0.85,1.9,1.55,1.1,1.85,0.95,1.7][g];
+    let height=[0.78,1.12,0.44,0.67,0.58,0.72,0.95,0.46][g];
+    let base=c-up*(0.64*radius);
+    let core_radius=[0.93,0.73,0.56];
+    for i in 0..3{
+     let k=i as f32-1.0;
+     let rr=radius*core_radius[i]*rng.range(0.91,1.09);
+     let p=base+axis*(k*radius*width*0.68)
+       +across*(radius*rng.range(-0.25,0.25))
+       +up*(rr*0.73+radius*height*rng.range(0.05,0.38));
+     d.centers[first+i]=lift(p,rr).extend(rr);
+     d.properties[first+i].x=rng.range(0.017,0.027)*strength;
+    }
+    for i in 0..9{
+     let p=d.centers[first+i%3];
+     let a=i as f32*2.399963+rng.range(-0.45,0.45);
+     let h=rng.range(-0.15,1.1)*height;
+     let radial=(axis*a.cos()+across*a.sin()+up*h).normalize();
+     let rr=p.w*rng.range(0.38,0.68);
+     let pos=lift(p.truncate()+radial*p.w*rng.range(0.55,0.94),rr);
+     d.centers[first+3+i]=pos.extend(rr);
+     d.properties[first+3+i].x=rng.range(0.016,0.032)*strength;
+    }
+    for i in 0..16{
+     let p=d.centers[first+3+i%9];
+     let a=i as f32*2.399963+rng.range(-0.5,0.5);
+     let radial=(axis*a.cos()+across*a.sin()+up*rng.range(-0.5,0.9)).normalize();
+     let rr=p.w*rng.range(0.20,0.43);
+     let distance=if i%7==0{1.30}else{0.87};
+     let pos=lift(p.truncate()+radial*p.w*distance,rr);
+     d.centers[first+12+i]=pos.extend(rr);
+     d.properties[first+12+i].x=rng.range(0.016,0.035)*strength*if i%7==0{0.55}else{1.0};
+    }
+   }else{
    d.centers[first]=c.extend(radius);
-   d.properties[first].x=rng.range(0.010,0.016)*strength*(if cumulus{1.35}else{1.0});
+   d.properties[first].x=rng.range(0.010,0.016)*strength;
    for i in 0..7{
     let angle=i as f32*2.399963+rng.range(-0.25,0.25);
     let h=if cumulus{rng.range(-0.25,0.95)}else{rng.range(-0.45,0.60)};
@@ -147,6 +186,7 @@ impl DnaUniform{
     let p=lift(parent.truncate()+radial*parent.w*rng.range(0.68,1.15)*detached,r);
     d.centers[first+8+i]=p.extend(r);
     d.properties[first+8+i].x=rng.range(0.012,0.033)*strength*if i%6==0{0.42}else{1.0};
+   }
    }
    if cumulus{
     for i in first..first+CHILDREN{d.properties[i].y=floor;}

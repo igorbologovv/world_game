@@ -123,3 +123,12 @@ V6 bank (original shader unchanged), or `./run.sh` for legacy global clouds.
 This is a fixed test cluster around the initial camera, not planet-wide weather.
 Cloud bases and lighting are artistic approximations; compilation, visual
 quality and GPU timings require local verification.
+
+## Cumulus V2: distinct convective cells
+Each fair-weather cloud uses three unequal cores, nine shoulders and sixteen
+small billows with different aspect ratios, orientations and optical density.
+Stronger turbulent deformation and dry-air erosion; approximate dominant-core
+solar attenuation combined with the existing cache using max rather than
+double counting. Reduce artificial radial edge lighting. Total 224 fine
+billows, 24 intervals and uniform allocation unchanged. V6 bank profile
+and shader unchanged. Compilation and GPU validation pending.
