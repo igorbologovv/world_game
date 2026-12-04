@@ -14,6 +14,8 @@ const SUN_EPS:f32=0.99985; // ~1 degree
 #[derive(Clone,Copy,ShaderType)]
 pub(super) struct DnaUniform{
  root:Vec4,
+ base:Vec4,
+ up:Vec4,
  groups:[Vec4;GROUPS],
  centers:[Vec4;TOTAL], // world-space xyz, support radius in metres
  properties:[Vec4;TOTAL], // peak extinction in inverse metres
@@ -21,7 +23,7 @@ pub(super) struct DnaUniform{
  shadows_hi:[Vec4;TOTAL], // and four upper-z corners
 }
 impl Default for DnaUniform{
- fn default()->Self{Self{root:Vec4::ZERO,groups:[Vec4::ZERO;GROUPS],centers:[Vec4::ZERO;TOTAL],
+ fn default()->Self{Self{root:Vec4::ZERO,base:Vec4::ZERO,up:Vec4::ZERO,groups:[Vec4::ZERO;GROUPS],centers:[Vec4::ZERO;TOTAL],
   properties:[Vec4::ZERO;TOTAL],shadows_lo:[Vec4::ZERO;TOTAL],shadows_hi:[Vec4::ZERO;TOTAL]}}
 }
 struct Rng(u32);
@@ -88,13 +90,16 @@ impl DnaUniform{
   // All child billows overlap their parent; the smallest sit on exposed
   // surfaces rather than filling the already opaque interior.
   let origin=up*(RADIUS as f32+1800.0)-wind;
+  d.base=origin.extend(0.0);
+  d.up=up.extend(0.0);
+  // Broader asymmetric body; deliberately break the centered pyramid.
   let layout=[
-   (-1330.0,-160.0,500.0,500.0),(-710.0,180.0,620.0,600.0),
-   (-70.0,-220.0,630.0,630.0),(620.0,160.0,650.0,570.0),
-   (1190.0,-130.0,460.0,460.0),(-490.0,60.0,1130.0,520.0),
-   (150.0,-60.0,1450.0,560.0),(760.0,170.0,1090.0,460.0),
+   (-1660.0,-190.0,355.0,560.0),(-940.0,200.0,435.0,680.0),
+   (-180.0,-280.0,490.0,690.0),(620.0,160.0,420.0,620.0),
+   (1370.0,-130.0,340.0,530.0),(-790.0,90.0,850.0,550.0),
+   (-220.0,-80.0,1070.0,520.0),(830.0,250.0,670.0,480.0),
   ];
-  let lift=|p:Vec3,r:f32|p+up*(0.90*r-(p-origin).dot(up)).max(0.0);
+  let lift=|p:Vec3,r:f32|p+up*(0.50*r-(p-origin).dot(up)).max(0.0);
   for (g,(x,z,y,radius)) in layout.into_iter().enumerate(){
    let first=g*CHILDREN;
    let c=origin+right*x+forward*z+up*y;
@@ -102,7 +107,7 @@ impl DnaUniform{
    d.properties[first].x=rng.range(0.011,0.017);
    for i in 0..7{
     let angle=i as f32*2.399963+rng.range(-0.25,0.25);
-    let h=rng.range(-0.30,0.85);
+    let h=rng.range(-0.45,0.60);
     let radial=(right*angle.cos()+forward*angle.sin()+up*h).normalize();
     let r=radius*rng.range(0.42,0.60);
     let p=lift(c+radial*radius*rng.range(0.72,0.98),r);
@@ -180,7 +185,7 @@ impl DnaCache{
  pub(super) fn new(enabled:bool,eye:Vec3,rotation:Quat,wind:Vec3)->Self{
   let data=if enabled{DnaUniform::generate(eye,rotation,wind)}else{DnaUniform::default()};
   if enabled{info!("Colibri Cloud DNA: {} fine billows + {} coarse groups, root {:?}, analytic uniform {} bytes",
-   FINE,GROUPS,data.root,16*(1+GROUPS+4*TOTAL));}
+   FINE,GROUPS,data.root,16*(3+GROUPS+4*TOTAL));}
   Self{data,uniform:UniformBuffer::default(),enabled,sun:None,initialized:false}
  }
  pub(super) fn update(&mut self,sun:Vec3,device:&RenderDevice,queue:&RenderQueue){

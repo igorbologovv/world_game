@@ -75,3 +75,12 @@ undeformed skeleton; local self attenuation is computed at the warped point.
 The finest spatial frequencies can be undersampled by the 24 depth intervals.
 No additional textures, uniform fields or lobe count. This is a visual and
 performance experiment; shader compilation and GPU validation remain pending.
+
+## V4: flattened asymmetric cumulus
+Broadens the recipe and lowers the towers. The density now fades across a
+shared, gently irregular condensation floor. Increases the three warp
+amplitudes from 48/18/7 m to 110/44/16 m, with a conservative 300 m bound.
+The lobe count and interval count remain unchanged. The stronger deformation
+can increase candidate intersection work; the coarse sunlight cache remains
+an approximation and does not include the new floor. Visual/GPU validation
+pending. Uniform payload: 15024 bytes.

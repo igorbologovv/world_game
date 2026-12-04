@@ -15,9 +15,9 @@ const SLICES:u32=24u;
 const SUPPORT:f32=1.0;
 const CORE2:f32=0.64*0.64;
 const CACHE_RADIUS:f32=0.80;
-// Each component of the displacement is at most 73 m, hence its
-// Euclidean norm is <=126.44 m. All traversal bounds include the margin.
-const WARP_BOUND:f32=132.0;
+// Maximum displacement per component: 110+44+16=170 m.
+// Conservative Euclidean bound includes the entire warped volume.
+const WARP_BOUND:f32=300.0;
 struct WarpedSegment {
  origin_gain:vec4<f32>, // relative to the advected eye, w = density multiplier
  direction_length:vec4<f32>, // unit direction, length in warped coordinates
@@ -32,21 +32,28 @@ fn turbulence(p:vec3<f32>,footprint:f32)->vec4<f32>{
  // create features around 180-360 m, 55-110 m and 20-40 m.
  let q=p-dna.root.xyz;
  let broad=cloud_noise(q+vec3<f32>(71.0,193.0,311.0),1440.0,footprint);
- let middle=cloud_noise(q+vec3<f32>(413.0,59.0,137.0)+(broad.rga-0.5)*85.0,440.0,footprint);
- let fine=cloud_noise(q+vec3<f32>(29.0,177.0,63.0)+(middle.rga-0.5)*26.0,152.0,footprint);
+ let middle=cloud_noise(q+vec3<f32>(413.0,59.0,137.0)+(broad.rga-0.5)*210.0,440.0,footprint);
+ let fine=cloud_noise(q+vec3<f32>(29.0,177.0,63.0)+(middle.rga-0.5)*65.0,152.0,footprint);
  let a=1.0-smoothstep(90.0,420.0,footprint);
  let b=1.0-smoothstep(25.0,110.0,footprint);
  let c=1.0-smoothstep(8.0,38.0,footprint);
- let displacement=(broad.rga*2.0-1.0)*(48.0*a)
-     +(middle.agr*2.0-1.0)*(18.0*b)+(fine.gar*2.0-1.0)*(7.0*c);
+ let displacement=(broad.rga*2.0-1.0)*(110.0*a)
+     +(middle.agr*2.0-1.0)*(44.0*b)+(fine.gar*2.0-1.0)*(16.0*c);
  // Erode in low-density eddies, leaving condensed regions largely intact.
  let erosion=smoothstep(0.31,0.70,0.55*middle.b+0.45*fine.b);
- let gain=clamp(1.0+(broad.a-0.5)*0.38*a
-     -(0.10+0.38*erosion)*b+(fine.r-0.5)*0.24*c,0.52,1.22);
- return vec4<f32>(displacement,gain);
+ let gain=clamp(1.0+(broad.a-0.5)*0.65*a
+     -(0.08+0.65*erosion)*b+(fine.r-0.5)*0.38*c,0.28,1.28);
+ // A gently irregular condensation floor. Unlike clipping spheres,
+ // this fades density across a common altitude band.
+ let height=dot(p-dna.base.xyz,dna.up.xyz);
+ let floor=smoothstep(-45.0,95.0,height+(middle.r-0.5)*85.0);
+ let density_gain=gain*floor;
+ return vec4<f32>(displacement,density_gain);
 }
 struct DnaUniform{
  root:vec4<f32>,
+ base:vec4<f32>,
+ up:vec4<f32>,
  groups:array<vec4<f32>,8>,
  centers:array<vec4<f32>,232>,
  properties:array<vec4<f32>,232>,
@@ -184,12 +191,12 @@ fn lighting(index:u32,local:vec3<f32>,radius:f32,peak:f32,sun:vec3<f32>,direct:v
  let beam=exp(-tau);
  // Approximate successive scattering orders. Retain the directional
  // contrast of the condensed edge and a dim, cool shadowed interior.
- let diffuse=exp(-0.17*tau);
+ let diffuse=exp(-0.20*tau);
  let multiple=(0.16+phase.y)*diffuse*(1.0-beam);
  let normal=local/max(length(local),1e-5);
  let facing=max(0.0,dot(normal,sun));
  let edge_light=0.075*facing*exp(-0.65*self_depth)*exp(-0.4*other);
- let sky_visibility=0.45+0.55*exp(-0.12*tau);
+ let sky_visibility=0.32+0.68*exp(-0.15*tau);
  return ambient*sky_visibility+direct*(beam*phase.x+multiple+edge_light);
 }
 fn add_lobe(index:u32,fraction:f32,eye:vec3<f32>,dir:vec3<f32>,range:vec2<f32>,step_size:f32,
