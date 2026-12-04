@@ -3,6 +3,7 @@ name = "colibri-surfel-cache"
 version = "0.1.0"
 edition = "2024"
 publish = false
+default-run = "colibri-surfel-cache"
 
 [workspace]
 
