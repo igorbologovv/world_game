@@ -24,6 +24,10 @@ pub struct Recipes {
     // Matches the LOD0 Python leaf equations, not sampled GLB geometry.
     pub leaf_rows: [[[[f32; 4]; 2]; 13]; 10],
     pub leaf_stems: [[[f32; 4]; 3]; 10],
+    // Analytic shoot parts: root/tone, tip/half-width, cross-axis/rib flag.
+    // Negative rib denotes a stem segment rather than a leaf membrane.
+    pub moss_parts: [MossParts; 12],
+    pub moss_meta: [[f32; 4]; 12],
 }
 
 pub fn hash(mut v: u32) -> u32 {
@@ -219,6 +223,116 @@ fn fallen_leaf_profile(seed: u32, index: usize) -> (LeafRows, LeafStem) {
     (rows, stems)
 }
 
+
+type MossParts = [[[f32; 4]; 3]; 32];
+
+// Reference morphotypes from tools/colibri_moss_description.py,
+// shoot_recipes(238061), with NumPy PCG64. Shape coefficients are kept
+// separate from placements, surfel samples and the VRAM geometry cache.
+// Fields: height, lean, azimuth step, leaf length, width, axial leaf count,
+// basal span, basal leaf count. Other world seeds vary the coefficients
+// deterministically (not a bit-for-bit implementation of NumPy PCG64).
+const MOSS_REFERENCE: [[f32; 8]; 12] = [
+    [0.017570245, 0.006291491, 2.514425758, 0.004918374, 0.001063848, 6.0, 0.016782102, 6.0],
+    [0.018234406, 0.004864635, 2.304385268, 0.006120416, 0.001208090, 6.0, 0.016660605, 8.0],
+    [0.012329920, 0.007278945, 2.525341604, 0.006821484, 0.000917569, 6.0, 0.017865447, 7.0],
+    [0.017907978, 0.004834443, 2.320905771, 0.005308144, 0.000957388, 7.0, 0.014823930, 7.0],
+    [0.020557332, 0.003838176, 2.411288306, 0.005443784, 0.001328053, 7.0, 0.017545531, 8.0],
+    [0.014548218, 0.007932957, 2.307376658, 0.006797518, 0.000955331, 5.0, 0.018388931, 7.0],
+    [0.016287310, 0.005559643, 2.508542269, 0.004405488, 0.001085737, 5.0, 0.013161159, 7.0],
+    [0.010450709, 0.010039793, 3.035316093, 0.007457616, 0.001212506, 5.0, 0.021120454, 7.0],
+    [0.008108437, 0.015612928, 2.963510951, 0.009751663, 0.001511785, 5.0, 0.022220771, 8.0],
+    [0.010427936, 0.016983901, 2.946132271, 0.009198263, 0.001621170, 6.0, 0.021681913, 8.0],
+    [0.006948951, 0.017896885, 3.189434798, 0.009841973, 0.001400929, 5.0, 0.020132601, 8.0],
+    [0.009678340, 0.014364360, 3.109705315, 0.007999029, 0.001258821, 7.0, 0.016145674, 8.0],
+];
+
+fn moss_spec(seed: u32, index: usize) -> [f32; 8] {
+    if seed == DEFAULT_SEED { return MOSS_REFERENCE[index]; }
+    let h = seed.wrapping_add(11939).wrapping_add(index as u32 * 97);
+    let r = |i: u32, lo: f32, hi: f32| lo + (hi-lo)*unit(h.wrapping_add(i));
+    let upright = index < 7;
+    [
+        if upright { r(0,0.012,0.023) } else { r(0,0.0065,0.012) },
+        if upright { r(1,0.0015,0.009) } else { r(1,0.009,0.018) },
+        if upright { r(2,2.22,2.53) } else { r(2,2.89,3.34) },
+        if upright { r(3,0.0039,0.0071) } else { r(3,0.0055,0.0112) },
+        if upright { r(4,0.00082,0.00136) } else { r(4,0.00104,0.00165) },
+        (5 + hash(h.wrapping_add(5)) % 3) as f32,
+        if upright { r(6,0.013,0.019) } else { r(6,0.015,0.023) },
+        (6 + hash(h.wrapping_add(7)) % 3) as f32,
+    ]
+}
+
+// Port shoot_template(..., lod=0) from colibri_moss_surface.py.
+// Construct only control descriptors, not vertices, indices or surfels.
+// Blender's Z-up coordinates become the benchmark's Y-up coordinates.
+fn moss_controls(seed: u32, index: usize) -> (MossParts, [f32; 4]) {
+    let [height, lean, azimuth, leaf_length, leaf_width, leaf_count, basal_span, basal_count] = moss_spec(seed,index);
+    let spreading = index >= 7;
+    let axis = |t: f32| {
+        let c = lean*t.powf(1.65);
+        Vec3::new(c,height*(1.17*t-0.17*t*t),-0.25*c*t)
+    };
+    let mut parts = Vec::<[[f32;4];3]>::new();
+    let mut push = |p: Vec3, end: Vec3, across: Vec3, width: f32, tone: f32, rib: f32| {
+        parts.push([p.extend(tone).to_array(),end.extend(width).to_array(),across.extend(rib).to_array()]);
+    };
+    let count = if spreading {4} else {basal_count as usize};
+    // Interleave branches so early prefixes cover all four creeping fronds.
+    for step in 0..if spreading {7} else {1} {
+        for i in 0..count {
+            let f = i as f32;
+            let t = f/count as f32;
+            let a = f*azimuth+0.72*(f*2.4).sin();
+            let forward = Vec3::new(a.cos(),0.0,a.sin());
+            let across = Vec3::new(a.sin(),0.0,-a.cos());
+            let p = forward*0.0014+Vec3::Y*(0.0029+0.0034*t);
+            let s = 0.71+0.39*(0.5+0.5*(f*4.77+lean*100.0).sin());
+            let length = basal_span*s*if spreading {1.0} else {0.73};
+            let end = p+forward*length+Vec3::Y*(0.0031+0.0029*(f*2.3).sin());
+            if spreading {
+                if step == 0 {
+                    push(p,end,across,leaf_width*0.60,0.79,0.0);
+                } else {
+                    let q = step as f32/7.0;
+                    let center = p.lerp(end,q)+Vec3::Y*(0.0019*(q*PI).sin());
+                    let direction = if (step-1)%2==0 {1.0} else {-1.0};
+                    let wing = leaf_width*3.9*(0.91-0.52*q);
+                    let tip = center+forward*(wing*0.62)+across*(wing*direction)+Vec3::Y*0.0011;
+                    push(center,tip,forward*direction,wing*0.33,0.76+0.18*q,0.0);
+                }
+            } else {
+                push(p,end,across,leaf_width*(1.27+0.56*s),0.70+0.22*s,1.0);
+            }
+        }
+    }
+    if !spreading {
+        for i in 0..leaf_count as usize {
+            let f = i as f32;
+            let t = 0.17+0.79*f/(leaf_count-1.0).max(1.0);
+            let a = f*azimuth+0.17*t;
+            let side = Vec3::new(a.cos(),0.0,a.sin());
+            let across = Vec3::new(a.sin(),0.0,-a.cos());
+            let length = leaf_length*(1.07-0.43*t)*(1.0+0.08*(f*3.4).sin());
+            let p = axis(t);
+            let end = p+side*(length*(0.83-0.35*t))+Vec3::Y*(length*(0.26+0.61*t));
+            push(p,end,across,leaf_width*(1.05-0.24*t),0.78+0.16*t,if f>=leaf_count-2.0 {1.0} else {0.0});
+        }
+        // Three tapered axis segments, with analytic tube sampling in WGSL.
+        for (lo,hi,r) in [(0.0,0.5,0.00035),(0.5,0.9,0.000245),(0.9,1.0,0.000095)] {
+            push(axis(lo),axis(hi),Vec3::X,r,0.43+0.41*(lo+hi)*0.5,-1.0);
+        }
+    }
+    let highest = parts.iter().map(|p| p[0][1].max(p[1][1])+p[1][3]*1.04)
+        .fold(height,f32::max);
+    let count = parts.len();
+    assert!(count <= 32);
+    let mut result = [[[0.0;4];3];32];
+    result[..count].copy_from_slice(&parts);
+    (result,[count as f32,highest,0.0,0.0])
+}
+
 pub fn precompute(seed: u32) -> Recipes {
     let profile = std::array::from_fn(|i| {
         let t = (i as f32 + 0.5) / 32.0;
@@ -274,6 +388,7 @@ pub fn precompute(seed: u32) -> Recipes {
         [a.cos(), a.sin(), 0.0, 0.0]
     });
     let leaves: [(LeafRows, LeafStem); 10] = std::array::from_fn(|i| fallen_leaf_profile(seed, i));
+    let moss: [(MossParts, [f32;4]);12] = std::array::from_fn(|i| moss_controls(seed,i));
     Recipes {
         profile,
         samples,
@@ -282,6 +397,8 @@ pub fn precompute(seed: u32) -> Recipes {
         pigment,
         leaf_rows: leaves.map(|entry| entry.0),
         leaf_stems: leaves.map(|entry| entry.1),
+        moss_parts: moss.map(|entry| entry.0),
+        moss_meta: moss.map(|entry| entry.1),
     }
 }
 
@@ -437,6 +554,24 @@ fn surface(lib: &mut TriangleLibrary, rows: u16, cols: u16, uv: impl Fn(f32, f32
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn moss_controls_retain_branch_and_stem_topology() {
+        for seed in [DEFAULT_SEED, 1, u32::MAX] {
+            for i in 0..12 {
+                let (parts, meta) = moss_controls(seed,i);
+                let spec = moss_spec(seed,i);
+                let n = meta[0] as usize;
+                assert_eq!(n, if i<7 {(spec[5]+spec[7]) as usize+3} else {28});
+                assert_eq!(parts[..n].iter().filter(|p| p[2][3]<0.0).count(),if i<7 {3} else {0});
+                for p in &parts[..n] {
+                    assert!(p.iter().flatten().all(|v| v.is_finite()));
+                    assert!(p[1][3]>0.0 && p[1][3]<0.004);
+                }
+                assert!(meta[1]>0.0 && meta[1]<0.05);
+            }
+        }
+    }
+
     #[test]
     fn litter_rng_matches_cpython() {
         let cases = [

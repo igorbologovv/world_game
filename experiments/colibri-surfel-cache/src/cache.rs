@@ -4,9 +4,10 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Vec2, Vec3};
 
 pub const ANCHORS: u32 = 1024;
-// The last four layers are reserved for leaf refinement (21 samples per leaf per layer).
-pub const LAYERS: [u32; 3] = [1, 4, 20];
-pub const PAGE_SAMPLES: u32 = ANCHORS * LAYERS[2];
+// Prefixes: coarse, medium, litter refinement, close botanical moss.
+// Layers 16..20 refine litter; layers 20..64 refine moss without touching it.
+pub const LAYERS: [u32; 4] = [1, 4, 20, 64];
+pub const PAGE_SAMPLES: u32 = ANCHORS * LAYERS[3];
 pub const RECORD_BYTES: u64 = 16;
 pub const PAGE_BYTES: u64 = PAGE_SAMPLES as u64 * RECORD_BYTES;
 pub const MAX_VISIBLE: usize = 180;
@@ -123,10 +124,14 @@ pub fn demand(camera: Camera, size: i32, width: u32, height: u32, predict: bool)
                 1.0
             } else if pixels <= 4.0 {
                 (1.0 + (pixels - 1.25) * 3.0 / 2.75).clamp(1.0, 4.0)
+            } else if pixels <= 10.5 {
+                (4.0 + (pixels - 4.0) * 16.0 / 6.5).clamp(4.0, 20.0)
             } else {
-                (4.0 + (pixels - 4.0) * 16.0 / 6.5).clamp(4.0, LAYERS[2] as f32)
+                (20.0 + (pixels - 10.5) * 44.0 / 17.5).clamp(20.0, LAYERS[3] as f32)
             };
-            let lod = if layers > 4.0 {
+            let lod = if layers > 20.0 {
+                3
+            } else if layers > 4.0 {
                 2
             } else {
                 usize::from(layers > 1.0)

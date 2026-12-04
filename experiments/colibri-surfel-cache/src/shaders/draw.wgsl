@@ -3,7 +3,7 @@ struct Draw {
 }
 @group(1) @binding(0) var<storage,read> pool: array<Record>;
 @group(1) @binding(1) var<storage,read> draws: array<Draw>;
-const PAGE: u32 = 20480u; // cache::PAGE_SAMPLES (1024 * 20)
+const PAGE: u32 = 65536u; // cache::PAGE_SAMPLES (1024 * 64)
 struct Out {
     @builtin(position) clip: vec4<f32>,
     @location(0) offset: vec2<f32>,
@@ -38,8 +38,12 @@ fn point_vs(@builtin(vertex_index) corner: u32, @builtin(instance_index) index: 
         fade *= 1.0-smoothstep(4.0,20.0,draw.layers);
         if fade<=0.001 { return skip(); }
     }
+    if mat==0u && layer==0u {
+        fade *= 1.0-smoothstep(12.0,40.0,draw.layers);
+        if fade<=0.001 { return skip(); }
+    }
     let view = normalize(g.eye_threshold.xyz-at);
-    let facing = mix(n,view*sign(dot(view,n)),0.12);
+    let facing = select(normalize(mix(n,view*sign(dot(view,n)),0.12)),n,(mat==0u||mat==1u)&&layer!=0u);
     let base_tangent = tangent_axis(facing);
     let base_bitangent = cross(facing,base_tangent);
     let direction = recipes.orientation[(record.normal_material>>18u)&63u].xy;
@@ -53,11 +57,16 @@ fn point_vs(@builtin(vertex_index) corner: u32, @builtin(instance_index) index: 
     // physical coverage at the old 22-pixel cap. Coarse prefixes expand
     // smoothly; finer prefixes converge to the cached physical radii.
     if mat==1u {
-        let count = min(draw.layers,16.0)+21.0*max(0.0,draw.layers-16.0);
+        let count = min(draw.layers,16.0)+21.0*clamp(draw.layers-16.0,0.0,4.0);
         let scale = select(sqrt(100.0/max(1.0,count)),proxy,layer==0u);
         radius = max(pixel_min,yr.y*scale);
     }
-    let ratio = select(select(select(0.51,0.29,mat==2u||mat==3u),0.79,layer==0u),0.78,mat==1u);
+    if mat==0u && layer!=0u {
+        // True millimetre-scale leaf/tube samples. More nearby samples
+        // narrow the footprint instead of building oversized green rosettes.
+        radius = max(0.28*clip.w/g.dimensions.z,yr.y*mix(1.0,0.72,smoothstep(20.0,64.0,draw.layers)));
+    }
+    let ratio = select(select(select(select(0.51,0.29,mat==2u||mat==3u),0.36,mat==0u),0.79,layer==0u),0.78,mat==1u);
     let offset = radius*(tangent*p.x+bitangent*p.y*ratio);
     let color = unpack4x8unorm(record.color);
     let ao = f32(record.normal_material>>24u)/255.0;
@@ -72,7 +81,7 @@ fn pixel_threshold(p: vec2<f32>) -> f32 {
 @fragment
 fn point_fs(input: Out) -> @location(0) vec4<f32> {
     let species = input.material&3u;
-    let is_leaf = input.material<4u && (species==0u||species==2u);
+    let is_leaf = input.material<4u && species==2u;
     let camber = select(1.0,1.0-0.23*input.offset.x,is_leaf);
     let p = vec2<f32>(input.offset.x,input.offset.y/camber);
     let d = dot(p,p);
@@ -80,7 +89,7 @@ fn point_fs(input: Out) -> @location(0) vec4<f32> {
     let fade = input.normal_fade.w * (1.0-smoothstep(0.78,1.0,d));
     if pixel_threshold(input.clip.xy) >= fade { discard; }
     let vein = select(0.0,0.12*(1.0-smoothstep(0.015,0.12,abs(p.y))),is_leaf);
-    let color = srgb_to_linear(input.pigment.rgb) * select(1.01-0.18*d+vein,1.0,species==1u);
+    let color = srgb_to_linear(input.pigment.rgb) * select(1.01-0.18*d+vein,1.0,species==1u||(species==0u&&input.material<4u));
     let lit = fauna_light(color,input.normal_fade.xyz,input.view_ao.w,species,input.pigment.a,input.view_ao.xyz);
     return vec4<f32>(lit,1.0);
 }

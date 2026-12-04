@@ -31,8 +31,11 @@ fn anchor(job: Job, index: u32) -> Root {
     let colony = noise2(p,9.1,821u);
     var chance = carpet * (0.50 + 0.50*colony + 0.12*noise2(p,22.0,827u));
     var size = (0.64 + 0.77*random01(key+83u))*(0.66+0.38*carpet);
-    let variant = hash32(key+25u)%select(12u,10u,kind==1u);
-    var palette = (variant+u32(colony*3.0))%8u;
+    var variant = hash32(key+25u)%select(12u,10u,kind==1u);
+    if kind==0u {
+        variant = select(hash32(key+25u)%7u,7u+hash32(key+25u)%5u,random01(key+101u)<0.25+colony*0.34);
+    }
+    var palette = variant%6u;
     if kind != 0u {
         let pile = 0.70*noise2(p,2.0,503u)+0.30*noise2(p,7.7,509u);
         if kind == 1u {
@@ -54,8 +57,8 @@ fn anchor(job: Job, index: u32) -> Root {
     let heading = recipes.samples[hash32(key+17u)&15u].xy;
     let brightness = (0.78+0.23*random01(key+97u))*(0.86+0.20*colony);
     let rgb = recipes.pigment[palette].rgb*brightness;
-    let lift = select(0.0014+0.012*carpet, 0.0028+0.015*carpet, kind!=0u);
-    return Root(vec3<f32>(p.x,bed(p)+lift,p.y),rgb,heading,size,variant,kind,key,random01(key+11u)<chance);
+    let lift = select(-0.0015+0.0035*colony, 0.0028+0.015*carpet, kind!=0u);
+    return Root(vec3<f32>(p.x,rendered_bed(p)+lift,p.y),rgb,heading,size,variant,kind,key,random01(key+11u)<chance);
 }
 
 struct Sample {
@@ -152,7 +155,80 @@ fn litter_sample(root: Root, rank: u32) -> Sample {
         rotate3(n,root.rotation),rotate3(axis,root.rotation),radius*root.scale,ao,tone,0.86);
 }
 
+
+const LITTER_END: u32 = 20u;
+
+fn moss_sample(root: Root, rank: u32) -> Sample {
+    let info = recipes.moss_meta[root.variant];
+    let count = u32(info.x);
+    if rank==0u {
+        // Coarse canopy proxy only. It fades out when the real fronds resolve.
+        return Sample(root.origin+vec3<f32>(0.0,0.0035*root.scale,0.0),
+            vec3<f32>(0.0,1.0,0.0),vec3<f32>(1.0,0.0,0.0),
+            0.019*root.scale,0.65,0.79,0.83);
+    }
+    let part = recipes.moss_parts[root.variant][(rank-1u)%count];
+    let cycle = (rank-1u)/count;
+    let root_pos = part[0].xyz;
+    let tip = part[1].xyz;
+    let half_width = part[1].w;
+    let cross_axis = part[2].xyz;
+    let rib = part[2].w;
+    let direction = normalize(tip-root_pos);
+    var p = vec3<f32>(0.0);
+    var n = vec3<f32>(0.0,1.0,0.0);
+    var axis = direction;
+    var radius = 0.001;
+    var tone = part[0].w;
+    if rib<0.0 {
+        // A tapered-axis segment: sample the actual tube, not a radial crown.
+        let s = array<f32,4>(0.5,0.25,0.75,0.58);
+        let t = s[cycle%4u];
+        let normal = normalize(cross(direction,vec3<f32>(0.0,0.0,1.0)));
+        let bitangent = cross(direction,normal);
+        let basis = recipes.orientation[(cycle*17u+rank*7u)&63u].xy;
+        n = normal*basis.x+bitangent*basis.y;
+        p = mix(root_pos,tip,t)+n*half_width;
+        radius = max(half_width*2.8,length(tip-root_pos)*0.26);
+    } else {
+        // Original moss leaf: two half-membranes joined along the raised rib.
+        // Their control vertices come root_pos the original Python recipe.
+        let middle = mix(root_pos,tip,0.45)+vec3<f32>(0.0,half_width*0.53,0.0);
+        let ridge = middle+vec3<f32>(0.0,half_width*0.51*rib,0.0);
+        let ts = array<f32,4>(0.39,0.72,0.19,0.57);
+        let us = array<f32,4>(-0.12,0.16,0.28,-0.28);
+        let t = ts[cycle%4u];
+        let u = us[cycle%4u];
+        let side = middle+cross_axis*half_width*select(-1.0,0.86,u>=0.0);
+        let section = mix(ridge,side,abs(u));
+        let lateral = (side-ridge)*select(-1.0,1.0,u>=0.0);
+        var du = vec3<f32>(0.0);
+        var dt = vec3<f32>(0.0);
+        if t<0.45 {
+            let h = t/0.45;
+            p = mix(root_pos,section,h);
+            du = lateral*h;
+            dt = (section-root_pos)/0.45;
+        } else {
+            let h = (t-0.45)/0.55;
+            p = mix(section,tip,h);
+            du = lateral*(1.0-h);
+            dt = (tip-section)/0.55;
+        }
+        n = normalize(cross(dt,du));
+        if n.y<0.0 { n = -n; }
+        axis = normalize(dt);
+        radius = max(0.00045,max(length(tip-root_pos)*0.43,half_width*2.15));
+        tone *= mix(0.64,1.15,t)*(1.0-0.10*abs(u));
+    }
+    let ao = clamp(0.46+0.56*p.y/max(info.y,0.001),0.4,1.0);
+    return Sample(root.origin+rotate3(p,root.rotation)*root.scale,
+        rotate3(n,root.rotation),rotate3(axis,root.rotation),
+        radius*root.scale,ao,tone,0.82);
+}
+
 fn evaluate(root: Root, layer: u32) -> Sample {
+    if root.material==0u { return moss_sample(root,layer); }
     if root.material==1u { return litter_sample(root,layer); }
     let s = recipes.samples[layer];
     let detail = u32(s.z * 31.0);
@@ -169,38 +245,6 @@ fn evaluate(root: Root, layer: u32) -> Sample {
     var tone = 0.84+0.21*t;
     var roughness = 0.74;
     switch root.material {
-        case 0u: {
-            let shoot = recipes.shoots[root.variant];
-            if layer == 0u {
-                y = 0.001;
-                r = 0.020;
-                tone = 0.80;
-            } else if layer <= 8u || root.variant>=7u {
-                let w = shoot.w*3.1*shape.x;
-                xz = s.xy*(0.004+shoot.z*t)+wing*w*rib;
-                y = 0.002 + 0.010*t - 0.005*t*t - w*abs(rib)*0.43;
-                let twist = sign(rib)*0.33;
-                n = normalize(vec3<f32>(wing.x*twist-0.16*s.x,1.0,wing.y*twist-0.16*s.y));
-                r = 0.0065 + 0.0063*shape.x;
-                ao = 0.68+0.26*t;
-                tone *= 0.86+0.24*shape.x;
-            } else if layer <= 13u {
-                let h = 0.28 + 0.46*s.w;
-                xz = vec2<f32>(shoot.y*h*h,0.0) + s.xy*(0.002+0.004*t);
-                y = shoot.x*(1.17*h-0.17*h*h) + 0.005*t;
-                n = normalize(vec3<f32>(s.x*0.52,0.66,s.y*0.52));
-                r = 0.0037 + 0.0017*shape.x;
-                ao = 0.80+0.17*t;
-            } else {
-                let h = (f32(layer)-12.0)/3.2;
-                xz = vec2<f32>(shoot.y*h*h,0.0)+s.xy*0.00052;
-                y = shoot.x*(1.17*h-0.17*h*h);
-                r = 0.00135;
-                axis = vec3<f32>(shoot.y,shoot.x,0.0);
-                n = normalize(vec3<f32>(s.x,0.22,s.y));
-                tone = 0.84;
-            }
-        }
         case 2u: {
             let blade = layer%4u;
             let h = (f32(layer/4u)+0.32+s.z*0.55)*0.25;
@@ -250,14 +294,22 @@ fn reconstruct(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invo
         active_count = select(0u,1u,root.alive);
     } else {
         var extra_root = root;
-        if job.end_layer>BASE_LAYERS && id.x<LITTER_ANCHORS*LITTER_SAMPLES_PER_LAYER {
+        if job.end_layer>BASE_LAYERS && job.first_layer<LITTER_END && id.x<LITTER_ANCHORS*LITTER_SAMPLES_PER_LAYER {
             extra_root = anchor(job,LITTER_ANCHOR_START+id.x/LITTER_SAMPLES_PER_LAYER);
         }
         for (var layer=job.first_layer; layer<job.end_layer; layer++) {
             let address = job.base + layer*ANCHORS + id.x;
             var selected = root;
             var rank = layer;
-            if layer>=BASE_LAYERS {
+            if layer>=LITTER_END {
+                if id.x>=LITTER_ANCHOR_START {
+                    pool[address] = Record(0u,0u,0u,0u);
+                    continue;
+                }
+                // The four intervening layers belong to litter. Moss ranks
+                // remain contiguous across every cache prefix.
+                rank = layer-(LITTER_END-BASE_LAYERS);
+            } else if layer>=BASE_LAYERS {
                 if id.x>=LITTER_ANCHORS*LITTER_SAMPLES_PER_LAYER {
                     pool[address] = Record(0u,0u,0u,0u);
                     continue;

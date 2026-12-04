@@ -13,6 +13,8 @@ struct Recipes {
     pigment: array<vec4<f32>, 16>,
     leaf_rows: array<array<array<vec4<f32>, 2>, 13>, 10>,
     leaf_stems: array<array<vec4<f32>, 3>, 10>,
+    moss_parts: array<array<array<vec4<f32>, 3>, 32>, 12>,
+    moss_meta: array<vec4<f32>, 12>,
 }
 struct Record { position: u32, vertical: u32, normal_material: u32, color: u32 }
 @group(0) @binding(0) var<uniform> g: Globals;
@@ -51,6 +53,22 @@ fn bed(p: vec2<f32>) -> f32 {
     return 0.24 * (noise2(p,0.17,401u)-0.5) + 0.038 * (noise2(p,0.63,403u)-0.5)
         + 0.010 * (noise2(p,1.4,407u)-0.5);
 }
+// The terrain is rasterized as two planar triangles per cell. Sample that
+// exact height under roots rather than the continuous field, otherwise
+// millimetre-scale shoots can disappear into a coarse terrain triangle.
+fn rendered_bed(p: vec2<f32>) -> f32 {
+    let step = f32(g.world.y)/f32(g.world.z);
+    let origin = -f32(g.world.y/2u);
+    let grid_p = clamp((p-vec2<f32>(origin))/step,vec2<f32>(0.0),vec2<f32>(f32(g.world.z)-0.0001));
+    let f = fract(grid_p);
+    let cell = floor(grid_p)*step+vec2<f32>(origin);
+    let a = bed(cell);
+    let b = bed(cell+vec2<f32>(step,0.0));
+    let c = bed(cell+vec2<f32>(0.0,step));
+    let d = bed(cell+vec2<f32>(step,step));
+    if f.x>=f.y { return a+f.x*(b-a)+f.y*(d-b); }
+    return a+f.y*(c-a)+f.x*(d-c);
+}
 fn rotate2(v: vec2<f32>, cs: vec2<f32>) -> vec2<f32> {
     return vec2<f32>(v.x*cs.x-v.y*cs.y, v.x*cs.y+v.y*cs.x);
 }
@@ -70,7 +88,7 @@ fn fauna_light(color: vec3<f32>, n: vec3<f32>, ao: f32, mat: u32, roughness: f32
     let diffuse = select(max(nd,0.03), 0.34 + 0.66*abs(nd), foliage);
     let hemi = 0.76 + 0.24*abs(n.y);
     let ambient = mix(vec3<f32>(0.16,0.23,0.38),vec3<f32>(0.48,0.57,0.69),day) * hemi * ao;
-    let direct = vec3<f32>(1.05,0.93,0.73)*0.82*diffuse*day;
+    let direct = vec3<f32>(1.05,0.93,0.73)*0.82*diffuse*day*select(1.0,0.55+0.45*ao,mat==0u);
     let glint = pow(abs(dot(n,normalize(sun+view))), mix(84.0,13.0,roughness));
     let transmit = select(vec3<f32>(0.0),vec3<f32>(0.09,0.13,0.03),foliage)*day;
     return color * (ambient + direct + transmit) + glint*day*(1.0-roughness)*0.032;
