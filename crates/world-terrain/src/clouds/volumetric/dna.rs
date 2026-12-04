@@ -1,25 +1,28 @@
-//! Analytic cloud prototype: fixed world-space hierarchical Gaussian recipes and
+//! Analytic cloud prototype: fixed world-space hierarchical compact-density recipes and
 //! a camera-independent directional optical-depth cache. No voxel density volume.
 use bevy::{prelude::*,render::{render_resource::{BindingResource,ShaderType,UniformBuffer},renderer::{RenderDevice,RenderQueue}}};
 use world_core::planet::RADIUS;
 
 const GROUPS:usize=8;
-const CHILDREN:usize=12;
+const CHILDREN:usize=28;
 const FINE:usize=GROUPS*CHILDREN;
 const TOTAL:usize=FINE+GROUPS;
-const SUPPORT:f32=3.5;
+const SUPPORT:f32=1.0;
+const CORE2:f32=0.64*0.64;
+const CACHE_RADIUS:f32=0.80;
 const SUN_EPS:f32=0.99985; // ~1 degree
 #[derive(Clone,Copy,ShaderType)]
 pub(super) struct DnaUniform{
  root:Vec4,
  groups:[Vec4;GROUPS],
- centers:[Vec4;TOTAL], // world-space xyz, sigma in metres
+ centers:[Vec4;TOTAL], // world-space xyz, support radius in metres
  properties:[Vec4;TOTAL], // peak extinction in inverse metres
- shadows:[Vec4;TOTAL], // optical depth from OTHER lobes, gradient per sigma
+ shadows_lo:[Vec4;TOTAL], // external optical depth at four lower-z corners
+ shadows_hi:[Vec4;TOTAL], // and four upper-z corners
 }
 impl Default for DnaUniform{
  fn default()->Self{Self{root:Vec4::ZERO,groups:[Vec4::ZERO;GROUPS],centers:[Vec4::ZERO;TOTAL],
-  properties:[Vec4::ZERO;TOTAL],shadows:[Vec4::ZERO;TOTAL]}}
+  properties:[Vec4::ZERO;TOTAL],shadows_lo:[Vec4::ZERO;TOTAL],shadows_hi:[Vec4::ZERO;TOTAL]}}
 }
 struct Rng(u32);
 impl Rng{
@@ -29,25 +32,37 @@ impl Rng{
  }
  fn range(&mut self,a:f32,b:f32)->f32{a+(b-a)*self.unit()}
 }
-fn erf(x:f32)->f32{
- let a=x.abs();let t=1.0/(1.0+0.3275911*a);
- let p=(((((1.061405429*t-1.453152027)*t)+1.421413741)*t-0.284496736)*t+0.254829592)*t;
- x.signum()*(1.0-p*(-a*a).exp())
+// A flat condensed core with a thin cubic transition in squared radius.
+// The shell is polynomial of degree six along a ray. Four-point Gaussian
+// quadrature integrates it exactly, avoiding subtraction of nearly equal
+// antiderivatives at grazing angles. The core is integrated as a constant.
+fn kernel(r2:f32)->f32{
+ let x=((1.0-r2)/(1.0-CORE2)).clamp(0.0,1.0);
+ x*x*(3.0-2.0*x)
 }
-// Exact integral of a Gaussian along a unit ray inside its compact support,
-// except the bounded polynomial approximation of erf.
-fn optical(center:Vec4,peak:f32,origin:Vec3,dir:Vec3,lo:f32,hi:f32)->f32{
- let sigma=center.w;
- if sigma<=0.0||peak<=0.0{return 0.0;}
- let rel=center.truncate()-origin;let mid=rel.dot(dir);
- let impact=(rel-dir*mid).length_squared();
- let r=SUPPORT*sigma;
- if impact>=r*r{return 0.0;}
- let half=(r*r-impact).sqrt();
- let a=lo.max(mid-half);let b=hi.min(mid+half);
+fn shell_integral(impact:f32,a:f32,b:f32)->f32{
  if b<=a{return 0.0;}
- let inv=0.70710678118/sigma;
- (peak*sigma*1.25331413732*(-0.5*impact/(sigma*sigma)).exp()*(erf((b-mid)*inv)-erf((a-mid)*inv))).max(0.0)
+ let m=(a+b)*0.5;let h=(b-a)*0.5;
+ let eval=|t:f32|kernel(impact+t*t);
+ h*(0.3478548451*(eval(m-h*0.8611363116)+eval(m+h*0.8611363116))
+    +0.6521451549*(eval(m-h*0.3399810436)+eval(m+h*0.3399810436)))
+}
+fn compact_integral(impact:f32,a:f32,b:f32)->f32{
+ if b<=a{return 0.0;}
+ let inner=(CORE2-impact).max(0.0).sqrt();
+ let l=a.max(-inner);let r=b.min(inner);
+ shell_integral(impact,a,b.min(-inner))+(r-l).max(0.0)
+  +shell_integral(impact,a.max(inner),b)
+}
+fn optical(center:Vec4,peak:f32,origin:Vec3,dir:Vec3,lo:f32,hi:f32)->f32{
+ let radius=center.w;
+ if radius<=0.0||peak<=0.0{return 0.0;}
+ let rel=center.truncate()-origin;let mid=rel.dot(dir);
+ let impact=(rel-dir*mid).length_squared()/(radius*radius);
+ if impact>=1.0{return 0.0;}
+ let half=(1.0-impact).sqrt();
+ let a=((lo-mid)/radius).max(-half);let b=((hi-mid)/radius).min(half);
+ peak*radius*compact_integral(impact,a,b)
 }
 fn bound(centers:&[Vec4])->Vec4{
  let mut lo=Vec3::splat(f32::INFINITY);let mut hi=Vec3::splat(f32::NEG_INFINITY);
@@ -69,37 +84,44 @@ impl DnaUniform{
   let up=(up+tangent*(5500.0/RADIUS as f32)).normalize();
   let right=tangent.cross(up).normalize();
   let forward=up.cross(right).normalize();
-  let origin=up*(RADIUS as f32+2350.0)-wind;
+  // A low, connected condensation base with progressively higher towers.
+  // All child billows overlap their parent; the smallest sit on exposed
+  // surfaces rather than filling the already opaque interior.
+  let origin=up*(RADIUS as f32+1800.0)-wind;
   let layout=[
-   (-1250.0,-100.0,40.0,250.0),(-670.0,280.0,160.0,300.0),
-   (-80.0,-220.0,180.0,330.0),(560.0,240.0,240.0,290.0),
-   (1100.0,-170.0,80.0,240.0),(-430.0,60.0,720.0,265.0),
-   (230.0,-80.0,850.0,290.0),(800.0,200.0,550.0,230.0),
+   (-1330.0,-160.0,500.0,500.0),(-710.0,180.0,620.0,600.0),
+   (-70.0,-220.0,630.0,630.0),(620.0,160.0,650.0,570.0),
+   (1190.0,-130.0,460.0,460.0),(-490.0,60.0,1130.0,520.0),
+   (150.0,-60.0,1450.0,560.0),(760.0,170.0,1090.0,460.0),
   ];
-  for (g,(x,z,y,sigma)) in layout.into_iter().enumerate(){
+  let lift=|p:Vec3,r:f32|p+up*(0.90*r-(p-origin).dot(up)).max(0.0);
+  for (g,(x,z,y,radius)) in layout.into_iter().enumerate(){
    let first=g*CHILDREN;
    let c=origin+right*x+forward*z+up*y;
-   d.centers[first]=c.extend(sigma);
-   d.properties[first].x=rng.range(0.0028,0.0040);
-   // Medium billows overlap the parent instead of making isolated balls.
-   for i in 0..5{
-    let angle=i as f32*2.399963+rng.range(-0.33,0.33);
-    let radial=right*angle.cos()+forward*angle.sin();
-    let p=c+radial*sigma*rng.range(0.75,1.52)+up*sigma*rng.range(-0.15,1.35);
-    let s=sigma*rng.range(0.42,0.66);
-    d.centers[first+1+i]=p.extend(s);
-    d.properties[first+1+i].x=rng.range(0.0025,0.0050);
+   d.centers[first]=c.extend(radius);
+   d.properties[first].x=rng.range(0.011,0.017);
+   for i in 0..7{
+    let angle=i as f32*2.399963+rng.range(-0.25,0.25);
+    let h=rng.range(-0.30,0.85);
+    let radial=(right*angle.cos()+forward*angle.sin()+up*h).normalize();
+    let r=radius*rng.range(0.42,0.60);
+    let p=lift(c+radial*radius*rng.range(0.72,0.98),r);
+    d.centers[first+1+i]=p.extend(r);
+    d.properties[first+1+i].x=rng.range(0.014,0.023);
    }
-   for i in 0..6{
-    let parent=d.centers[first+1+i%5];
+   for i in 0..20{
+    let parent=d.centers[first+1+i%7];
+    let outward=(parent.truncate()-c).normalize_or_zero();
     let angle=i as f32*2.399963+rng.range(-0.45,0.45);
-    let radial=(right*angle.cos()+forward*angle.sin()+up*rng.range(-0.2,0.9)).normalize();
-    let p=parent.truncate()+radial*parent.w*rng.range(0.85,1.55);
-    d.centers[first+6+i]=p.extend(parent.w*rng.range(0.30,0.52));
-    d.properties[first+6+i].x=rng.range(0.0028,0.006);
+    let side=(right*angle.cos()+forward*angle.sin()+up*rng.range(-0.25,0.95)).normalize();
+    let radial=(outward*0.82+side*0.65).normalize_or_zero();
+    let r=parent.w*rng.range(0.22,0.43);
+    let p=lift(parent.truncate()+radial*parent.w*rng.range(0.72,0.98),r);
+    d.centers[first+8+i]=p.extend(r);
+    d.properties[first+8+i].x=rng.range(0.020,0.038);
    }
-   // Moment-matched far LOD. Preserve the integrated Gaussian mass and
-   // average variance instead of simply removing the smaller billows.
+   // Moment-matched far LOD for this compact radial kernel. Its normalized
+   // variance per axis is approximately 0.144; mass is proportional to R^3.
    let mut mass=0.0;let mut mean=Vec3::ZERO;
    for i in first..first+CHILDREN{
     let c=d.centers[i];let m=d.properties[i].x*c.w.powi(3);
@@ -109,7 +131,7 @@ impl DnaUniform{
    let mut variance=0.0;
    for i in first..first+CHILDREN{
     let c=d.centers[i];let m=d.properties[i].x*c.w.powi(3);
-    variance+=m*(c.w*c.w+c.truncate().distance_squared(mean)/3.0);
+    variance+=m*(c.w*c.w+c.truncate().distance_squared(mean)/(3.0*0.144));
    }
    let s=(variance/mass).sqrt();
    d.centers[FINE+g]=mean.extend(s);
@@ -122,18 +144,32 @@ impl DnaUniform{
   d
  }
  fn other_depth(&self,index:usize,p:Vec3,sun:Vec3)->f32{
-  (0..FINE).filter(|&j|if index<FINE{j!=index}else{j/CHILDREN!=index-FINE})
-   .map(|j|optical(self.centers[j],self.properties[j].x,p,sun,0.0,f32::INFINITY)).sum()
+  let mut tau=0.0;
+  // Reject groups before tracing the finer billows. Keep the CPU lighting
+  // rebuild bounded when the sun moves; the camera never triggers a rebuild.
+  for g in 0..GROUPS{
+   if index>=FINE&&g==index-FINE{continue;}
+   let b=self.groups[g];let rel=b.truncate()-p;let mid=rel.dot(sun);
+   if mid+b.w<=0.0||(rel-sun*mid).length_squared()>=b.w*b.w{continue;}
+   for j in g*CHILDREN..(g+1)*CHILDREN{
+    if j!=index{tau+=optical(self.centers[j],self.properties[j].x,p,sun,0.0,f32::INFINITY);}
+   }
+   if tau>=24.0{return 24.0;}
+  }
+  tau
  }
  fn light(&mut self,sun:Vec3){
-  // Cache a local affine approximation of the other billows' optical
-  // depths. The shader adds the exact self integral at each slice.
+  // Eight directional shadow-cache probes per lobe. Interpolate optical
+  // thickness rather than extrapolating one center gradient across a lobe.
   for i in 0..TOTAL{
-   let c=self.centers[i];let p=c.truncate();let delta=c.w*0.65;
-   let center=self.other_depth(i,p,sun);
-   let derivative=|axis:Vec3|(self.other_depth(i,p+axis*delta,sun)-self.other_depth(i,p-axis*delta,sun))/1.3;
-   let gradient=Vec3::new(derivative(Vec3::X),derivative(Vec3::Y),derivative(Vec3::Z));
-   self.shadows[i]=Vec4::new(center,gradient.x,gradient.y,gradient.z);
+   let c=self.centers[i];let p=c.truncate();let delta=c.w*CACHE_RADIUS;
+   let taps:[f32;8]=std::array::from_fn(|k|{
+    let corner=Vec3::new(if k&1!=0{1.0}else{-1.0},if k&2!=0{1.0}else{-1.0},
+     if k&4!=0{1.0}else{-1.0});
+    self.other_depth(i,p+corner*delta,sun)
+   });
+   self.shadows_lo[i]=Vec4::new(taps[0],taps[1],taps[2],taps[3]);
+   self.shadows_hi[i]=Vec4::new(taps[4],taps[5],taps[6],taps[7]);
   }
  }
 }
@@ -144,7 +180,7 @@ impl DnaCache{
  pub(super) fn new(enabled:bool,eye:Vec3,rotation:Quat,wind:Vec3)->Self{
   let data=if enabled{DnaUniform::generate(eye,rotation,wind)}else{DnaUniform::default()};
   if enabled{info!("Colibri Cloud DNA: {} fine billows + {} coarse groups, root {:?}, analytic uniform {} bytes",
-   FINE,GROUPS,data.root,16*(1+GROUPS+3*TOTAL));}
+   FINE,GROUPS,data.root,16*(1+GROUPS+4*TOTAL));}
   Self{data,uniform:UniformBuffer::default(),enabled,sun:None,initialized:false}
  }
  pub(super) fn update(&mut self,sun:Vec3,device:&RenderDevice,queue:&RenderQueue){
@@ -165,28 +201,36 @@ impl DnaCache{
 #[cfg(test)]
 mod tests{
  use super::*;
- #[test]fn gaussian_integral_matches_quadrature(){
-  let c=Vec4::new(10.0,4.0,0.0,3.0);
+ #[test]fn compact_integral_matches_quadrature(){
+  let c=Vec4::new(10.0,1.1,0.0,3.0);
   let peak=0.13;let dir=Vec3::X;
   for (a,b) in [(0.0,30.0),(8.0,11.0),(12.0,40.0)]{
    let dt=(b-a)/20000.0;
    let sum:f32=(0..20000).map(|i|{
     let p=dir*(a+(i as f32+0.5)*dt);
     let r2=p.distance_squared(c.truncate());
-    if r2<(SUPPORT*c.w).powi(2){peak*(-0.5*r2/(c.w*c.w)).exp()*dt}else{0.0}
+    peak*kernel(r2/(c.w*c.w))*dt
    }).sum();
    assert!((optical(c,peak,Vec3::ZERO,dir,a,b)-sum).abs()<0.0002);
   }
+ }
+ #[test]fn compact_core_and_edge(){
+  assert_eq!(kernel(0.0),1.0);
+  assert_eq!(kernel(CORE2),1.0);
+  assert_eq!(kernel(1.0),0.0);
+  assert_eq!(kernel(1.1),0.0);
+  for i in 0..100{assert!(kernel(i as f32/100.0)>=kernel((i+1) as f32/100.0));}
+  assert!((optical(Vec4::new(0.0,0.0,0.0,1.0),1.0,Vec3::ZERO,Vec3::X,0.0,2.0)-compact_integral(0.0,0.0,1.0)).abs()<1e-6);
  }
  #[test]fn generated_groups_and_light_are_finite(){
   let mut d=DnaUniform::generate(Vec3::Y*(RADIUS as f32+10.0),Quat::IDENTITY,Vec3::ZERO);
   d.light(Vec3::new(0.2,1.0,-0.4).normalize());
   for i in 0..TOTAL{
    let c=d.centers[i];let g=if i<FINE{i/CHILDREN}else{i-FINE};
-   assert!(c.is_finite()&&d.shadows[i].is_finite());
+   assert!(c.is_finite()&&d.shadows_lo[i].is_finite()&&d.shadows_hi[i].is_finite());
    assert!(c.truncate().distance(d.groups[g].truncate())+SUPPORT*c.w<=d.groups[g].w+0.1);
    assert!(c.truncate().distance(d.root.truncate())+SUPPORT*c.w<=d.root.w+0.1);
-   assert!(d.shadows[i].x>=0.0);
+   assert!(d.shadows_lo[i].min_element()>=0.0&&d.shadows_hi[i].min_element()>=0.0);
   }
  }
 }

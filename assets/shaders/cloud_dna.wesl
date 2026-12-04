@@ -1,21 +1,24 @@
 // Experimental analytic cloud: no regular density march. Each intersected
-// Gaussian contributes its optical-depth integral to ordered depth slices.
+// compact billow contributes its optical-depth integral to ordered depth slices.
 // Lighting is approximated within each slice; overlap extinction is additive.
 import bevy_core_pipeline::fullscreen_vertex_shader::FullscreenVertexOutput;
 import super::cloud_view::{cloud, view_ray, scene_view_depth, orbital_cloud_weight, NO_OCCLUDER};
 @group(1) @binding(4) var air_field: texture_2d<f32>;
 @group(1) @binding(5) var air_sampler: sampler;
 const GROUPS:u32=8u;
-const CHILDREN:u32=12u;
-const FINE:u32=96u;
-const SLICES:u32=12u;
-const SUPPORT:f32=3.5;
+const CHILDREN:u32=28u;
+const FINE:u32=224u;
+const SLICES:u32=24u;
+const SUPPORT:f32=1.0;
+const CORE2:f32=0.64*0.64;
+const CACHE_RADIUS:f32=0.80;
 struct DnaUniform{
  root:vec4<f32>,
  groups:array<vec4<f32>,8>,
- centers:array<vec4<f32>,104>,
- properties:array<vec4<f32>,104>,
- shadows:array<vec4<f32>,104>,
+ centers:array<vec4<f32>,232>,
+ properties:array<vec4<f32>,232>,
+ shadows_lo:array<vec4<f32>,232>,
+ shadows_hi:array<vec4<f32>,232>,
 }
 @group(1) @binding(6) var<uniform> dna:DnaUniform;
 struct Fragment{
@@ -104,10 +107,24 @@ fn aerial_perspective(line: SphereLine, ray: vec3<f32>, hit: f32, radiance: vec3
 }
 
 
-fn erf(x:f32)->f32{
- let a=abs(x);let t=1.0/(1.0+0.3275911*a);
- let p=(((((1.061405429*t-1.453152027)*t)+1.421413741)*t-0.284496736)*t+0.254829592)*t;
- return sign(x)*(1.0-p*exp(-a*a));
+fn kernel(r2:f32)->f32{
+ let x=clamp((1.0-r2)/(1.0-CORE2),0.0,1.0);
+ return x*x*(3.0-2.0*x);
+}
+fn shell_integral(impact:f32,a:f32,b:f32)->f32{
+ if b<=a{return 0.0;}
+ let m=(a+b)*0.5;let h=(b-a)*0.5;
+ let p=m-h*0.8611363116;let q=m+h*0.8611363116;
+ let u=m-h*0.3399810436;let v=m+h*0.3399810436;
+ return h*(0.3478548451*(kernel(impact+p*p)+kernel(impact+q*q))
+          +0.6521451549*(kernel(impact+u*u)+kernel(impact+v*v)));
+}
+fn compact_integral(impact:f32,a:f32,b:f32)->f32{
+ if b<=a{return 0.0;}
+ let inner=sqrt(max(0.0,CORE2-impact));
+ return shell_integral(impact,a,min(b,-inner))
+   +max(0.0,min(b,inner)-max(a,-inner))
+   +shell_integral(impact,max(a,inner),b);
 }
 // rel is the sphere center in the ray origin's frame.
 fn ball_span(rel:vec3<f32>,r:f32,dir:vec3<f32>)->vec2<f32>{
@@ -115,30 +132,35 @@ fn ball_span(rel:vec3<f32>,r:f32,dir:vec3<f32>)->vec2<f32>{
  if d<=0.0{return vec2<f32>(0.0);}
  let half=sqrt(d);return vec2<f32>(mid-half,mid+half);
 }
-fn gaussian_depth(rel:vec3<f32>,sigma:f32,peak:f32,dir:vec3<f32>,lo:f32,hi:f32)->f32{
+fn compact_depth(rel:vec3<f32>,radius:f32,peak:f32,dir:vec3<f32>,lo:f32,hi:f32)->f32{
  let mid=dot(rel,dir);let v=rel-dir*mid;
- let impact=dot(v,v);let r=SUPPORT*sigma;
- if impact>=r*r{return 0.0;}
- let half=sqrt(max(r*r-impact,0.0));
- let a=max(lo,mid-half);let b=min(hi,mid+half);
- if b<=a{return 0.0;}
- let inv=0.70710678118/sigma;
- return max(0.0,peak*sigma*1.25331413732*exp(-0.5*impact/(sigma*sigma))*(erf((b-mid)*inv)-erf((a-mid)*inv)));
+ let impact=dot(v,v)/(radius*radius);
+ if impact>=1.0{return 0.0;}
+ let half=sqrt(max(0.0,1.0-impact));
+ let a=max((lo-mid)/radius,-half);let b=min((hi-mid)/radius,half);
+ return peak*radius*compact_integral(impact,a,b);
 }
-fn lighting(index:u32,local:vec3<f32>,sigma:f32,peak:f32,sun:vec3<f32>,direct:vec3<f32>,ambient:vec3<f32>,phase:vec2<f32>)->vec3<f32>{
- let cache=dna.shadows[index];
- let other=max(0.0,cache.x+dot(cache.yzw,local/sigma));
- let self_depth=gaussian_depth(-local,sigma,peak,sun,0.0,1e9);
- let tau=other+self_depth;
+fn cache_plane(v:vec4<f32>,q:vec2<f32>)->f32{
+ return mix(mix(v.x,v.y,q.x),mix(v.z,v.w,q.x),q.y);
+}
+fn lighting(index:u32,local:vec3<f32>,radius:f32,peak:f32,sun:vec3<f32>,direct:vec3<f32>,ambient:vec3<f32>,phase:vec2<f32>)->vec3<f32>{
+ let q=clamp(local/(radius*CACHE_RADIUS)*0.5+0.5,vec3<f32>(0.0),vec3<f32>(1.0));
+ let other=mix(cache_plane(dna.shadows_lo[index],q.xy),cache_plane(dna.shadows_hi[index],q.xy),q.z);
+ let self_depth=compact_depth(-local,radius,peak,sun,0.0,1e9);
+ let tau=max(0.0,other+self_depth);
  let beam=exp(-tau);
- // Approximate higher scattering orders without flattening the sunlight
- // contrast. The local self integral supplies directional lobe shading.
- let diffuse=exp(-0.23*tau);
- let multiple=(0.105+phase.y)*diffuse*(1.0-beam);
- return ambient*(0.62+0.38*diffuse)+direct*(beam*phase.x+multiple);
+ // Approximate successive scattering orders. Retain the directional
+ // contrast of the condensed edge and a dim, cool shadowed interior.
+ let diffuse=exp(-0.17*tau);
+ let multiple=(0.16+phase.y)*diffuse*(1.0-beam);
+ let normal=local/max(length(local),1e-5);
+ let facing=max(0.0,dot(normal,sun));
+ let edge_light=0.075*facing*exp(-0.65*self_depth)*exp(-0.4*other);
+ let sky_visibility=0.45+0.55*exp(-0.12*tau);
+ return ambient*sky_visibility+direct*(beam*phase.x+multiple+edge_light);
 }
 fn add_lobe(index:u32,fraction:f32,eye:vec3<f32>,dir:vec3<f32>,range:vec2<f32>,step_size:f32,
- direct:vec3<f32>,ambient:vec3<f32>,phase:vec2<f32>,bins:ptr<function,array<vec4<f32>,12>>){
+ direct:vec3<f32>,ambient:vec3<f32>,phase:vec2<f32>,bins:ptr<function,array<vec4<f32>,24>>){
  if fraction<=0.0{return;}
  let c=dna.centers[index];let rel=c.xyz-eye;
  let interval=ball_span(rel,c.w*SUPPORT,dir);
@@ -146,26 +168,26 @@ fn add_lobe(index:u32,fraction:f32,eye:vec3<f32>,dir:vec3<f32>,range:vec2<f32>,s
  if hi<=lo{return;}
  let mid=dot(rel,dir);let off=rel-dir*mid;
  let peak=dna.properties[index].x;
- let amp=fraction*peak*c.w*1.25331413732*exp(-0.5*dot(off,off)/(c.w*c.w));
- if amp<1e-5{return;}
- let inv=0.70710678118/c.w;
+ let impact=dot(off,off)/(c.w*c.w);
+ if impact>=1.0{return;}
+ let amp=fraction*peak*c.w;
  let first=min(SLICES-1u,u32(max(0.0,floor((lo-range.x)/step_size))));
  let last=min(SLICES-1u,u32(max(0.0,floor((hi-range.x)/step_size))));
- var a=lo;var cdf=erf((a-mid)*inv);
+ var a=lo;
  for(var k=first;k<=last;k+=1u){
   let b=min(hi,range.x+f32(k+1u)*step_size);
   if b<=a{continue;}
-  let next=erf((b-mid)*inv);
-  let tau=max(0.0,amp*(next-cdf));
+  let tau=max(0.0,amp*compact_integral(impact,(a-mid)/c.w,(b-mid)/c.w));
   if tau>1e-5{
-   // Use a representative point within this analytic interval for the
-   // scattering source. Extinction itself is not sampled at this point.
-   let t=clamp(mid,a,b)*0.6+(a+b)*0.2;
+   // Weight the scattering source toward the viewer-facing side of an
+   // optically thick interval; sampling its center washes out the billows.
+   let f=clamp(0.5/(1.0+0.35*tau),0.12,0.5);
+   let t=mix(a,b,f);
    let local=dir*t-rel;
    let light=lighting(index,local,c.w,peak,cloud.sun.xyz,direct,ambient,phase);
    (*bins)[k]+=vec4<f32>(light*tau,tau);
   }
-  a=b;cdf=next;
+  a=b;
  }
 }
 @fragment
@@ -184,17 +206,28 @@ fn march_clouds(input:FullscreenVertexOutput)->Fragment{
  let ground=sphere_span(line,cloud.radii.y);
  if ground.x>0.0{range.y=min(range.y,ground.x);}
  if range.y<=range.x{return clear;}
+ // Tighten the integration interval to the intersected hierarchy.
+ // This keeps depth bins concentrated on cloud material, not empty sky.
+ var tight=vec2<f32>(range.y,range.x);
+ for(var g=0u;g<GROUPS;g+=1u){
+  let group=dna.groups[g];
+  let span=ball_span(group.xyz-eye,group.w,dir);
+  let a=max(span.x,range.x);let b=min(span.y,range.y);
+  if b>a{tight.x=min(tight.x,a);tight.y=max(tight.y,b);}
+ }
+ if tight.y<=tight.x{return clear;}
+ range=tight;
  let root=dna.root.xyz+cloud.wind_offset.xyz;
  let r=length(root);let zenith=dot(root/r,cloud.sun.xyz);
  let horizon=-sqrt(max((r-cloud.radii.x)*(r+cloud.radii.x),0.0))/r;
  let daylight=smoothstep(horizon-0.0047,horizon+0.0047,zenith);
  let sky=smoothstep(horizon-0.13,0.27,zenith);
- let ambient=cloud.sunlight.rgb*mix(vec3<f32>(0.002,0.004,0.008),vec3<f32>(0.032,0.040,0.052),sky);
+ let ambient=cloud.sunlight.rgb*mix(vec3<f32>(0.002,0.004,0.008),vec3<f32>(0.014,0.021,0.035),sky);
  let direct=cloud.sunlight.rgb*air_transmission(r,max(zenith,horizon))*daylight;
  let cosine=dot(dir,cloud.sun.xyz);
  let phase=vec2<f32>(0.47*hg(cosine,0.72)+0.29*hg(cosine,0.88)+0.18*hg(cosine,-0.42)+0.00478,0.34*hg(cosine,0.43));
  let step_size=(range.y-range.x)/f32(SLICES);
- var bins:array<vec4<f32>,12>;
+ var bins:array<vec4<f32>,24>;
  let focal=0.25*max(f32(cloud.viewport.z)/max(cloud.view_from_clip[0].x,1e-5),
                    f32(cloud.viewport.w)/max(cloud.view_from_clip[1].y,1e-5));
  for(var g=0u;g<GROUPS;g+=1u){
@@ -202,7 +235,7 @@ fn march_clouds(input:FullscreenVertexOutput)->Fragment{
   let interval=ball_span(rel,group.w,dir);
   if min(interval.y,range.y)<=max(interval.x,range.x){continue;}
   let pixels=group.w*focal/max(length(rel)-group.w,1.0);
-  let detail=smoothstep(4.0,14.0,pixels);
+  let detail=smoothstep(3.0,12.0,pixels);
   if detail<1.0{add_lobe(FINE+g,1.0-detail,eye,dir,range,step_size,direct,ambient,phase,&bins);}
   if detail>0.0{
    for(var j=0u;j<CHILDREN;j+=1u){

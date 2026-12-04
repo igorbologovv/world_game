@@ -44,3 +44,18 @@ For a meaningful A/B compare the same camera pose, sun and resolution; the
 original global cloud deck and one experimental cloud have different coverage.
 Unit tests: cargo test -p world-terrain clouds::volumetric::dna --lib
 GPU and compilation validation must be done on a Rust/Vulkan machine.
+
+## Compact cumulus V2
+The first Gaussian experiment looked like fog. This version replaces Gaussian
+density with a flat condensed core (64% radius) and compact smooth polynomial
+edge, increases detail to 224 billows (8 groups of 28), and builds an overlapping
+cumulus tower with a low shared base. The shell's polynomial ray integral is
+evaluated by four-point Gaussian quadrature, exact for its degree-six pieces
+apart from floating-point error. It does not sample a regular density march.
+The 24 ordered lighting intervals approximate scattering with a front-weighted
+source, tighter hierarchy bounds and eight cached directional shadow probes
+per lobe. The shadow cache remains independent of camera motion. Uniform size
+is 14992 bytes, within a 16 KiB minimum uniform binding limit. All coefficients
+are generated once, no external assets required. The old global cloud path is
+unchanged. Day/night and atmosphere are still handled by the existing renderer.
+No claim of photorealism or measured speed until Vulkan testing.
