@@ -155,6 +155,7 @@ impl Cloud {
             .collect();
         Arc::new(PlantGeometry {
             points,
+            dna: None,
             min: igor_renderer::glam::Vec3::from_array(min.to_array()),
             extent: igor_renderer::glam::Vec3::from_array(extent.to_array()),
             area,

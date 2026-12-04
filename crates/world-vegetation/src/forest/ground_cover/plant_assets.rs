@@ -39,6 +39,7 @@ pub(super) struct Model {
     pub(super) compact: Geometry,
     pub(super) detail: Geometry,
     pub(super) cloud: Option<Arc<igor_renderer::plant_gpu::PlantGeometry>>,
+    pub(super) cluster_cloud: Option<Arc<igor_renderer::plant_gpu::PlantGeometry>>,
     pub(super) bloom: Option<Vec3>,
 }
 
@@ -144,6 +145,15 @@ pub(super) fn finish(
                     .enumerate()
                     .filter(|(_, species)| species.family == family)
                 {
+                    let dna = if crate::forest::plant_points::dna_enabled() {
+                        let dir=std::env::var_os("IGOR_PLANT_DNA_DIR").map(std::path::PathBuf::from)
+                            .unwrap_or_else(||std::path::PathBuf::from("target/colibri-plant-dna"));
+                        let path=dir.join(format!("{}.dna.bin",species.name));
+                        match igor_renderer::plant_gpu::dna::load(&path) {
+                            Ok(g)=>{info!("Colibri Plant DNA: {} ({} maximum points)",species.name,g.point_count());Some(Arc::new(g))},
+                            Err(e)=>{warn!("Plant DNA unavailable for {}: {e}; using legacy point source",species.name);None},
+                        }
+                    } else {None};
                     for variant in 0..VARIANTS {
                         let stem = format!("{}_{variant}", species.name);
                         let read = |lod, budget| {
@@ -160,12 +170,16 @@ pub(super) fn finish(
                             read("compact", COMPACT_TRIANGLES),
                         ) {
                             (Some(detail), Some(compact)) => {
-                                let cloud=crate::forest::plant_points::enabled().then(||{
+                                let bake=|max_points|{
                                     let vertices:Vec<_>=detail.positions.iter().enumerate().map(|(i,&position)|igor_renderer::plant_gpu::SourceVertex{
                                         position,normal:detail.normals[i],color:detail.colors[i],wind:[0.0;2],
                                     }).collect();
-                                    Arc::new(igor_renderer::plant_gpu::bake(&vertices,&detail.indices,0.002,1_000_000))
-                                });
+                                    Arc::new(igor_renderer::plant_gpu::bake(&vertices,&detail.indices,0.002,max_points))
+                                };
+                                let cloud=crate::forest::plant_points::enabled().then(||dna.clone().unwrap_or_else(||bake(1_000_000)));
+                                // Distant cluster building is CPU-side and requires a small
+                                // conventional preview. Never expand the near DNA model on CPU.
+                                let cluster_cloud=dna.as_ref().map(|_|bake(32));
                                 let flowering = family == Family::Flower || matches!(species.name,
                                     "flowering_heather" | "sea_lavender" | "beach_morning_glory"
                                     | "sea_rocket" | "beach_pea" | "sea_thrift");
@@ -174,7 +188,7 @@ pub(super) fn finish(
                                 } else {
                                     None
                                 };
-                                library.0[index][variant] = Some(Model { detail, compact, cloud, bloom })
+                                library.0[index][variant] = Some(Model { detail, compact, cloud, cluster_cloud, bloom })
                             }
                             _ => warn!(
                                 "Missing or invalid ground plant mesh {stem} in {}",

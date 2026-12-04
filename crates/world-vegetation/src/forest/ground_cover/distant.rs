@@ -345,7 +345,7 @@ fn build_tile(
             .filter_map(|site| library.get(site).map(|model| (site, model)))
             .collect::<Vec<_>>();
         for (site, model) in &sites {
-            if let Some(source) = &model.cloud {
+            if let Some(source) = model.cluster_cloud.as_ref().or(model.cloud.as_ref()) {
                 let anchor = site.position - site.position.normalize() * 0.045;
                 cloud.add(
                     source,
@@ -487,6 +487,7 @@ impl Cluster {
             .collect();
         Some(PlantGeometry {
             points,
+            dna: None,
             area: self.area,
             min: igor_renderer::glam::Vec3::from_array(min.to_array()),
             extent: igor_renderer::glam::Vec3::from_array(extent.to_array()),

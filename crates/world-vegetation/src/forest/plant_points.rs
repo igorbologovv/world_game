@@ -13,7 +13,8 @@ use world_core::{planet::RADIUS,runtime::{Explorer,GridCell,OpaquePointRendering
 use super::{birds, MeshBuilder,ground_cover::{self,GroundCover},fern::{self,FernWorld},insects,
  hybrid::ModelLoading,streaming::ForestStream};
 use super::ground_cover::distant::{self, GroundClusters};
-pub(super) fn enabled()->bool{std::env::var("IGOR_PLANT_POINTS").as_deref()==Ok("1")}
+pub(super) fn dna_enabled()->bool{std::env::var("IGOR_PLANT_DNA").as_deref()==Ok("1")}
+pub(super) fn enabled()->bool{dna_enabled()||std::env::var("IGOR_PLANT_POINTS").as_deref()==Ok("1")}
 pub(super) fn geometry(mesh:&MeshBuilder,spacing:f32,max_points:usize)->Arc<PlantGeometry>{
  let vertices:Vec<_>=mesh.positions.iter().enumerate().map(|(i,&position)|SourceVertex{
   position,normal:mesh.normals[i],color:mesh.colors[i],wind:mesh.wind.get(i).copied().unwrap_or([0.0,0.0])
@@ -93,7 +94,7 @@ fn draw(view:ViewQuery<(&ExtractedCamera,&ExtractedView,&ViewTarget,&ViewDepthSt
   let focal=(clip.x_axis.x.abs()*size.x as f32).max(clip.y_axis.y.abs()*size.y as f32)*0.5;
   ClusterLod{patches:&frame.clusters,detail_blend:distant::DETAIL_BLEND,reach:distant::reach(focal)}
  });
- let work=renderer.prepare_with_clusters(gpu,&queue,key,v,&frame.patches,frame.time,ground);
+ let work=renderer.prepare_with_clusters(gpu,&queue,encoder,key,v,&frame.patches,frame.time,ground);
  timer.end(encoder);
  let work=match work{
   Ok(w)=>{state.last_error=None;w},
@@ -108,7 +109,7 @@ fn draw(view:ViewQuery<(&ExtractedCamera,&ExtractedView,&ViewTarget,&ViewDepthSt
   }
  };
  if state.last_report.is_none()||(std::env::var("IGOR_PLANT_GPU_STATS").as_deref()==Ok("1")&&state.last_report.is_some_and(|t|t.elapsed().as_secs_f32()>=1.0)){
-  info!("Colibri GPU plants: {} batches/instances, {} selected points, {} geometry upload bytes, CPU {:.3} ms, {} resident models, {} pending models, {} deferred instances, {} cache MiB; NO mesh fallback",work.patches,work.cells,work.upload_bytes,work.cpu_ms,work.resident_models,work.pending_models,work.deferred_instances,work.cache_bytes/1048576);
+  info!("Colibri GPU plants: {} batches/instances, {} selected points, {} geometry upload bytes, CPU {:.3} ms, {} resident models, {} pending models, {} deferred instances, {} cache MiB; {} DNA points generated; NO mesh fallback",work.patches,work.cells,work.upload_bytes,work.cpu_ms,work.resident_models,work.pending_models,work.deferred_instances,work.cache_bytes/1048576,work.generated_points);
   if !frame.clusters.is_empty(){info!("Colibri distant ground cover: {} resident clusters, {} selected points",frame.clusters.len(),work.cluster_points);}
   state.last_report=Some(std::time::Instant::now());
  }

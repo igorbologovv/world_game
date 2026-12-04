@@ -38,6 +38,7 @@ fn encode(samples: Vec<Sample>, area: f32) -> Arc<PlantGeometry> {
     }).collect();
     Arc::new(PlantGeometry {
         points,
+            dna: None,
         min: igor_renderer::glam::Vec3::from_array(lo.to_array()),
         extent: igor_renderer::glam::Vec3::from_array(extent.to_array()),
         area,
