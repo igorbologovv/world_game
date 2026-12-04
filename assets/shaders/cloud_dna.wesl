@@ -15,6 +15,17 @@ const SLICES:u32=24u;
 const SUPPORT:f32=1.0;
 const CORE2:f32=0.64*0.64;
 const CACHE_RADIUS:f32=0.80;
+const HORIZONTAL_SCALE:f32=2.0;
+const VERTICAL_SCALE:f32=1.4;
+const DENSITY_SCALE:f32=0.65;
+fn recipe_vector(v:vec3<f32>)->vec3<f32>{
+ let vertical=dna.up.xyz*dot(v,dna.up.xyz);
+ return (v-vertical)/HORIZONTAL_SCALE+vertical/VERTICAL_SCALE;
+}
+fn physical_vector(v:vec3<f32>)->vec3<f32>{
+ let vertical=dna.up.xyz*dot(v,dna.up.xyz);
+ return (v-vertical)*HORIZONTAL_SCALE+vertical*VERTICAL_SCALE;
+}
 // Maximum displacement per component: 110+44+16=170 m.
 // Conservative Euclidean bound includes the entire warped volume.
 const WARP_BOUND:f32=300.0;
@@ -193,20 +204,22 @@ fn cache_plane(v:vec4<f32>,q:vec2<f32>)->f32{
 fn lighting(index:u32,local:vec3<f32>,radius:f32,peak:f32,sun:vec3<f32>,direct:vec3<f32>,ambient:vec3<f32>,phase:vec2<f32>)->vec3<f32>{
  let q=clamp(local/(radius*CACHE_RADIUS)*0.5+0.5,vec3<f32>(0.0),vec3<f32>(1.0));
  let other=mix(cache_plane(dna.shadows_lo[index],q.xy),cache_plane(dna.shadows_hi[index],q.xy),q.z);
- let self_depth=compact_depth(-local,radius,peak,sun,0.0,1e9);
+ let sun_recipe=recipe_vector(sun);
+ let sun_scale=max(length(sun_recipe),1e-6);
+ let self_depth=compact_depth(-local,radius,peak*DENSITY_SCALE/sun_scale,sun_recipe/sun_scale,0.0,1e9);
  let tau=max(0.0,other+self_depth);
  let beam=exp(-tau);
  // Approximate successive scattering orders. Retain the directional
  // contrast of the condensed edge and a dim, cool shadowed interior.
- let diffuse=exp(-0.20*tau);
+ let diffuse=exp(-0.14*tau);
  let multiple=(0.16+phase.y)*diffuse*(1.0-beam);
- let normal=local/max(length(local),1e-5);
+ let normal=normalize(recipe_vector(local)+vec3<f32>(1e-8));
  let facing=max(0.0,dot(normal,sun));
  let edge_light=0.075*facing*exp(-0.65*self_depth)*exp(-0.4*other);
- let sky_visibility=0.32+0.68*exp(-0.15*tau);
+ let sky_visibility=0.45+0.55*exp(-0.12*tau);
  return ambient*sky_visibility+direct*(beam*phase.x+multiple+edge_light);
 }
-fn add_lobe(index:u32,fraction:f32,eye:vec3<f32>,dir:vec3<f32>,range:vec2<f32>,step_size:f32,
+fn add_lobe(index:u32,fraction:f32,eye:vec3<f32>,dir:vec3<f32>,range:vec2<f32>,step_size:f32,ray_scale:f32,
  direct:vec3<f32>,ambient:vec3<f32>,phase:vec2<f32>,
  segments:ptr<function,array<WarpedSegment,24>>,bins:ptr<function,array<vec4<f32>,24>>){
  if fraction<=0.0{return;}
@@ -235,7 +248,7 @@ fn add_lobe(index:u32,fraction:f32,eye:vec3<f32>,dir:vec3<f32>,range:vec2<f32>,s
   // Exact integral for each straight segment of the warped ray. Correct
   // its coordinate-space length back to physical travel in the medium.
   let gain=segment.origin_gain.w;
-  let tau=fraction*peak*c.w*gain*step_size/max(length_w,1e-4)
+  let tau=fraction*peak*DENSITY_SCALE*c.w*gain*step_size/max(length_w*ray_scale,1e-4)
       *compact_integral(impact,(a-mid)/c.w,(b-mid)/c.w);
   if tau<=1e-5{continue;}
   let f=clamp(0.5/(1.0+0.35*tau),0.12,0.5);
@@ -250,18 +263,21 @@ fn add_lobe(index:u32,fraction:f32,eye:vec3<f32>,dir:vec3<f32>,range:vec2<f32>,s
 @fragment
 fn march_clouds(input:FullscreenVertexOutput)->Fragment{
  let p_view=view_ray(input.uv);
- let dir=normalize((cloud.planet_from_view*vec4<f32>(p_view,0.0)).xyz);
+ let physical_dir=normalize((cloud.planet_from_view*vec4<f32>(p_view,0.0)).xyz);
+ let recipe_dir=recipe_vector(physical_dir);
+ let ray_scale=max(length(recipe_dir),1e-6);
+ let dir=recipe_dir/ray_scale;
  let orbital=orbital_cloud_weight();
  var depth=NO_OCCLUDER;
  if orbital<1.0{depth=scene_view_depth(input.uv);}
  let clear=Fragment(vec4<f32>(0.0),vec2<f32>(0.0,depth));
- let eye=cloud.eye.xyz-cloud.wind_offset.xyz;
+ let eye=dna.base.xyz+recipe_vector(cloud.eye.xyz-cloud.wind_offset.xyz-dna.base.xyz);
  var range=ball_span(dna.root.xyz-eye,dna.root.w+WARP_BOUND,dir);
  range.x=max(range.x,0.0);
- range.y=min(range.y,depth/max(-p_view.z,1e-5));
- let line=sphere_line(cloud.eye.xyz,cloud.eye.w,dir);
+ range.y=min(range.y,depth*ray_scale/max(-p_view.z,1e-5));
+ let line=sphere_line(cloud.eye.xyz,cloud.eye.w,physical_dir);
  let ground=sphere_span(line,cloud.radii.y);
- if ground.x>0.0{range.y=min(range.y,ground.x);}
+ if ground.x>0.0{range.y=min(range.y,ground.x*ray_scale);}
  if range.y<=range.x{return clear;}
  // Tighten the integration interval to the intersected hierarchy.
  // This keeps depth bins concentrated on cloud material, not empty sky.
@@ -274,14 +290,14 @@ fn march_clouds(input:FullscreenVertexOutput)->Fragment{
  }
  if tight.y<=tight.x{return clear;}
  range=tight;
- let root=dna.root.xyz+cloud.wind_offset.xyz;
+ let root=dna.base.xyz+physical_vector(dna.root.xyz-dna.base.xyz)+cloud.wind_offset.xyz;
  let r=length(root);let zenith=dot(root/r,cloud.sun.xyz);
  let horizon=-sqrt(max((r-cloud.radii.x)*(r+cloud.radii.x),0.0))/r;
  let daylight=smoothstep(horizon-0.0047,horizon+0.0047,zenith);
  let sky=smoothstep(horizon-0.13,0.27,zenith);
- let ambient=cloud.sunlight.rgb*mix(vec3<f32>(0.002,0.004,0.008),vec3<f32>(0.014,0.021,0.035),sky);
+ let ambient=cloud.sunlight.rgb*mix(vec3<f32>(0.003,0.004,0.006),vec3<f32>(0.023,0.026,0.032),sky);
  let direct=cloud.sunlight.rgb*air_transmission(r,max(zenith,horizon))*daylight;
- let cosine=dot(dir,cloud.sun.xyz);
+ let cosine=dot(physical_dir,cloud.sun.xyz);
  let phase=vec2<f32>(0.47*hg(cosine,0.72)+0.29*hg(cosine,0.88)+0.18*hg(cosine,-0.42)+0.00478,0.34*hg(cosine,0.43));
  let step_size=(range.y-range.x)/f32(SLICES);
  var bins:array<vec4<f32>,24>;
@@ -309,10 +325,10 @@ fn march_clouds(input:FullscreenVertexOutput)->Fragment{
   if min(interval.y,range.y)<=max(interval.x,range.x){continue;}
   let pixels=group.w*focal/max(length(rel)-group.w,1.0);
   let detail=smoothstep(2.0,10.0,pixels);
-  if detail<1.0{add_lobe(FINE+g,1.0-detail,eye,dir,range,step_size,direct,ambient,phase,&segments,&bins);}
+  if detail<1.0{add_lobe(FINE+g,1.0-detail,eye,dir,range,step_size,ray_scale,direct,ambient,phase,&segments,&bins);}
   if detail>0.0{
    for(var j=0u;j<CHILDREN;j+=1u){
-    add_lobe(g*CHILDREN+j,detail,eye,dir,range,step_size,direct,ambient,phase,&segments,&bins);
+    add_lobe(g*CHILDREN+j,detail,eye,dir,range,step_size,ray_scale,direct,ambient,phase,&segments,&bins);
    }
   }
  }
@@ -328,7 +344,7 @@ fn march_clouds(input:FullscreenVertexOutput)->Fragment{
  }
  let alpha=1.0-trans;
  if alpha<0.001{return clear;}
- hit/=alpha;
- let color=aerial_perspective(line,dir,hit,radiance/alpha);
+ hit/=alpha*ray_scale;
+ let color=aerial_perspective(line,physical_dir,hit,radiance/alpha);
  return Fragment(vec4<f32>(color*alpha,alpha),vec2<f32>(hit*-p_view.z,depth));
 }

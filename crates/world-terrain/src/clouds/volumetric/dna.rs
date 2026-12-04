@@ -11,6 +11,13 @@ const SUPPORT:f32=1.0;
 const CORE2:f32=0.64*0.64;
 const CACHE_RADIUS:f32=0.80;
 const SUN_EPS:f32=0.99985; // ~1 degree
+const HORIZONTAL_SCALE:f32=2.0;
+const VERTICAL_SCALE:f32=1.4;
+const DENSITY_SCALE:f32=0.65;
+fn recipe_vector(v:Vec3,up:Vec3)->Vec3{
+ let vertical=up*v.dot(up);
+ (v-vertical)/HORIZONTAL_SCALE+vertical/VERTICAL_SCALE
+}
 #[derive(Clone,Copy,ShaderType)]
 pub(super) struct DnaUniform{
  root:Vec4,
@@ -81,15 +88,15 @@ impl DnaUniform{
   let tangent=(look-up*look.dot(up)).try_normalize().unwrap_or_else(||{
    let a=if up.y.abs()<0.9{Vec3::Y}else{Vec3::X};up.cross(a).normalize()
   });
-  // Lock the cloud to the initial planet location. Move ~5.5 km in the
-  // initial look direction so ground-level observers can see it in the sky.
-  let up=(up+tangent*(5500.0/RADIUS as f32)).normalize();
+  // Anchor the cloud 13.5 km along the surface, in the initial heading.
+  let angle=13500.0/RADIUS as f32;
+  let up=(up*angle.cos()+tangent*angle.sin()).normalize();
   let right=tangent.cross(up).normalize();
   let forward=up.cross(right).normalize();
   // A low, connected condensation base with progressively higher towers.
   // All child billows overlap their parent; the smallest sit on exposed
   // surfaces rather than filling the already opaque interior.
-  let origin=up*(RADIUS as f32+1800.0)-wind;
+  let origin=up*(RADIUS as f32+3000.0)-wind;
   d.base=origin.extend(0.0);
   d.up=up.extend(0.0);
   // Uneven convective cells, a deep saddle, a detached bank and two
@@ -153,6 +160,9 @@ impl DnaUniform{
   d
  }
  fn other_depth(&self,index:usize,p:Vec3,sun:Vec3)->f32{
+  let sun_recipe=recipe_vector(sun,self.up.truncate());
+  let speed=sun_recipe.length().max(1e-6);
+  let sun=sun_recipe/speed;
   let mut tau=0.0;
   // Reject groups before tracing the finer billows. Keep the CPU lighting
   // rebuild bounded when the sun moves; the camera never triggers a rebuild.
@@ -161,7 +171,7 @@ impl DnaUniform{
    let b=self.groups[g];let rel=b.truncate()-p;let mid=rel.dot(sun);
    if mid+b.w<=0.0||(rel-sun*mid).length_squared()>=b.w*b.w{continue;}
    for j in g*CHILDREN..(g+1)*CHILDREN{
-    if j!=index{tau+=optical(self.centers[j],self.properties[j].x,p,sun,0.0,f32::INFINITY);}
+    if j!=index{tau+=optical(self.centers[j],self.properties[j].x*DENSITY_SCALE/speed,p,sun,0.0,f32::INFINITY);}
    }
    if tau>=24.0{return 24.0;}
   }
@@ -230,6 +240,11 @@ mod tests{
   assert_eq!(kernel(1.1),0.0);
   for i in 0..100{assert!(kernel(i as f32/100.0)>=kernel((i+1) as f32/100.0));}
   assert!((optical(Vec4::new(0.0,0.0,0.0,1.0),1.0,Vec3::ZERO,Vec3::X,0.0,2.0)-compact_integral(0.0,0.0,1.0)).abs()<1e-6);
+ }
+ #[test]fn anisotropic_recipe_scales(){
+  let up=Vec3::Y;
+  assert!((recipe_vector(Vec3::X,up).length()-0.5).abs()<1e-6);
+  assert!((recipe_vector(Vec3::Y,up).length()-1.0/1.4).abs()<1e-6);
  }
  #[test]fn generated_groups_and_light_are_finite(){
   let mut d=DnaUniform::generate(Vec3::Y*(RADIUS as f32+10.0),Quat::IDENTITY,Vec3::ZERO);

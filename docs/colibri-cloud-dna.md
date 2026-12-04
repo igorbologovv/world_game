@@ -96,3 +96,15 @@ textures retained. Empty warped intervals skip integration. The lighting
 cache still approximates the undeformed skeleton. No changes to camera,
 ocean, vegetation, atmosphere or the old global cloud path. Compilation and
 visual validation pending; detached appearance varies by view.
+
+## V6: atmospheric scale
+Anchor at 13.5 km surface distance and a 3 km condensation altitude. Apply
+a true affine scale of 2x tangent to the planet and 1.4x radially to the
+entire V5 recipe, including detached lobes and turbulence. Transform camera
+and sunlight rays into recipe coordinates; correct integrated extinction
+for physical path length, retain physical scene depth and atmospheric
+perspective. Reduce peak extinction by 0.65 to compensate for the longer
+paths. Desaturate ambient illumination and soften internal shadow contrast.
+The lobe count, uniform size and 24 integration intervals stay unchanged.
+The CPU shadow cache remains approximate with respect to turbulent erosion.
+GPU and Rust validation pending. Only the experimental cloud path changes.
