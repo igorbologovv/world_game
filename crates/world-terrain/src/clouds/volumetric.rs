@@ -252,6 +252,7 @@ struct CloudPipelines {
     march_ids: [CachedRenderPipelineId; 2],
     dna: bool,
     cumulus: bool,
+    field: bool,
     temporal_id: CachedRenderPipelineId,
     upscale_ids: [CachedRenderPipelineId; 2],
     atmosphere_sampler: Sampler,
@@ -290,8 +291,10 @@ fn init_pipelines(
     let filtering = sampler(SamplerBindingType::Filtering);
     let image = || texture_2d(TextureSampleType::Float { filterable: false });
     let dna = std::env::var("IGOR_CLOUD_DNA").is_ok_and(|v| v == "1");
-    let cumulus = dna && !std::env::var("IGOR_CLOUD_PROFILE").is_ok_and(|v| v == "bank");
-    info!("Colibri cloud renderer: {}", if cumulus { "fair-weather cumulus DNA" } else if dna { "V6 analytic cloud bank" } else { "legacy volume march" });
+    let profile = std::env::var("IGOR_CLOUD_PROFILE").unwrap_or_default();
+    let cumulus = dna && profile != "bank";
+    let field = cumulus && profile != "humilis";
+    info!("Colibri cloud renderer: {}", if field { "160-cloud fractured humilis field" } else if cumulus { "eight-cloud humilis DNA" } else if dna { "V6 analytic cloud bank" } else { "legacy volume march" });
     let march = layout(
         "cloud density and atmosphere",
         &BindGroupLayoutEntries::sequential(
@@ -303,7 +306,7 @@ fn init_pipelines(
                 filtering,
                 texture_2d(sample),
                 filtering,
-                uniform_buffer::<dna::DnaUniform>(false),
+                if field { storage_buffer_read_only::<dna::field::FieldData>(false) } else { uniform_buffer::<dna::DnaUniform>(false) },
             ),
         ),
     );
@@ -356,7 +359,7 @@ fn init_pipelines(
     let march_ids = [0, 1].map(|msaa| {
         pipeline(
             "march_clouds",
-            if cumulus { "shaders/cloud_dna_cumulus.wesl" } else if dna { "shaders/cloud_dna.wesl" } else { "shaders/volumetric_clouds.wesl" },
+            if field { "shaders/cloud_dna_field.wesl" } else if cumulus { "shaders/cloud_dna_cumulus.wesl" } else if dna { "shaders/cloud_dna.wesl" } else { "shaders/volumetric_clouds.wesl" },
             msaa,
             &common[msaa],
             &march,
@@ -393,6 +396,7 @@ fn init_pipelines(
         march_ids,
         dna,
         cumulus,
+        field,
         temporal_id,
         upscale_ids,
         atmosphere_sampler: device.create_sampler(&SamplerDescriptor {
@@ -414,6 +418,7 @@ fn render_clouds(
     )>,
     mut history: Local<Option<History>>,
     mut dna_cache: Local<Option<dna::DnaCache>>,
+    mut field_cache: Local<Option<dna::field::FieldCache>>,
     mut ctx: RenderContext,
     gpu: Res<RenderDevice>,
     queue: Res<RenderQueue>,
@@ -449,11 +454,18 @@ fn render_clouds(
     }
     let history = history.as_mut().unwrap();
     history.update(camera, frame.0, &gpu, &queue);
-    let dna_cache = dna_cache.get_or_insert_with(|| dna::DnaCache::new(
-        pipelines.dna, pipelines.cumulus, camera.eye.as_vec3(), camera.rotation,
-        (WIND.as_dvec3()*camera.elapsed).as_vec3(),
-    ));
-    dna_cache.update(camera.sun, &gpu, &queue);
+    let wind = (WIND.as_dvec3()*camera.elapsed).as_vec3();
+    let dna_binding = if pipelines.field {
+        let field = field_cache.get_or_insert_with(|| dna::field::FieldCache::new(camera.eye.as_vec3(), camera.rotation, wind));
+        field.update(camera.sun, &gpu, &queue);
+        field.binding()
+    } else {
+        let dna = dna_cache.get_or_insert_with(|| dna::DnaCache::new(
+            pipelines.dna, pipelines.cumulus, camera.eye.as_vec3(), camera.rotation, wind,
+        ));
+        dna.update(camera.sun, &gpu, &queue);
+        dna.binding()
+    };
 
     let make_group = |layout: &BindGroupLayoutDescriptor, entries: &[BindGroupEntry]| {
         gpu.create_bind_group(
@@ -481,7 +493,7 @@ fn render_clouds(
             &weather.sampler,
             &atmosphere.transmittance_lut.default_view,
             &pipelines.atmosphere_sampler,
-            dna_cache.binding(),
+            dna_binding,
         )),
     );
     let current = &history.frames[history.write];

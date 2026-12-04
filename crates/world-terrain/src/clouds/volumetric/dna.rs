@@ -3,6 +3,8 @@
 use bevy::{prelude::*,render::{render_resource::{BindingResource,ShaderType,UniformBuffer},renderer::{RenderDevice,RenderQueue}}};
 use world_core::planet::RADIUS;
 
+pub(super) mod field;
+
 const GROUPS:usize=8;
 const CHILDREN:usize=28;
 const FINE:usize=GROUPS*CHILDREN;

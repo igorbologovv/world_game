@@ -149,3 +149,22 @@ and shader retain their spherical kernel and previous parameters. The
 condensation-floor attenuation and turbulence still approximate scattering.
 CPU tests added for directional optical thickness and metric inversion;
 Rust/Vulkan compilation and visual validation pending.
+
+## 160-cloud fractured humilis field
+Default DNA mode now generates 160 cloud groups (20 weather tiles of eight),
+with 28 fine oblate billows per group and a coarse ellipsoid, totaling 4480
+fine primitives. Deterministic jittered positions over roughly 60 x 50 km,
+variable moisture, growth stage, size, thickness, real gaps and dilute wisps.
+A storage buffer replaces the small uniform for this profile only
+(302128 bytes of vec4 coefficients and caches). Local coordinates reduce
+planet-scale cancellation. Tiles, group bounds, vertical slabs and individual
+lobes are culled; sorted intersected spans skip empty sky. The bounded
+24-span scratch list falls back to a conservative union on overflow.
+Shared three-dimensional noise has true zero-density channels, stronger
+warping, and stage-dependent erosion. Light cache is per cloud and omits
+inter-cloud shadows; it refreshes only on solar direction changes.
+The field is fixed at startup, not planet-wide streaming. No claim of
+speed or visual quality until local Vulkan testing.
+`IGOR_CLOUD_DNA=1 IGOR_CLOUD_PROFILE=humilis ./run.sh` preserves the old eight
+clouds, and `IGOR_CLOUD_DNA=1 IGOR_CLOUD_PROFILE=bank ./run.sh` preserves V6.
+Legacy clouds are unchanged. Rust compilation and shader validation pending.
