@@ -211,11 +211,11 @@ fn cloud_span(g:u32,eye:vec3<f32>,dir:vec3<f32>,range:vec2<f32>)->vec2<f32>{
  let span=ball_span(b.xyz-eye,b.w+WARP_BOUND,dir);
  var a=max(range.x,span.x);var z=min(range.y,span.y);
  if z<=a{return vec2<f32>(0.0);}
- let meta=group_meta(g);let h=dot(eye,dna.up.xyz);let dy=dot(dir,dna.up.xyz);
+ let cloud_limits=group_meta(g);let h=dot(eye,dna.up.xyz);let dy=dot(dir,dna.up.xyz);
  if abs(dy)<1e-6{
-  if h<meta.x||h>meta.y{return vec2<f32>(0.0);}
+  if h<cloud_limits.x||h>cloud_limits.y{return vec2<f32>(0.0);}
  }else{
-  let p=(meta.x-h)/dy;let q=(meta.y-h)/dy;
+  let p=(cloud_limits.x-h)/dy;let q=(cloud_limits.y-h)/dy;
   a=max(a,min(p,q));z=min(z,max(p,q));
  }
  if z<=a{return vec2<f32>(0.0);}
