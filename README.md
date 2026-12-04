@@ -5,13 +5,11 @@ The runtime adds meter-scale terrain relief to the continental heightmaps and
 reprojects the shipped 100 km river and lake meshes to the current radius.
 
 ```sh
-cargo run --locked -p world-client
+./run.sh
 cargo test --workspace
 ```
 
-The client starts in first person at Palm Coast, facing a sunlit coconut palm
-grove. The **Coconut palm** label points to the closest palm at the spawn.
-Press **V** to open the map. To start at the original river region, run `cargo run --locked -p world-client -- --spawn starter-river`.
+The canonical planetary launch is `./run.sh`. It restores the saved explorer location (save with F9 first), prepares missing or stale Plant DNA assets and enables the current ocean, forest and vegetation profile. All launch settings live in that script. Use `./run.sh --spawn palm-coast` for the coastal demo or `./run.sh --spawn starter-river` for the river region. Press **V** to open the map. Use `./run.sh --rebuild-dna --prepare-only` to refresh DNA without starting the client.
 
 Scroll out in the map view and right-drag to rotate the globe. Hold **Ctrl**
 and **left-click** a visible location to teleport the explorer there. The map
@@ -19,8 +17,9 @@ zooms in at the destination. Dry ground lands the explorer, and ocean or river
 targets put the explorer in flight above the surface. A plain click starts
 normal travel.
 
-Use `cargo run` to launch Linux development builds with their shared Bevy
-library. Give each worktree its own `CARGO_TARGET_DIR` if you set it manually.
+The launcher uses `cargo run` internally to resolve the shared Bevy library
+and uses this checkout's own `target` directory. Logs are written to
+`/tmp/colibri-plant-dna.log`.
 The client uses assets packaged beside the executable or assets from the
 checkout that built it. Set `BEVY_ASSET_ROOT` to override the asset source.
 
