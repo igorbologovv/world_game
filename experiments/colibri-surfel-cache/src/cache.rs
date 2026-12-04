@@ -4,7 +4,8 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Vec2, Vec3};
 
 pub const ANCHORS: u32 = 1024;
-pub const LAYERS: [u32; 3] = [1, 4, 16];
+// The last four layers are reserved for leaf refinement (21 samples per leaf per layer).
+pub const LAYERS: [u32; 3] = [1, 4, 20];
 pub const PAGE_SAMPLES: u32 = ANCHORS * LAYERS[2];
 pub const RECORD_BYTES: u64 = 16;
 pub const PAGE_BYTES: u64 = PAGE_SAMPLES as u64 * RECORD_BYTES;
@@ -123,7 +124,7 @@ pub fn demand(camera: Camera, size: i32, width: u32, height: u32, predict: bool)
             } else if pixels <= 4.0 {
                 (1.0 + (pixels - 1.25) * 3.0 / 2.75).clamp(1.0, 4.0)
             } else {
-                (4.0 + (pixels - 4.0) * 12.0 / 6.5).clamp(4.0, 16.0)
+                (4.0 + (pixels - 4.0) * 16.0 / 6.5).clamp(4.0, LAYERS[2] as f32)
             };
             let lod = if layers > 4.0 {
                 2
@@ -521,7 +522,7 @@ mod tests {
         );
         let upgrade = cache.plan(&[d(2, 2)], 33, 32, 8, PAGE_SAMPLES);
         assert_eq!(upgrade.builds[0].job.first_layer, 1);
-        assert_eq!(upgrade.builds[0].job.end_layer, 16);
+        assert_eq!(upgrade.builds[0].job.end_layer, LAYERS[2]);
     }
 
     #[test]

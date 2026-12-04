@@ -11,6 +11,8 @@ struct Recipes {
     orientation: array<vec4<f32>, 64>,
     shoots: array<vec4<f32>, 12>,
     pigment: array<vec4<f32>, 16>,
+    leaf_rows: array<array<array<vec4<f32>, 2>, 13>, 10>,
+    leaf_stems: array<array<vec4<f32>, 3>, 10>,
 }
 struct Record { position: u32, vertical: u32, normal_material: u32, color: u32 }
 @group(0) @binding(0) var<uniform> g: Globals;
