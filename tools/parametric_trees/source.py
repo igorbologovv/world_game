@@ -24,13 +24,14 @@ class Primitive:
     faces: np.ndarray
     uv: np.ndarray | None
     bytes: int
+    colors: np.ndarray | None = None
 
     @property
     def material(self):
         return self.reference["material_id"]
 
 
-def load_glb(path, requested):
+def load_glb(path, requested, *, allow_no_wood=False):
     content = path.read_bytes()
     magic, version, size, json_size, kind = struct.unpack_from("<4s4I", content)
     if (magic, version, size, kind) != (b"glTF", 2, len(content), 0x4E4F534A):
@@ -107,6 +108,7 @@ def load_glb(path, requested):
                 yield Primitive(
                     reference, points, faces, attrs.get(f"TEXCOORD_{texcoord}", (None, 0))[0],
                     size + sum(attribute[1] for attribute in attrs.values()),
+                    attrs.get("COLOR_0", (None, 0))[0],
                 )
         for child in node.get("children", []):
             yield from visit(child, world)
@@ -117,7 +119,7 @@ def load_glb(path, requested):
     ]
     wood = [item for item in primitives if item.material in wood_ids]
     foliage = [item for item in primitives if item.material not in wood_ids]
-    if not wood:
+    if not wood and not allow_no_wood:
         raise ValueError("no wood materials matched; specify --wood-material NAME or GLTF_MATERIAL_ID")
     return document, wood, foliage
 
