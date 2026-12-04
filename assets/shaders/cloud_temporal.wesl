@@ -10,6 +10,10 @@ import super::cloud_view::{cloud, view_ray, orbital_cloud_weight};
 fn resolve_clouds(input: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     let pixel = vec2<i32>(input.position.xy);
     let color = textureLoad(current_radiance, pixel, 0);
+    @if(CLOUD_DIAGNOSTICS)
+    if cloud.frame.z != 0u { return color; }
+    @if(CLOUD_DIAGNOSTICS && !CLOUD_INTEGRATION_V2)
+    if (cloud.frame.w & 16u) != 0u { return color; }
     let sample = textureLoad(current_distances, pixel, 0).xy;
     let orbital = orbital_cloud_weight();
     if orbital >= 1.0 || cloud.frame.y == 0u || sample.x <= 0.0 {
@@ -31,7 +35,10 @@ fn resolve_clouds(input: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     let old_pixel = uv * vec2<f32>(size) - 0.5;
     let corner = vec2<i32>(floor(old_pixel));
     let fraction = fract(old_pixel);
+    @if(!CLOUD_INTEGRATION_V2)
     let hit_tolerance = clamp(115.0 + clip.w * 0.0062, 115.0, 9000.0);
+    @if(CLOUD_INTEGRATION_V2)
+    let hit_tolerance = clamp(68.0 + clip.w * 0.0048, 68.0, 3200.0);
     var reprojected = vec4<f32>(0.0);
     var total = 0.0;
     for (var y = 0; y <= 1; y += 1) {
@@ -67,7 +74,13 @@ fn resolve_clouds(input: FullscreenVertexOutput) -> @location(0) vec4<f32> {
         high = max(high, neighbor);
     }
     let previous = clamp(reprojected / total, low, high);
+    @if(!CLOUD_INTEGRATION_V2)
     let alpha_change = 1.0 - smoothstep(0.10, 0.48, abs(previous.a - color.a));
+    @if(!CLOUD_INTEGRATION_V2)
     let history_weight = mix(0.79, 0.93, smoothstep(600.0, 16000.0, clip.w));
+    @if(CLOUD_INTEGRATION_V2)
+    let alpha_change = 1.0 - smoothstep(0.045, 0.32, abs(previous.a - color.a));
+    @if(CLOUD_INTEGRATION_V2)
+    let history_weight = mix(0.57, 0.80, smoothstep(600.0, 19000.0, clip.w));
     return mix(color, previous, history_weight * alpha_change * saturate(total * 1.4) * (1.0 - orbital));
 }

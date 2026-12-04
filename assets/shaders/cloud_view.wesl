@@ -13,6 +13,7 @@ struct CloudView {
     // Inner and outer radii of the liquid and ice decks.
     layers: vec4<f32>,
     viewport: vec4<u32>,
+    // Frame number, history validity, diagnostic view, probe flags or reference budgets.
     frame: vec4<u32>,
 }
 

@@ -25,10 +25,20 @@ fn upscale_clouds(input: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     let corner = vec2<i32>(floor(subpixel));
     let f = fract(subpixel);
     let orbital = orbital_cloud_weight();
+    @if(CLOUD_DIAGNOSTICS)
+    if cloud.frame.z == 6u {
+        let pixel = min(vec2<i32>(input.uv * vec2<f32>(size)), size - 1);
+        return textureLoad(cloud_radiance, pixel, 0);
+    }
     // At orbit the half-resolution cloud image already has analytic shell
     // occlusion. Reapplying discontinuous scene-depth gates here creates
     // scanline/rectangular dropouts and hard alpha edges.
-    if orbital >= 1.0 {
+    var continuous_only = orbital >= 1.0;
+    @if(CLOUD_DIAGNOSTICS && !CLOUD_REFERENCE)
+    continuous_only = continuous_only || (cloud.frame.w & 32u) != 0u;
+    @if(CLOUD_DIAGNOSTICS)
+    continuous_only = continuous_only || (cloud.frame.z != 0u && cloud.frame.z != 5u);
+    if continuous_only {
         let p00 = clamp(corner, vec2<i32>(0), size - 1);
         let p10 = clamp(corner + vec2<i32>(1, 0), vec2<i32>(0), size - 1);
         let p01 = clamp(corner + vec2<i32>(0, 1), vec2<i32>(0), size - 1);
@@ -72,11 +82,26 @@ fn upscale_clouds(input: FullscreenVertexOutput) -> @location(0) vec4<f32> {
             let separation = abs(scene - distances.y);
             let near_depth = min(scene, distances.y);
             let same_surface = 1.0 - smoothstep(12.0 + near_depth * 0.012, 94.0 + near_depth * 0.06, separation);
+            @if(!CLOUD_INTEGRATION_V2)
             let visible = distances.x <= scene;
+            @if(!CLOUD_INTEGRATION_V2)
             let consistent = same_surface > 0.0 || min(near_depth, distances.x) == distances.x;
+            @if(!CLOUD_INTEGRATION_V2)
             let weight = bilinear * select(0.0, mix(0.30, 1.0, same_surface), visible && consistent);
+
+            // Clouds well in front of both scene samples can be filtered
+            // across a terrain edge. A cloud behind the full-resolution
+            // foreground can only contribute a clear tap.
+            @if(CLOUD_INTEGRATION_V2)
+            let foreground = select(0.0, smoothstep(0.0,
+                clamp(cloud_texel * distances.x, 6.0, 450.0), near_depth - distances.x), distances.x > 0.0);
+            @if(CLOUD_INTEGRATION_V2)
+            let weight = bilinear * max(same_surface, foreground);
             let tap = textureLoad(cloud_radiance, p, 0);
+            @if(!CLOUD_INTEGRATION_V2)
             color += tap * weight;
+            @if(CLOUD_INTEGRATION_V2)
+            color += select(tap, vec4<f32>(0.0), distances.x > scene) * weight;
             continuous += tap * bilinear;
             total += weight;
         }

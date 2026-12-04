@@ -2,6 +2,8 @@
 
 `IGOR_CLOUD_TYPE=cumulus ./run.sh --spawn palm-coast` selects the deterministic liquid cumulus field. It renders a single cloud family through the existing volumetric march, light integration, temporal resolve, and depth-aware HDR composition. Bevy's optical atmosphere and the Colibri planetary weather simulation continue to run. The same simulation still transports and evolves the ice phase. This mode renders the liquid phase so the lower cloud silhouettes can be inspected on their own.
 
+The cumulus field now defaults to the V2 renderer. Use `IGOR_CLOUD_RENDERER=v1` to reproduce the original rendering timings below. [Cloud Rendering V2](colibri-cloud-rendering-v2.md)
+
 Unset `IGOR_CLOUD_TYPE` to return to the original Atmospheric Field density. The explicit `IGOR_CLOUD_SOURCE=procedural` and `IGOR_CLOUD_DNA=1` selectors retain their precedence and behavior. F6 cycles volumetric clouds, legacy clouds, and clear sky.
 
 ## Density field
@@ -52,11 +54,11 @@ All parameters are read at startup. The octave lists take five comma-separated v
 cargo check --locked --offline --workspace --all-targets
 cargo test --release --locked --offline --workspace
 
-WGPU_BACKEND=vulkan IGOR_CLOUD_TYPE=cumulus CLOUD_CAPTURE_SIZE=768x432 \
+WGPU_BACKEND=vulkan IGOR_CLOUD_TYPE=cumulus IGOR_CLOUD_RENDERER=v1 CLOUD_CAPTURE_SIZE=768x432 \
   CLOUD_CAPTURE_DIR=target/cumulus-v1 \
   cargo test --release --locked --offline -p world-client cloud_altitude_sweep -- --ignored --nocapture
 
-WGPU_BACKEND=vulkan IGOR_CLOUD_TYPE=cumulus CLOUD_CAPTURE_SIZE=768x432 \
+WGPU_BACKEND=vulkan IGOR_CLOUD_TYPE=cumulus IGOR_CLOUD_RENDERER=v1 CLOUD_CAPTURE_SIZE=768x432 \
   CLOUD_CASE=sunset CLOUD_CAPTURE_DIR=target/cumulus-v1-sunset \
   cargo test --release --locked --offline -p world-client cloud_altitude_sweep -- --ignored --nocapture
 ```

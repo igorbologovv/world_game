@@ -2,6 +2,9 @@
 
 mod dna;
 mod morphology;
+mod quality;
+
+use quality::{Integration, Quality};
 
 use bevy::{
     camera::Exposure,
@@ -163,14 +166,20 @@ struct Pose {
 }
 
 impl History {
-    fn new(device: &RenderDevice, entity: Entity, viewport: UVec4, target: TextureId) -> Self {
+    fn new(
+        device: &RenderDevice,
+        entity: Entity,
+        viewport: UVec4,
+        target: TextureId,
+        divisor: u32,
+    ) -> Self {
         let make_texture = |label, format| {
             device
                 .create_texture(&TextureDescriptor {
                     label: Some(label),
                     size: Extent3d {
-                        width: viewport.z.div_ceil(2),
-                        height: viewport.w.div_ceil(2),
+                        width: viewport.z.div_ceil(divisor),
+                        height: viewport.w.div_ceil(divisor),
                         depth_or_array_layers: 1,
                     },
                     mip_level_count: 1,
@@ -221,6 +230,7 @@ impl History {
         frame: u32,
         field_blend: Option<f32>,
         marching: bool,
+        quality: Quality,
         device: &RenderDevice,
         queue: &RenderQueue,
     ) {
@@ -271,7 +281,12 @@ impl History {
                 TOP,
             ) + Vec4::splat(RADIUS as f32),
             viewport: self.viewport,
-            frame: UVec4::new(frame, u32::from(previous.is_some()), 0, 0),
+            frame: UVec4::new(
+                frame,
+                u32::from(previous.is_some()),
+                quality.debug,
+                quality.settings,
+            ),
         });
         self.uniform.write_buffer(device, queue);
         self.last_composite = Some(frame);
@@ -304,6 +319,7 @@ struct CloudPipelines {
     upscale_ids: [CachedRenderPipelineId; 2],
     atmosphere_sampler: Sampler,
     cumulus: Option<UniformBuffer<morphology::CumulusParameters>>,
+    quality: Quality,
 }
 
 fn init_pipelines(
@@ -340,15 +356,26 @@ fn init_pipelines(
     let filtering = sampler(SamplerBindingType::Filtering);
     let image = || texture_2d(TextureSampleType::Float { filterable: false });
     let source = CloudSource::selected();
+    let quality = Quality::from_env(source);
     let (path, label) = match source {
         CloudSource::Atmosphere => (
             "shaders/volumetric_clouds.wesl",
             "Colibri Atmospheric Field V1",
         ),
-        CloudSource::Cumulus => (
-            "shaders/volumetric_clouds.wesl",
-            "Colibri Cumulus humilis V1",
-        ),
+        CloudSource::Cumulus => match quality.integration {
+            Integration::V1 => (
+                "shaders/volumetric_clouds.wesl",
+                "Colibri Cumulus humilis V1",
+            ),
+            Integration::V2 => (
+                "shaders/cloud_integration.wesl",
+                "Colibri Cloud Rendering V2",
+            ),
+            Integration::Reference => (
+                "shaders/cloud_integration.wesl",
+                "Colibri Cloud Rendering V2 reference",
+            ),
+        },
         CloudSource::Procedural => ("shaders/volumetric_clouds.wesl", "procedural volume march"),
         CloudSource::DnaBank => ("shaders/cloud_dna.wesl", "V6 analytic cloud bank"),
         CloudSource::DnaHumilis => ("shaders/cloud_dna_cumulus.wesl", "eight-cloud humilis DNA"),
@@ -432,6 +459,11 @@ fn init_pipelines(
                         .then(|| "COLIBRI_ATMOSPHERE".into()),
                     (entry == "march_clouds" && source == CloudSource::Cumulus)
                         .then(|| "COLIBRI_CUMULUS".into()),
+                    (quality.integration != Integration::V1).then(|| "CLOUD_INTEGRATION_V2".into()),
+                    (quality.integration == Integration::Reference)
+                        .then(|| "CLOUD_REFERENCE".into()),
+                    quality.diagnostics().then(|| "CLOUD_DIAGNOSTICS".into()),
+                    (quality.divisor == 1).then(|| "CLOUD_FULL_RESOLUTION".into()),
                 ]
                 .into_iter()
                 .flatten()
@@ -505,6 +537,7 @@ fn init_pipelines(
             uniform.write_buffer(&device, &queue);
             uniform
         }),
+        quality,
     });
 }
 
@@ -560,7 +593,13 @@ fn render_clouds(
     if history.as_ref().is_none_or(|history| {
         (history.entity, history.viewport, history.target) != (entity, viewport, target_id)
     }) {
-        *history = Some(History::new(&gpu, entity, viewport, target_id));
+        *history = Some(History::new(
+            &gpu,
+            entity,
+            viewport,
+            target_id,
+            pipelines.quality.divisor,
+        ));
     }
     let history = history.as_mut().unwrap();
     let atmospheric_views = if let Some(pipelines) = &pipelines.atmospheric {
@@ -590,6 +629,7 @@ fn render_clouds(
         frame.0,
         atmospheric_views.as_ref().map(|(_, alpha)| *alpha),
         marching,
+        pipelines.quality,
         &gpu,
         &queue,
     );

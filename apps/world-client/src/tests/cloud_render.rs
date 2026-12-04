@@ -11,6 +11,7 @@ use bevy::{
     camera::RenderTarget,
     diagnostic::DiagnosticsStore,
     math::DVec3,
+    post_process::bloom::Bloom,
     render::{
         diagnostic::RenderDiagnosticsPlugin,
         pipelined_rendering::PipelinedRenderingPlugin,
@@ -18,6 +19,7 @@ use bevy::{
             CachedPipelineState, PipelineCache, PipelineDescriptor, PollType, TextureFormat,
         },
         renderer::RenderDevice,
+        view::{DebandDither, Tonemapping},
         view::screenshot::{save_to_disk, Screenshot},
         RenderApp,
     },
@@ -78,6 +80,7 @@ fn cloud_altitude_sweep() {
             None,
         ));
     let camera_target = target.clone();
+    let sample_counts = std::env::var("IGOR_CLOUD_DEBUG").as_deref() == Ok("samples");
     app.add_systems(
         PostStartup,
         move |mut commands: Commands,
@@ -87,6 +90,12 @@ fn cloud_altitude_sweep() {
                 RenderTarget::Image(camera_target.clone().into()),
                 bevy::ui::IsDefaultUiCamera,
             ));
+            if sample_counts {
+                commands
+                    .entity(cameras.single().unwrap())
+                    .insert((Tonemapping::None, DebandDither::Disabled))
+                    .remove::<Bloom>();
+            }
             for mut root in &mut hud {
                 root.display = Display::None;
             }
@@ -105,6 +114,12 @@ fn cloud_altitude_sweep() {
     }
     // The shoreline is about 9.2 km from the Palm Coast spawn toward its look target.
     let shore_distance = 9_190.0;
+    let volumetric_only = std::env::var("CLOUD_VOLUMETRIC_ONLY").as_deref() == Ok("1");
+    let modes: &[_] = if volumetric_only {
+        &["volumetric"]
+    } else {
+        &["volumetric", "legacy", "clear"]
+    };
     for (name, distance, altitude, tilt) in [
         ("01-orbit", 0.0, 11_000_000.0, -1.0),
         ("02-high-altitude", 0.0, 34_000.0, -0.55),
@@ -115,8 +130,13 @@ fn cloud_altitude_sweep() {
         ("09-backlit", shore_distance, 80.0, 0.0),
         ("09b-silver-lining", shore_distance, 80.0, 0.0),
         ("10-cloud-core", 16_000.0, 2_100.0, -0.08),
+        ("13-grazing", 3_900.0, 3_850.0, -0.044),
+        ("14-cloud-flight", 23_000.0, 2_640.0, -0.03),
     ] {
-        if case.as_ref().is_some_and(|case| !name.contains(case)) {
+        if case
+            .as_ref()
+            .is_some_and(|case| !case.split(',').any(|part| name.contains(part)))
+        {
             continue;
         }
         set_camera(app.world_mut(), distance, altitude, tilt);
@@ -128,8 +148,8 @@ fn cloud_altitude_sweep() {
         for _ in 0..65 {
             render_frame(&mut app);
         }
-        assert_cloud_pipelines(&app, true);
-        for mode in ["volumetric", "legacy", "clear"] {
+        wait_for_cloud_pipelines(&mut app);
+        for &mode in modes {
             let mut times = std::collections::BTreeMap::new();
             for _ in 0..10 {
                 render_frame(&mut app);
@@ -194,11 +214,21 @@ fn cloud_altitude_sweep() {
                 println!("{name} {mode} {path} {:.3} ms", samples[samples.len() / 2]);
             }
             capture(&mut app, &target, output.join(format!("{name}-{mode}.png")));
-            toggle_renderer(&mut app);
+            if !volumetric_only {
+                toggle_renderer(&mut app);
+            }
         }
     }
 
-    if case.is_none() {
+    let moving_only = case.as_deref() == Some("moving");
+    if moving_only {
+        set_camera(app.world_mut(), 0.0, 9_000.0, -0.16);
+        for _ in 0..65 {
+            render_frame(&mut app);
+        }
+        wait_for_cloud_pipelines(&mut app);
+    }
+    if case.is_none() || moving_only {
         // Move through the floating-origin grid at flight altitude and capture
         // the first frame after a discontinuous move into the cloud layer.
         app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(
@@ -220,7 +250,7 @@ fn cloud_altitude_sweep() {
         capture(&mut app, &target, output.join("08-camera-cut.png"));
     }
 
-    if case.as_deref().is_none_or(|name| name == "passage") {
+    if case.as_deref().is_none_or(|name| matches!(name, "moving" | "passage")) {
         app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(
             1.0 / 60.0,
         )));
@@ -243,6 +273,12 @@ fn cloud_altitude_sweep() {
         }
         if atmospheric_field_enabled() {
             let diagnostics = app.world().resource::<DiagnosticsStore>();
+            for diagnostic in diagnostics.iter() {
+                let path = diagnostic.path().as_str();
+                if path.ends_with("/cloud_ray_march/elapsed_gpu") {
+                    println!("cloud passage {path} {:.3} ms mean", diagnostic.average().unwrap());
+                }
+            }
             for (name, unit) in [
                 ("atmosphere/global_cpu_ms", "ms"),
                 ("atmosphere/regional_cpu_ms", "ms"),
@@ -307,7 +343,13 @@ fn capture_sunset(app: &mut App, target: &Handle<Image>, output: &Path) {
     for _ in 0..65 {
         render_frame(app);
     }
-    assert_cloud_pipelines(app, true);
+    wait_for_cloud_pipelines(app);
+    for diagnostic in app.world().resource::<DiagnosticsStore>().iter() {
+        let path = diagnostic.path().as_str();
+        if path.ends_with("/cloud_ray_march/elapsed_gpu") {
+            println!("sunset {path} {:.3} ms mean", diagnostic.average().unwrap());
+        }
+    }
     capture(app, target, output.join("12-sunset-volumetric.png"));
     toggle_renderer(app);
     toggle_renderer(app);
@@ -424,6 +466,22 @@ fn capture_celestial_cycle(app: &mut App, target: &Handle<Image>, output: &Path)
 fn atmospheric_field_enabled() -> bool {
     std::env::var("IGOR_CLOUD_DNA").as_deref() != Ok("1")
         && std::env::var("IGOR_CLOUD_SOURCE").as_deref() != Ok("procedural")
+}
+
+fn wait_for_cloud_pipelines(app: &mut App) {
+    for _ in 0..300 {
+        let cache = app.sub_app(RenderApp).world().resource::<PipelineCache>();
+        let pending = cache.pipelines().any(|pipeline| {
+            matches!(&pipeline.descriptor, PipelineDescriptor::RenderPipelineDescriptor(d)
+                if d.label.as_deref() == Some("march_clouds"))
+                && matches!(pipeline.state, CachedPipelineState::Queued | CachedPipelineState::Creating(_))
+        });
+        if !pending {
+            break;
+        }
+        render_frame(app);
+    }
+    assert_cloud_pipelines(app, true);
 }
 
 fn assert_cloud_pipelines(app: &App, experimental: bool) {
