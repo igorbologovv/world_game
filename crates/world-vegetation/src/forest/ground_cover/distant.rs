@@ -222,9 +222,9 @@ fn stream(
     if pending == MAX_JOBS {
         return;
     }
-    let catalogue = state
-        .catalogue
-        .get_or_insert_with(|| Arc::new(Templates::new()));
+    let catalogue = if library.background().is_some(){None}else{
+        Some(Arc::clone(state.catalogue.get_or_insert_with(|| Arc::new(Templates::new()))))
+    };
     for &key in &state.order {
         if pending == MAX_JOBS {
             break;
@@ -233,10 +233,10 @@ fn stream(
             pending += 1;
             let heights = heights.clone();
             let library = Arc::clone(library);
-            let catalogue = Arc::clone(catalogue);
+            let catalogue = catalogue.clone();
             TileState::Pending(
                 AsyncComputeTaskPool::get()
-                    .spawn(async move { build_tile(key, &heights, &library, &catalogue) }),
+                    .spawn(async move { build_tile(key, &heights, &library, catalogue.as_deref()) }),
             )
         });
     }
@@ -324,7 +324,7 @@ fn build_tile(
     key: TileKey,
     heights: &SurfaceHeights,
     library: &Library,
-    templates: &Templates,
+    templates: Option<&Templates>,
 ) -> Option<PlantPatch> {
     let up = key.center();
     let origin = up * (RADIUS + heights.sample_base(up)?);
@@ -367,10 +367,14 @@ fn build_tile(
             patch_rotation.inverse(),
             &sites,
             |plant, kind, wet, rng| {
-                if let Some(source) = templates.get(kind, rng) {
+                let analytic=library.background();
+                let source=if let Some(catalogue)=analytic{
+                    (kind!=BackgroundKind::Gravel).then(||&catalogue.get(kind,wet,rng).preview)
+                }else{templates.and_then(|t|t.get(kind,rng))};
+                if let Some(source) = source {
                     let root = patch_offset + patch_to_tile * plant.root;
                     let local = patch_to_tile * Quat::from_rotation_y(-plant.phase);
-                    let tint = if matches!(kind, BackgroundKind::Grass | BackgroundKind::Reed) {
+                    let tint = if analytic.is_none() && matches!(kind, BackgroundKind::Grass | BackgroundKind::Reed) {
                         let dry = Vec3::new(0.18, 0.22, 0.043);
                         let green = Vec3::new(0.068, 0.23, 0.046);
                         dry.lerp(green, wet.clamp(0.0, 1.0)) / dry.lerp(green, 0.55)

@@ -51,6 +51,68 @@ fn parse(data:&[u8])->Result<PlantGeometry>{
  if previous!=16777216{return Err("incomplete Plant DNA rank domain".into());}
  Ok(PlantGeometry{points:Vec::new(),min:lo,extent,area,dna:Some(Dna{surfaces,count,gpu:OnceLock::new()})})
 }
+// Direct authoring of analytic sections. No vertices or connectivity are
+// constructed: a blade is a ruled surface with a piecewise-linear width profile.
+#[derive(Default)]
+pub struct RecipeBuilder{surfaces:Vec<(Surface,f64)>}
+impl RecipeBuilder{
+ pub fn blade_span(&mut self,a:[[f32;3];3],b:[[f32;3];3],ca:[[f32;3];3],cb:[[f32;3];3]){
+  let end=|p:[[f32;3];3],c:[[f32;3];3]|{
+   let center=Vec3::from_array(p[0]);
+   End{center:center.extend(0.0).to_array(),u:Vec3::from_array(p[1]).extend(0.0).to_array(),
+       v:Vec3::from_array(p[2]).extend(0.0).to_array(),
+       colors:std::array::from_fn(|i|Vec3::from_array(c[i.min(2)]).extend(1.0).to_array())}
+  };
+  self.push(Surface{a:end(a,ca),b:end(b,cb),grid:[0;4],flags:[2,0,0,0]});
+ }
+ // A horizontal circular section (with optional elliptical axes) for stones,
+ // seed heads, berries and other closed profiles. End radius can be zero.
+ pub fn tube_span(&mut self,a:[f32;3],b:[f32;3],ra:f32,rb:f32,aspect:f32,c:[f32;3]){
+  let end=|p:[f32;3],r:f32|End{center:Vec3::from_array(p).extend(r).to_array(),
+   u:[1.0,0.0,0.0,0.0],v:[0.0,0.0,aspect,0.0],
+   colors:[Vec3::from_array(c).extend(1.0).to_array();4]};
+  self.push(Surface{a:end(a,ra),b:end(b,rb),grid:[0;4],flags:[0,0,0,0]});
+ }
+ fn push(&mut self,s:Surface){
+  // Surface area quadrature is over the analytic map, not source triangles.
+  let mut area=0.0f64;
+  let m=if s.flags[0]==2{4}else{12};
+  for i in 0..4{
+   for j in 0..m{
+    let t=(i as f32+0.5)/4.0;let q=(j as f32+0.5)/m as f32;
+    let da=position(s,t+0.001,q)-position(s,t-0.001,q);
+    let db=position(s,t,q+0.001)-position(s,t,q-0.001);
+    area+=f64::from(da.cross(db).length())/0.000004/(4*m) as f64;
+   }
+  }
+  if area.is_finite()&&area>1e-10{self.surfaces.push((s,area));}
+ }
+ pub fn finish(self,spacing:f32,max_points:usize)->Option<PlantGeometry>{
+  if self.surfaces.is_empty()||self.surfaces.len()>MAX_SURFACES||max_points==0{return None;}
+  let area:f64=self.surfaces.iter().map(|(_,a)|*a).sum();
+  let count=((area/f64::from(spacing.max(0.0005)).powi(2)).ceil() as usize).max(128).min(max_points).min(262144);
+  let mut lo=Vec3::splat(f32::INFINITY);let mut hi=Vec3::splat(f32::NEG_INFINITY);
+  let mut sum=0.0;let mut previous=0u32;
+  let total=self.surfaces.len();
+  let surfaces=self.surfaces.into_iter().enumerate().map(|(i,(mut s,w))|{
+   for e in [s.a,s.b]{
+    let c=xyz(e.center);
+    if s.flags[0]==2{
+     for p in [c,c+xyz(e.u),c+xyz(e.v)]{lo=lo.min(p);hi=hi.max(p);}
+    }else{
+     let r=(xyz(e.u).abs()+xyz(e.v).abs())*e.center[3];
+     lo=lo.min(c-r);hi=hi.max(c+r);
+    }
+   }
+   sum+=w;
+   let end=((sum/area*16777216.0).round() as u32)
+    .clamp(previous+1,16777216-(total-i-1) as u32);
+   s.grid[0]=end;previous=end;s
+  }).collect();
+  Some(PlantGeometry{points:Vec::new(),min:lo,extent:(hi-lo).max(Vec3::splat(1e-6)),area:area as f32,
+   dna:Some(Dna{surfaces,count,gpu:OnceLock::new()})})
+ }
+}
 // The distant cluster builder only needs a tiny CPU prefix, not a source mesh.
 // Evaluate the same deterministic surface/rank functions as plant_dna.wgsl.
 fn xyz(v:[f32;4])->Vec3{Vec3::new(v[0],v[1],v[2])}
@@ -151,4 +213,16 @@ mod tests{
  use super::*;
  #[test]fn layout(){assert_eq!(std::mem::size_of::<End>(),112);assert_eq!(std::mem::size_of::<Surface>(),256);assert_eq!(std::mem::size_of::<Job>(),48);}
  #[test]fn malformed(){assert!(parse(b"PDN1").is_err());assert!(parse(&[0;40]).is_err());}
+ #[test]fn direct_recipe_has_bounded_prefix(){
+  let mut b=RecipeBuilder::default();
+  b.blade_span([[0.0,0.0,0.0],[-0.1,0.0,0.0],[0.1,0.0,0.0]],
+   [[0.0,1.0,0.0],[0.0;3],[0.0;3]],[[0.1,0.3,0.05];3],[[0.2,0.4,0.1];3]);
+  b.tube_span([0.0,0.0,0.0],[0.0,0.2,0.0],0.1,0.0,0.8,[0.2;3]);
+  let g=b.finish(0.004,32768).unwrap();assert!(g.points.is_empty());assert!(g.point_count()<=32768);
+  let d=g.dna.as_ref().unwrap();assert_eq!(d.surfaces.last().unwrap().grid[0],16777216);
+  assert!(d.surfaces.windows(2).all(|w|w[0].grid[0]<w[1].grid[0]));
+  assert_eq!(preview(&g,32).points.len(),32);
+  for i in 0..4096{let (p,n,c)=sample(d,i);assert!(p.is_finite()&&n.is_finite()&&c.is_finite());
+   assert!((p-g.min).min_element()>=-1e-5);assert!((g.min+g.extent-p).min_element()>=-1e-5);}
+ }
 }

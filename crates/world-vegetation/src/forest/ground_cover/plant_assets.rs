@@ -18,9 +18,10 @@ pub(super) const COMPACT_TRIANGLES: usize = 128;
 const SOURCE_TRIANGLES: usize = 2400;
 
 #[derive(Default)]
-pub(super) struct Library(Vec<[Option<Model>; VARIANTS]>);
+pub(super) struct Library(Vec<[Option<Model>; VARIANTS]>, Option<super::background_dna::Catalogue>);
 
 impl Library {
+    pub(super) fn background(&self)->Option<&super::background_dna::Catalogue>{self.1.as_ref()}
     pub(super) fn get(&self, site: Site) -> Option<&Model> {
         self.0.get(site.species)?[site.variant].as_ref()
     }
@@ -106,7 +107,7 @@ pub(super) fn request(mut commands: Commands, server: Res<AssetServer>) {
     if crate::forest::plant_points::dna_enabled(){
         let dir=std::env::var_os("IGOR_PLANT_DNA_DIR").map(std::path::PathBuf::from)
             .unwrap_or_else(||std::path::PathBuf::from("target/colibri-plant-dna"));
-        let mut library=Library((0..SPECIES.len()).map(|_|std::array::from_fn(|_|None)).collect());
+        let mut library=Library((0..SPECIES.len()).map(|_|std::array::from_fn(|_|None)).collect(),Some(super::background_dna::Catalogue::new()));
         for (index,species) in SPECIES.iter().enumerate(){
             let path=dir.join(format!("{}.dna.bin",species.name));
             match igor_renderer::plant_gpu::dna::load(&path){
@@ -148,6 +149,7 @@ pub(super) fn request(mut commands: Commands, server: Res<AssetServer>) {
             (0..SPECIES.len())
                 .map(|_| std::array::from_fn(|_| None))
                 .collect(),
+            None,
         ),
     });
 }

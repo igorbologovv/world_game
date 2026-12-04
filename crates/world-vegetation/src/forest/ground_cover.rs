@@ -4,6 +4,7 @@ pub(super) mod distant;
 mod ecology;
 mod horizon;
 mod plant_assets;
+mod background_dna;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -553,8 +554,31 @@ fn load_patch(key: Patch, heights: &SurfaceHeights, library: &Library) -> Option
         .filter_map(|site| library.get(site).map(|model| (site, model)))
         .collect();
     let mut background_blooms = Vec::new();
-    let background = background(key, heights, origin, inverse, &sites, &mut background_blooms);
+    let mut point_plants=Vec::new();
     let mut blooms = Vec::new();
+    let background=if let Some(catalogue)=library.background(){
+        visit_background(key,heights,origin,inverse,&sites,|plant,kind,wet,rng|{
+            let model=catalogue.get(kind,wet,rng);
+            let orientation=rotation*Quat::from_rotation_y(-plant.phase);
+            let anchor=origin+(rotation*plant.root).as_dvec3();
+            point_plants.push(igor_renderer::plant_gpu::PlantPatch{
+                anchor:anchor.to_array(),rotation:orientation.to_array(),scale:[1.0;3],
+                phase:plant.phase,instance_wind:kind!=BackgroundKind::Gravel,
+                geometry:Arc::clone(&model.geometry),coverage:1.0,
+            });
+            if super::insects::bees_enabled(){
+                for &crown in &model.blooms{
+                    blooms.push(Bloom::new(anchor+(orientation*crown).as_dvec3(),orientation,
+                        (crown.y*0.095).clamp(0.0,0.17),plant.phase));
+                }
+            }
+            // Preserve all subsequent site positions and the old ecology budget.
+            kind.advance(rng);
+        });
+        MeshBuilder::default()
+    }else{
+        background(key,heights,origin,inverse,&sites,&mut background_blooms)
+    };
     if super::insects::bees_enabled() {
         blooms.extend(background_blooms.into_iter().map(|(point, weight, phase)| {
             Bloom::new(origin + (rotation * point).as_dvec3(), rotation, weight, phase)
@@ -572,7 +596,6 @@ fn load_patch(key: Patch, heights: &SurfaceHeights, library: &Library) -> Option
             }
         }
     }
-    let mut point_plants=Vec::new();
     if super::plant_points::enabled(){
         if !background.indices.is_empty(){
             let geometry=super::plant_points::geometry(&background,0.004,500_000);
