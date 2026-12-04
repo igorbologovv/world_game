@@ -1,7 +1,8 @@
 """Fit static plant GLB components to Tube and Blade control profiles.
 
 V1 recognizes indexed ring strips (including capped stems), indexed three-point
-blade sections, and the original tree converter's open swept tubes. It does
+blade sections (including closed succulent blades), four-sided spindles,
+and the original tree converter's open swept tubes. It does
 not infer arbitrary leaf boundaries from photographs or fused meshes.
 """
 import argparse
@@ -132,6 +133,65 @@ def blade_controls(p, rows, tolerance):
         return None
     return {"kind":"blade","fit":"indexed_blade_strip","sections":sections}
 
+def bud_controls(p, tolerance):
+    if len(p.positions)!=6 or len(p.faces)!=8:
+        return None
+    faces=[]
+    for i in range(4):
+        a,b=i+2,(i+1)%4+2
+        faces.extend(((0,b,a),(a,b,1)))
+    if signature(p.faces)!=signature(faces):
+        return None
+    points=p.positions
+    c=points[2:].mean(axis=0)
+    radial=points[2:]-c
+    r=float(np.linalg.norm(radial,axis=1).mean())
+    if r<=tolerance or np.linalg.norm(points[1]-points[0])<=tolerance:
+        return None
+    e=norm(radial[0])
+    f=norm(radial[1])
+    predicted=r*np.array([e,f,-e,-f])
+    if abs(np.dot(e,f))>.1 or np.max(np.linalg.norm(predicted-radial,axis=1))>max(tolerance,r*.1):
+        return None
+    sections=[]
+    for center,radius,ids in [(points[0],0,[0]),(c,r,[2,3,4,5]),(points[1],0,[1])]:
+        section={"center":lists(center),"radius":radius,"axis_u":lists(e),"axis_v":lists(f),
+                 "color":color_at(p,ids)}
+        if len(ids)==4:
+            section["ring_colors"]=[color_at(p,[i]) for i in ids]
+        sections.append(section)
+    return {"kind":"tube","fit":"indexed_spindle","caps":[False,False],
+            "cross_section":"polygon4","sections":sections}
+
+def closed_blade_controls(p, sig, tolerance):
+    n=len(p.positions)
+    for upper in range(5,n):
+        for rows in blade_rows(upper):
+            wide=[row for row in rows if row[0]!=row[2]]
+            if upper+len(wide)!=n:
+                continue
+            faces=blade_faces(rows)
+            underside={i:i for i in range(upper)}
+            for i,row in enumerate(wide):
+                underside[row[1]]=upper+i
+            shell=faces+[(underside[a],underside[c],underside[b]) for a,b,c in faces]
+            if sig!=signature(shell):
+                continue
+            result=blade_controls(p,rows,tolerance)
+            if result is None:
+                continue
+            result["fit"]="indexed_closed_blade"
+            result["closed"]=True
+            for row,section in zip(rows,result["sections"]):
+                l,m,r=row
+                k=underside[m]
+                section["underside"]={"center":lists(p.positions[k]),
+                    "left":lists(p.positions[l]-p.positions[k]),
+                    "right":lists(p.positions[r]-p.positions[k]),
+                    "color":[color_at(p,[i]) for i in (l,k,r)]}
+            return result
+    return None
+
 def fit(p, tolerance):
     n=len(p.positions)
     sig=signature(p.faces)
@@ -151,6 +211,12 @@ def fit(p, tolerance):
             result=blade_controls(p,rows,tolerance)
             if result is not None:
                 return result
+    bud=bud_controls(p,tolerance)
+    if bud is not None:
+        return bud
+    closed=closed_blade_controls(p,sig,tolerance)
+    if closed is not None:
+        return closed
     # General open annular strips (independent of vertex order).
     try:
         sweeps=sweep_geometry(p,tolerance)
@@ -180,12 +246,21 @@ def surface_samples(part, along=8, across=24):
                 # V1 linear interpolation of two rings, not the native
                 # spline evaluator. End frames are preserved in the recipe.
                 for angle in np.linspace(0,2*np.pi,across,endpoint=False):
-                    radial=lambda q: q["radius"]*(np.cos(angle)*np.array(q["axis_u"])+np.sin(angle)*np.array(q["axis_v"]))
+                    def radial(q):
+                        x,y=np.cos(angle),np.sin(angle)
+                        if part.get("cross_section")=="polygon4":
+                            scale=abs(x)+abs(y)
+                            x,y=x/scale,y/scale
+                        return q["radius"]*(x*np.array(q["axis_u"])+y*np.array(q["axis_v"]))
                     out.append(c+(1-t)*radial(a)+t*radial(b))
             else:
                 for s in np.linspace(-1,1,across+1):
                     edge="left" if s<0 else "right"
                     out.append(c+abs(s)*((1-t)*np.array(a[edge])+t*np.array(b[edge])))
+                    if part.get("closed"):
+                        aa,bb=a["underside"],b["underside"]
+                        cc=(1-t)*np.array(aa["center"])+t*np.array(bb["center"])
+                        out.append(cc+abs(s)*((1-t)*np.array(aa[edge])+t*np.array(bb[edge])))
     if part["kind"]=="tube":
         for cap,q in zip(part["caps"],[sections[0],sections[-1]]):
             if cap:
