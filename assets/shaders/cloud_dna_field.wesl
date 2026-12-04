@@ -85,7 +85,7 @@ struct FieldData{
  root:vec4<f32>,
  base:vec4<f32>,
  up:vec4<f32>,
- records:array<vec4<f32>>,
+ records:array<vec4<f32>,18900>,
 }
 @group(1) @binding(6) var<storage,read> dna:FieldData;
 fn tile_bound(i:u32)->vec4<f32>{return dna.records[i];}

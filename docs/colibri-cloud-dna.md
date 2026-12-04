@@ -156,7 +156,7 @@ with 28 fine oblate billows per group and a coarse ellipsoid, totaling 4480
 fine primitives. Deterministic jittered positions over roughly 60 x 50 km,
 variable moisture, growth stage, size, thickness, real gaps and dilute wisps.
 A storage buffer replaces the small uniform for this profile only
-(302128 bytes of vec4 coefficients and caches). Local coordinates reduce
+(302448 bytes of vec4 coefficients and caches). Local coordinates reduce
 planet-scale cancellation. Tiles, group bounds, vertical slabs and individual
 lobes are culled; sorted intersected spans skip empty sky. The bounded
 24-span scratch list falls back to a conservative union on overflow.
@@ -168,3 +168,9 @@ speed or visual quality until local Vulkan testing.
 `IGOR_CLOUD_DNA=1 IGOR_CLOUD_PROFILE=humilis ./run.sh` preserves the old eight
 clouds, and `IGOR_CLOUD_DNA=1 IGOR_CLOUD_PROFILE=bank ./run.sh` preserves V6.
 Legacy clouds are unchanged. Rust compilation and shader validation pending.
+
+Storage compatibility fix: use a fixed-size ShaderType layout for the binding
+and pack the heap-backed CPU data into a persistent raw storage buffer.
+The GPU record count and offsets are unchanged (18900 vec4 records plus
+three header vectors, 302448 bytes). No runtime-sized ShaderType attribute.
+Local compilation and shader validation remain pending.

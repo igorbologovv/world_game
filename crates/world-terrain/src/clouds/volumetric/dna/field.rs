@@ -1,7 +1,7 @@
 //! Spatially grouped, deterministic 160-cloud humilis test field.
 //! Storage buffer, with one flat vec4 record array; no per-frame regeneration.
 use super::{bound,ellipsoid_inverse,ellipsoid_optical,Rng,CACHE_RADIUS,SUN_EPS};
-use bevy::{prelude::*,render::{render_resource::{BindingResource,ShaderType,StorageBuffer},renderer::{RenderDevice,RenderQueue}}};
+use bevy::{prelude::*,render::{render_resource::{BindingResource,ShaderType,Buffer,BufferDescriptor,BufferUsages},renderer::{RenderDevice,RenderQueue}}};
 use world_core::planet::RADIUS;
 const TILES:usize=20;
 const PER_TILE:usize=8;
@@ -18,14 +18,24 @@ const HI_OFFSET:usize=LO_OFFSET+TOTAL;
 const RECORDS:usize=HI_OFFSET+TOTAL;
 const WARP_BOUND:f32=156.0;
 
-#[derive(ShaderType,Default)]
-pub(in super::super) struct FieldData{
+// Fixed GPU layout used only for the bind-group minimum size. Keep the
+// actual CPU data on the heap: a 295 KiB inline array and its copies could
+// overflow a render worker stack. Every member is a 16-byte vec4.
+#[derive(ShaderType)]
+#[allow(dead_code)]
+pub(in super::super) struct FieldLayout{
  root:Vec4,
  base:Vec4,
  up:Vec4,
- #[size(runtime)]
+ records:[Vec4;RECORDS],
+}
+struct FieldData{
+ root:Vec4,
+ base:Vec4,
+ up:Vec4,
  records:Vec<Vec4>,
 }
+const BUFFER_BYTES:usize=16*(3+RECORDS);
 impl FieldData{
  fn generate(eye:Vec3,rotation:Quat,wind:Vec3)->Self{
   let up=eye.normalize_or_zero();
@@ -172,26 +182,39 @@ impl FieldData{
  }
 }
 pub(in super::super) struct FieldCache{
- data:FieldData,buffer:StorageBuffer<FieldData>,sun:Option<Vec3>,
+ data:FieldData,buffer:Option<Buffer>,sun:Option<Vec3>,
 }
 impl FieldCache{
  pub(in super::super) fn new(eye:Vec3,rotation:Quat,wind:Vec3)->Self{
   let data=FieldData::generate(eye,rotation,wind);
   info!("Colibri Cloud DNA field: {} clouds, {} fine billows, {} tiles, {} bytes of coefficients",GROUPS,FINE,TILES,16*(3+RECORDS));
-  Self{data,buffer:StorageBuffer::default(),sun:None}
+  Self{data,buffer:None,sun:None}
  }
  pub(in super::super) fn update(&mut self,sun:Vec3,device:&RenderDevice,queue:&RenderQueue){
   let sun=sun.normalize_or_zero();
   if self.sun.is_none_or(|old|old.dot(sun)<SUN_EPS){
    let start=std::time::Instant::now();
    self.data.light(sun);
-   self.buffer.set(FieldData{root:self.data.root,base:self.data.base,up:self.data.up,records:self.data.records.clone()});
-   self.buffer.write_buffer(device,queue);self.sun=Some(sun);
+   let buffer=self.buffer.get_or_insert_with(||device.create_buffer(&BufferDescriptor{
+    label:Some("Colibri cloud field coefficients"),
+    size:BUFFER_BYTES as u64,
+    usage:BufferUsages::STORAGE|BufferUsages::COPY_DST,
+    mapped_at_creation:false,
+   }));
+   // Explicit little-endian vec4 packing exactly matches WGSL storage
+   // layout. No runtime-array derive or large stack allocation is needed.
+   let mut bytes=Vec::with_capacity(BUFFER_BYTES);
+   for value in [self.data.root,self.data.base,self.data.up].iter().chain(self.data.records.iter()){
+    for component in value.to_array(){bytes.extend_from_slice(&component.to_le_bytes());}
+   }
+   debug_assert_eq!(bytes.len(),BUFFER_BYTES);
+   queue.write_buffer(buffer,0,&bytes);
+   self.sun=Some(sun);
    debug!("Cloud field light cache: {:.3} ms",start.elapsed().as_secs_f64()*1000.0);
   }
  }
  pub(in super::super) fn binding(&self)->BindingResource<'_>{
-  self.buffer.binding().expect("cloud field storage initialized")
+  self.buffer.as_ref().expect("cloud field storage initialized").as_entire_binding()
  }
 }
 #[cfg(test)]

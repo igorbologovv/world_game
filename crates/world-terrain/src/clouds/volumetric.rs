@@ -306,7 +306,7 @@ fn init_pipelines(
                 filtering,
                 texture_2d(sample),
                 filtering,
-                if field { storage_buffer_read_only::<dna::field::FieldData>(false) } else { uniform_buffer::<dna::DnaUniform>(false) },
+                if field { storage_buffer_read_only::<dna::field::FieldLayout>(false) } else { uniform_buffer::<dna::DnaUniform>(false) },
             ),
         ),
     );
