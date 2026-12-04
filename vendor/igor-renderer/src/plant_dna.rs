@@ -2,7 +2,7 @@
 //! for the near-field model. The same 16-byte point representation is used by PlantRenderer.
 use bytemuck::{Pod,Zeroable};
 use glam::Vec3;
-use std::{path::Path,fs};
+use std::{path::Path,fs,sync::OnceLock};
 use wgpu::util::DeviceExt;
 use super::PlantGeometry;
 
@@ -18,6 +18,8 @@ struct Surface {
 }
 pub struct Dna {
  surfaces:Vec<Surface>,
+ // Immutable per-species coefficients survive point-cache eviction.
+ gpu:OnceLock<wgpu::Buffer>,
  pub(super) count:usize,
 }
 type Result<T>=std::result::Result<T,Box<dyn std::error::Error>>;
@@ -47,7 +49,64 @@ fn parse(data:&[u8])->Result<PlantGeometry>{
   previous=s.grid[0];
  }
  if previous!=16777216{return Err("incomplete Plant DNA rank domain".into());}
- Ok(PlantGeometry{points:Vec::new(),min:lo,extent,area,dna:Some(Dna{surfaces,count})})
+ Ok(PlantGeometry{points:Vec::new(),min:lo,extent,area,dna:Some(Dna{surfaces,count,gpu:OnceLock::new()})})
+}
+// The distant cluster builder only needs a tiny CPU prefix, not a source mesh.
+// Evaluate the same deterministic surface/rank functions as plant_dna.wgsl.
+fn xyz(v:[f32;4])->Vec3{Vec3::new(v[0],v[1],v[2])}
+fn ring(e:End,q:f32,kind:u32)->Vec3{
+ let (mut y,mut x)=(q*std::f32::consts::TAU).sin_cos();
+ if kind==1{let l=(x.abs()+y.abs()).max(1e-6);x/=l;y/=l;}
+ (xyz(e.u)*x+xyz(e.v)*y)*e.center[3]
+}
+fn edge(e:End,q:f32)->Vec3{
+ let s=q*2.0-1.0;xyz(if s<0.0{e.u}else{e.v})*s.abs()
+}
+fn position(s:Surface,t:f32,q:f32)->Vec3{
+ let kind=s.flags[0];
+ if kind==3{return xyz(s.a.center)+ring(s.a,q,0)*t;}
+ let c=xyz(s.a.center).lerp(xyz(s.b.center),t);
+ if kind==2{c+edge(s.a,q).lerp(edge(s.b,q),t)}
+ else{c+ring(s.a,q,kind).lerp(ring(s.b,q,kind),t)}
+}
+fn color(e:End,q:f32,kind:u32)->Vec3{
+ let x=if kind==2{q*2.0}else{q.fract()*4.0};
+ let a=(x.floor() as usize).min(if kind==2{1}else{3});
+ xyz(e.colors[a]).lerp(xyz(e.colors[(a+1)%4]),x-a as f32)
+}
+fn sample(dna:&Dna,i:u32)->(Vec3,Vec3,Vec3){
+ let rank=i.reverse_bits()>>8;
+ let s=dna.surfaces[dna.surfaces.partition_point(|s|s.grid[0]<=rank).min(dna.surfaces.len()-1)];
+ let unit=|x:u32|((super::hash(x)>>8) as f32+0.5)/16777216.0;
+ let t=unit(i.wrapping_mul(0x9e3779b9).wrapping_add(17));
+ let q=unit(i.wrapping_mul(0x85ebca6b).wrapping_add(91));
+ let p=position(s,t,q);
+ let da=position(s,(t+0.001).min(1.0),q)-position(s,(t-0.001).max(0.0),q);
+ let db=position(s,t,(q+0.001).min(1.0))-position(s,t,(q-0.001).max(0.0));
+ let normal=|v:Vec3,fallback:Vec3|if v.length_squared()<1e-20{fallback}else{v.normalize()};
+ let mut n=normal(da.cross(db),Vec3::Y);
+ if s.flags[0]<2{
+  if n.dot(p-xyz(s.a.center).lerp(xyz(s.b.center),t))<0.0{n=-n;}
+ }else if s.flags[0]==3{
+  n=normal(xyz(s.a.u).cross(xyz(s.a.v)),n);if s.flags[1]==0{n=-n;}
+ }else if s.flags[1]==1{n=-n;}
+ (p,n,color(s.a,q,s.flags[0]).lerp(color(s.b,q,s.flags[0]),t))
+}
+pub fn preview(g:&PlantGeometry,count:usize)->PlantGeometry{
+ let dna=g.dna.as_ref().expect("analytic preview source");
+ let pack=|v:Vec3|super::q8(v.x)|(super::q8(v.y)<<8)|(super::q8(v.z)<<16);
+ let points=(0..count.min(dna.count)).map(|i|{
+  let (p,n,c)=sample(dna,i as u32);let p=(p-g.min)/g.extent;
+  super::PlantPoint([super::q16(p.x)|(super::q16(p.y)<<16),super::q16(p.z),pack(n*0.5+0.5),pack(c)|0xff000000])
+ }).collect();
+ PlantGeometry{points,min:g.min,extent:g.extent,area:g.area,dna:None}
+}
+pub fn bloom(g:&PlantGeometry)->Option<Vec3>{
+ let dna=g.dna.as_ref()?;
+ (0..dna.count.min(512)).filter_map(|i|{
+  let (p,n,c)=sample(dna,i as u32);
+  (n.y>0.24&&c.x.max(c.z)>=0.056&&c.x.max(c.z)>=c.y*0.96).then_some((p.y+n.y*0.028,p))
+ }).max_by(|a,b|a.0.total_cmp(&b.0)).map(|(_,p)|p)
 }
 #[repr(C)]
 #[derive(Clone,Copy,Pod,Zeroable)]
@@ -72,14 +131,19 @@ impl Generator {
  pub(super) fn encode(&self,d:&wgpu::Device,encoder:&mut wgpu::CommandEncoder,output:&wgpu::Buffer,g:&PlantGeometry,base:u32,start:u32,count:u32)->u64{
   let dna=g.dna.as_ref().expect("DNA source");
   let job=Job{lo:g.min.extend(0.0).to_array(),extent:g.extent.extend(0.0).to_array(),range:[base,start,count,dna.surfaces.len() as u32]};
-  let input=d.create_buffer_init(&wgpu::util::BufferInitDescriptor{label:Some("plant DNA coefficients"),contents:bytemuck::cast_slice(&dna.surfaces),usage:wgpu::BufferUsages::STORAGE});
+  let mut coefficient_bytes=0;
+  let input=dna.gpu.get_or_init(||{
+   let contents=bytemuck::cast_slice(&dna.surfaces);
+   coefficient_bytes=contents.len() as u64;
+   d.create_buffer_init(&wgpu::util::BufferInitDescriptor{label:Some("resident plant DNA coefficients"),contents,usage:wgpu::BufferUsages::STORAGE})
+  });
   let uniform=d.create_buffer_init(&wgpu::util::BufferInitDescriptor{label:Some("plant DNA job"),contents:bytemuck::bytes_of(&job),usage:wgpu::BufferUsages::UNIFORM});
   let binding=|binding,resource|wgpu::BindGroupEntry{binding,resource};
   let bind=d.create_bind_group(&wgpu::BindGroupDescriptor{label:None,layout:&self.layout,entries:&[
    binding(0,uniform.as_entire_binding()),binding(1,input.as_entire_binding()),binding(2,output.as_entire_binding())]});
   let mut pass=encoder.begin_compute_pass(&wgpu::ComputePassDescriptor{label:Some("plant DNA cache suffix"),timestamp_writes:None});
   pass.set_pipeline(&self.pipeline);pass.set_bind_group(0,&bind,&[]);pass.dispatch_workgroups(count.div_ceil(64),1,1);
-  (dna.surfaces.len()*std::mem::size_of::<Surface>()+std::mem::size_of::<Job>()) as u64
+  coefficient_bytes+std::mem::size_of::<Job>() as u64
  }
 }
 #[cfg(test)]

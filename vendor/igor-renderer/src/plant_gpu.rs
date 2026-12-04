@@ -76,7 +76,7 @@ struct TileDesc{offset:[f32;4],rotation:[f32;4],scale:[f32;4],lo:[f32;4],extent:
 #[derive(Clone,Copy,Pod,Zeroable)]
 struct Params{clip:[[f32;4];4],eye:[f32;4],right:[f32;4],up:[f32;4],forward:[f32;4],light:[f32;4],clearing:[f32;4],extent:[u32;4],tasks:[u32;4]}
 #[derive(Default,Debug)]
-pub struct PlantWork{pub patches:usize,pub cells:usize,pub upload_bytes:u64,pub cpu_ms:f64,pub resident_models:usize,pub pending_models:usize,pub deferred_instances:usize,pub cache_bytes:u64,pub cluster_points:usize,pub generated_points:usize}
+pub struct PlantWork{pub patches:usize,pub cells:usize,pub upload_bytes:u64,pub cpu_ms:f64,pub resident_models:usize,pub pending_models:usize,pub deferred_instances:usize,pub cache_bytes:u64,pub cluster_points:usize,pub generated_points:usize,pub prefetched_points:usize}
 /// Ground-cover handoff from detailed patches to static, size-tagged point clusters.
 pub struct ClusterLod<'a> {
     /// Compact clouds with each plant's span in the packed color's high byte, in units of 4/255 m.
@@ -114,6 +114,9 @@ fn identity(g:&Arc<PlantGeometry>)->usize{Arc::as_ptr(g) as usize}
 const PAGE_BYTES:u64=32*1024*1024;
 const CACHE_TARGET:u64=512*1024*1024;
 const UPLOAD_BYTES:u64=8*1024*1024;
+const PREFETCH_BYTES:u64=1024*1024;
+const PREFETCH_RADIUS:f64=32.0;
+const PREFETCH_MAX:usize=32768;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 struct Span{start:u32,len:u32}
 struct FreeList{spans:Vec<Span>}
@@ -154,14 +157,14 @@ impl Page{
 }
 pub struct PlantRenderer{
  draw_layout:wgpu::BindGroupLayout,shader:wgpu::ShaderModule,draws:HashMap<PipelineKey,wgpu::RenderPipeline>,uniform:Buffer,
- pages:Vec<Page>,resident:HashMap<usize,Resident>,frame:u64,generator:Option<dna::Generator>,
+ pages:Vec<Page>,resident:HashMap<usize,Resident>,frame:u64,generator:Option<dna::Generator>,previous_eye:Option<(DVec3,f32)>,
 }
 impl PlantRenderer{
  pub fn new(d:&wgpu::Device)->Result<Self>{
   let v=wgpu::ShaderStages::VERTEX;let f=wgpu::ShaderStages::FRAGMENT;
   let draw_layout=layout(d,"plant clouds",&[entry(0,v|f,buffer(wgpu::BufferBindingType::Uniform)),entry(1,v,storage(true)),entry(2,v,storage(true)),entry(3,v,storage(true))]);
   let shader=shader(d,"plant cloud points",include_str!("plant_cloud.wgsl").to_owned());
-  Ok(Self{draw_layout,shader,draws:HashMap::new(),uniform:Buffer::new(d,"plant cloud view",std::mem::size_of::<Params>() as u64,wgpu::BufferUsages::UNIFORM|wgpu::BufferUsages::COPY_DST),pages:Vec::new(),resident:HashMap::new(),frame:0,generator:None})
+  Ok(Self{draw_layout,shader,draws:HashMap::new(),uniform:Buffer::new(d,"plant cloud view",std::mem::size_of::<Params>() as u64,wgpu::BufferUsages::UNIFORM|wgpu::BufferUsages::COPY_DST),pages:Vec::new(),resident:HashMap::new(),frame:0,generator:None,previous_eye:None})
  }
  /// Select a prefix from the progressive cloud, based on the projected surface
  /// area. There is no global point budget or triangle/coverage reconstruction.
@@ -195,6 +198,15 @@ impl PlantRenderer{
   let limits=d.limits();let limit=u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
   self.frame=self.frame.wrapping_add(1);
   let eye=DVec3::from_array(view.eye);
+  // Predict translation over a short horizon. A bounded omnidirectional
+  // guard also warms models behind the camera before a rapid turn.
+  let predicted=self.previous_eye.map_or(eye,|(prev,at)|{
+   let dt=time-at;
+   if !(0.001..=0.25).contains(&dt){return eye;}
+   let delta=(eye-prev)*(0.35/f64::from(dt));
+   eye+delta.clamp_length_max(12.0)
+  });
+  self.previous_eye=Some((eye,time));
   let page_bytes=(limit.min(PAGE_BYTES)/16)*16;
   if page_bytes<16{return Err("plant page size unsupported".into());}
   // Keep the entire currently streamed set protected, including off-screen
@@ -202,23 +214,40 @@ impl PlantRenderer{
   let active:HashSet<_>=patches.iter().chain(ground).map(|p|identity(&p.geometry)).collect();
   for id in &active{if let Some(r)=self.resident.get_mut(id){r.last_used=self.frame;}}
   let mut visible=Vec::new();
-  let mut needed=HashMap::<usize,(Arc<PlantGeometry>,f64,usize)>::new();
+  let mut needed=HashMap::<usize,(Arc<PlantGeometry>,f64,usize,bool)>::new();
   for (p,cluster) in patches.iter().map(|p|(p,false)).chain(ground.iter().map(|p|(p,true))){
    if p.coverage<=0.0||p.geometry.point_count()==0{continue;}
    let n=Self::count(&p.geometry,p,&view,eye,cluster);
-   if n==0{continue;}
-   visible.push((p,n,cluster));
    let id=identity(&p.geometry);
-   let dist=eye.distance_squared(DVec3::from_array(p.anchor));
-   needed.entry(id).and_modify(|v|{v.1=v.1.min(dist);v.2=v.2.max(n);}).or_insert_with(||(Arc::clone(&p.geometry),dist,n));
+   let anchor=DVec3::from_array(p.anchor);
+   let dist=eye.distance_squared(anchor);
+   if n>0{
+    visible.push((p,n,cluster));
+    needed.entry(id).and_modify(|v|{
+     if !v.3{v.1=dist;v.2=n;v.3=true;}else{v.1=v.1.min(dist);v.2=v.2.max(n);}
+    }).or_insert_with(||(Arc::clone(&p.geometry),dist,n,true));
+   }else if !cluster&&p.geometry.dna.is_some(){
+    let distance=dist.min(predicted.distance_squared(anchor));
+    if distance<=PREFETCH_RADIUS*PREFETCH_RADIUS{
+     let focal=(view.clip[0][0].abs()*view.size[0] as f32).max(view.clip[1][1].abs()*view.size[1] as f32)*0.5;
+     let scale=Vec3::from_array(p.scale).abs();
+     let area=p.geometry.area*(scale.x*scale.y).max(scale.y*scale.z).max(scale.x*scale.z);
+     let target=((area*focal*focal*3.0/distance.max(1.0) as f32).ceil() as usize).clamp(128,PREFETCH_MAX).min(p.geometry.point_count());
+     needed.entry(id).and_modify(|v|{if !v.3{v.1=v.1.min(distance);v.2=v.2.max(target);}})
+      .or_insert_with(||(Arc::clone(&p.geometry),distance,target,false));
+    }
+   }
   }
   let mut needed:Vec<_>=needed.into_iter().collect();
-  needed.sort_unstable_by(|a,b|a.1.1.total_cmp(&b.1.1).then(a.0.cmp(&b.0)));
+  needed.sort_unstable_by(|a,b|b.1.3.cmp(&a.1.3).then_with(||a.1.1.total_cmp(&b.1.1)).then(a.0.cmp(&b.0)));
   let mut remaining=UPLOAD_BYTES;
   let mut uploaded=0u64;
   let mut generated_points=0usize;
   let mut pending=0usize;
-  for (id,(geometry,_,requested)) in needed{
+  let mut speculative=PREFETCH_BYTES;
+  let mut prefetched_points=0usize;
+  for (id,(geometry,_,requested,visible_now)) in needed{
+   if !visible_now&&speculative==0{continue;}
    let n=u32::try_from(geometry.point_count())?;
    let target=if geometry.dna.is_some(){(requested as u32).max(128).next_power_of_two().min(n)}else{n};
    if u64::from(n)*16>page_bytes{return Err("single plant cloud exceeds stable GPU page size".into());}
@@ -237,8 +266,8 @@ impl PlantRenderer{
       if slot.is_some(){break;}
      }
     }
-    // DNA must not grow the legacy cache past its configured target.
-    if geometry.dna.is_some()&&slot.is_none()&&(self.pages.len() as u64+1)*page_bytes>CACHE_TARGET{pending+=1;continue;}
+    // Hard limit for the shared point-page pool, including legacy batches.
+    if slot.is_none()&&(self.pages.len() as u64+1)*page_bytes>CACHE_TARGET{pending+=1;continue;}
     let (page,offset)=if let Some(slot)=slot{slot}else{
      let mut page=Page::new(d,page_bytes);
      let offset=page.free.take(n).expect("validated cloud size");
@@ -247,7 +276,8 @@ impl PlantRenderer{
     self.resident.insert(id,Resident{geometry,page,offset,uploaded:0,last_used:self.frame});
    }
    let r=self.resident.get_mut(&id).expect("stable slot");
-   let count=target.saturating_sub(r.uploaded).min((remaining/16) as u32);
+   let budget=if visible_now{remaining}else{remaining.min(speculative)};
+   let count=target.saturating_sub(r.uploaded).min((budget/16) as u32);
    if count>0{
     if r.geometry.dna.is_some(){
      let generator=self.generator.get_or_insert_with(||dna::Generator::new(d));
@@ -259,6 +289,7 @@ impl PlantRenderer{
      uploaded+=u64::from(count)*16;
     }
     r.uploaded+=count;remaining-=u64::from(count)*16;
+    if !visible_now{speculative-=u64::from(count)*16;prefetched_points+=count as usize;}
    }
    if r.uploaded<target{pending+=1;}
   }
@@ -268,9 +299,10 @@ impl PlantRenderer{
   for (p,n,cluster) in visible{
    let g=&p.geometry;
    let Some(r)=self.resident.get(&identity(g)) else{deferred+=1;continue;};
-   // A newly streamed model waits for its requested prefix, never draws
-   // uninitialized storage. Once resident, its density is unchanged.
-   if (r.uploaded as usize)<n{deferred+=1;continue;}
+   // Draw an already initialized prefix while the analytic suffix arrives.
+   // Legacy batches keep their previous all-or-nothing admission behavior.
+   let n=if g.dna.is_some(){n.min(r.uploaded as usize)}else{n};
+   if n==0||(r.uploaded as usize)<n{deferred+=1;continue;}
    let (page,offset)=(r.page,r.offset);
    let id=u32::try_from(tiles[page].len())?;let n32=u32::try_from(n)?;
    tiles[page].push(TileDesc{offset:(DVec3::from_array(p.anchor)-eye).as_vec3().extend(p.coverage).to_array(),rotation:p.rotation,
@@ -301,7 +333,7 @@ impl PlantRenderer{
     multisample:wgpu::MultisampleState{count:key.samples,..Default::default()},multiview_mask:None,cache:None})
   });
 
-  Ok(PlantWork{patches:patches.len()+ground.len(),cells:selected,upload_bytes:uploaded,cpu_ms:clock.elapsed().as_secs_f64()*1000.0,resident_models:self.resident.len(),pending_models:pending,deferred_instances:deferred,cache_bytes:self.pages.len() as u64*page_bytes,cluster_points,generated_points})
+  Ok(PlantWork{patches:patches.len()+ground.len(),cells:selected,upload_bytes:uploaded,cpu_ms:clock.elapsed().as_secs_f64()*1000.0,resident_models:self.resident.len(),pending_models:pending,deferred_instances:deferred,cache_bytes:self.pages.len() as u64*page_bytes,cluster_points,generated_points,prefetched_points})
  }
  pub fn draw(&self,pass:&mut wgpu::RenderPass<'_>,key:PipelineKey){
   if let Some(pipeline)=self.draws.get(&key){

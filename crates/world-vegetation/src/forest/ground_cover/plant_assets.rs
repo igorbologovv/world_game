@@ -101,6 +101,36 @@ impl Geometry {
 }
 
 pub(super) fn request(mut commands: Commands, server: Res<AssetServer>) {
+    // DNA mode does not request the runtime GLB packs at all. The legacy
+    // branch remains available for explicit --baseline comparisons.
+    if crate::forest::plant_points::dna_enabled(){
+        let dir=std::env::var_os("IGOR_PLANT_DNA_DIR").map(std::path::PathBuf::from)
+            .unwrap_or_else(||std::path::PathBuf::from("target/colibri-plant-dna"));
+        let mut library=Library((0..SPECIES.len()).map(|_|std::array::from_fn(|_|None)).collect());
+        for (index,species) in SPECIES.iter().enumerate(){
+            let path=dir.join(format!("{}.dna.bin",species.name));
+            match igor_renderer::plant_gpu::dna::load(&path){
+                Ok(g)=>{
+                    let cloud=Arc::new(g);
+                    let preview=Arc::new(igor_renderer::plant_gpu::dna::preview(&cloud,32));
+                    let flowering=species.family==Family::Flower||matches!(species.name,
+                        "flowering_heather"|"sea_lavender"|"beach_morning_glory"|"sea_rocket"|"beach_pea"|"sea_thrift");
+                    let bloom=if flowering&&crate::forest::insects::bees_enabled(){
+                        igor_renderer::plant_gpu::dna::bloom(&cloud)
+                    }else{None};
+                    for variant in 0..VARIANTS{
+                        let empty=||Geometry{positions:Vec::new(),normals:Vec::new(),colors:Vec::new(),indices:Vec::new()};
+                        library.0[index][variant]=Some(Model{compact:empty(),detail:empty(),
+                            cloud:Some(Arc::clone(&cloud)),cluster_cloud:Some(Arc::clone(&preview)),bloom});
+                    }
+                    info!("Colibri Plant DNA: {} ({} maximum points, no runtime GLB)",species.name,cloud.point_count());
+                }
+                Err(e)=>error!("Plant DNA unavailable for {}: {e}; no GLB fallback",species.name),
+            }
+        }
+        commands.insert_resource(PlantAssets::Ready(Arc::new(library)));
+        return;
+    }
     let files = Family::ALL.map(|family| {
         Some(
             server
@@ -145,15 +175,6 @@ pub(super) fn finish(
                     .enumerate()
                     .filter(|(_, species)| species.family == family)
                 {
-                    let dna = if crate::forest::plant_points::dna_enabled() {
-                        let dir=std::env::var_os("IGOR_PLANT_DNA_DIR").map(std::path::PathBuf::from)
-                            .unwrap_or_else(||std::path::PathBuf::from("target/colibri-plant-dna"));
-                        let path=dir.join(format!("{}.dna.bin",species.name));
-                        match igor_renderer::plant_gpu::dna::load(&path) {
-                            Ok(g)=>{info!("Colibri Plant DNA: {} ({} maximum points)",species.name,g.point_count());Some(Arc::new(g))},
-                            Err(e)=>{warn!("Plant DNA unavailable for {}: {e}; using legacy point source",species.name);None},
-                        }
-                    } else {None};
                     for variant in 0..VARIANTS {
                         let stem = format!("{}_{variant}", species.name);
                         let read = |lod, budget| {
@@ -176,10 +197,8 @@ pub(super) fn finish(
                                     }).collect();
                                     Arc::new(igor_renderer::plant_gpu::bake(&vertices,&detail.indices,0.002,max_points))
                                 };
-                                let cloud=crate::forest::plant_points::enabled().then(||dna.clone().unwrap_or_else(||bake(1_000_000)));
-                                // Distant cluster building is CPU-side and requires a small
-                                // conventional preview. Never expand the near DNA model on CPU.
-                                let cluster_cloud=dna.as_ref().map(|_|bake(32));
+                                let cloud=crate::forest::plant_points::enabled().then(||bake(1_000_000));
+                                let cluster_cloud=None;
                                 let flowering = family == Family::Flower || matches!(species.name,
                                     "flowering_heather" | "sea_lavender" | "beach_morning_glory"
                                     | "sea_rocket" | "beach_pea" | "sea_thrift");
