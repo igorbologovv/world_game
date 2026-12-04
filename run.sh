@@ -31,7 +31,9 @@ export CARGO_TARGET_DIR="$root/target"
 export IGOR_PLANT_DNA_DIR="$root/target/colibri-plant-dna"
 export BEVY_ASSET_ROOT="$root"
 export MANGOHUD=1
-export MANGOHUD_CONFIG=fps_limit=40,frametime
+# Uncapped by default for GPU performance measurements; optional IGOR_FPS_LIMIT=40.
+export MANGOHUD_CONFIG="fps_limit=${IGOR_FPS_LIMIT:-0},frametime"
+export WGPU_BACKEND=vulkan
 export IGOR_PRESENT_MODE=no_vsync
 export IGOR_FRAME_PACING=1
 export IGOR_NATIVE_VIEW=0
