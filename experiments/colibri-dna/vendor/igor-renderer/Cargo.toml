@@ -1,0 +1,12 @@
+[package]
+name = "igor_renderer"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+bevy_tasks = { version = "0.20.0", features = ["multi_threaded"] }
+bytemuck = { version = "1.15", features = ["derive"] }
+glam = "0.27"
+gltf = { version = "1.4", default-features = false, features = ["utils"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+wgpu = { version = "30", default-features = false, features = ["wgsl"] }

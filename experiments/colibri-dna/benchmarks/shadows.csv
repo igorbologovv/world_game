@@ -1,0 +1,3 @@
+mode,trees,visible_trees,blocks,selected_samples,budget,radius,smooth,setup_ms,cpu_p50_ms,gpu_compute_ms,gpu_composite_ms,gpu_total_ms,wall_p50_ms,wall_p95_ms,descriptor_bytes,cpu_source_bytes,gpu_mode_bytes
+PROC4,1,1,1954,1000000,4000000,2,true,55.087,0.022,0.941,0.194,1.134,1.349,2.221,11246140,13293428,65618444
+DNA,1,1,1954,1000000,4000000,2,true,20.633,0.026,0.968,0.213,1.206,1.512,2.662,205984,450788,52983052

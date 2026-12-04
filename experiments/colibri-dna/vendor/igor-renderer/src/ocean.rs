@@ -1,0 +1,640 @@
+//! Spatial point generation for a procedural ocean on a curved planet.
+
+use std::{collections::HashMap, error::Error, mem::size_of};
+
+use bytemuck::{Pod, Zeroable};
+use glam::DVec3;
+use wgpu::util::DeviceExt;
+
+use crate::PipelineKey;
+
+const TILE: u32 = 8;
+const SURFACE: &str = include_str!("ocean.wgsl");
+const DRAW: &str = include_str!("ocean_present.wgsl");
+
+/// Sea-relative seabed elevation and connected-ocean coverage per texel.
+pub struct Bathymetry<'a> {
+    /// Texture dimensions in texels.
+    pub size: [u32; 2],
+    /// Row-major pairs of bed elevation in meters and mask in [0, 1].
+    pub texels: &'a [[f32; 2]],
+}
+
+/// Tangent frame of two stacked square coastal grids, finer tier first.
+#[derive(Clone, Copy)]
+pub struct ShelfFrame {
+    /// Planet-space position of the center texel at mean sea level.
+    pub anchor: [f64; 3],
+    /// Direction of increasing column.
+    pub east: [f32; 3],
+    /// Direction of increasing row.
+    pub north: [f32; 3],
+    /// Texel spacing in meters for the two grids.
+    pub steps: [f32; 2],
+}
+
+/// Perspective projection and planetary inputs for one ocean view.
+pub struct OceanView {
+    /// Unrounded planet-space camera position in meters.
+    pub eye: [f64; 3],
+    /// Mean sea-level radius in meters.
+    pub radius: f64,
+    /// Camera forward direction in planet-space axes.
+    pub forward: [f32; 3],
+    /// Camera right direction in planet-space axes.
+    pub right: [f32; 3],
+    /// Camera up direction in planet-space axes.
+    pub up: [f32; 3],
+    /// Physical viewport dimensions.
+    pub size: [u32; 2],
+    /// Physical viewport offset into the scene attachments.
+    pub origin: [u32; 2],
+    /// Depth range used when composing into the scene attachment.
+    pub depth_range: [f32; 2],
+    /// X and Y projection scales, followed by the two perspective offsets.
+    pub projection: [f32; 4],
+    /// Near distance of the infinite reverse-Z projection.
+    pub near: f32,
+    /// Direction from the planet surface to the sun.
+    pub sun: [f32; 3],
+    /// Linear exposure relative to the reference scene.
+    pub exposure: f32,
+    /// Prevailing direction of wave travel.
+    pub wind: [f64; 3],
+    /// Radial axis of the storm's fixed directional wave spectrum.
+    pub wave_up: [f64; 3],
+    /// Elapsed simulation time in seconds.
+    pub time: f64,
+    /// Offshore storm amplitude multiplier.
+    pub storm: f32,
+    /// Warp coefficient of the host cube-sphere mapping.
+    pub cube_warp: f32,
+    /// Baked-UV offset before source texel conversion.
+    pub atlas_uv_offset: f32,
+    /// Present when the local coastal grids are resident.
+    pub shelf: Option<ShelfFrame>,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Wave {
+    direction: [f32; 4],
+    phase: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Params {
+    viewport: [u32; 4],
+    forward: [f32; 4],
+    right: [f32; 4],
+    up: [f32; 4],
+    projection: [f32; 4],
+    radial: [f32; 4],
+    sea: [f32; 4],
+    optics: [f32; 4],
+    sun: [f32; 4],
+    wind: [f32; 4],
+    wave_side: [f32; 4],
+    shelf_origin: [f32; 4],
+    shelf_east: [f32; 4],
+    shelf_north: [f32; 4],
+    waves: [Wave; 8],
+}
+
+fn direction_and_w(v: [f32; 3], w: f32) -> [f32; 4] {
+    [v[0], v[1], v[2], w]
+}
+
+impl Params {
+    fn new(view: OceanView, angular_count: u32) -> Self {
+        let eye = DVec3::from_array(view.eye);
+        let wind = DVec3::from_array(view.wind).normalize_or_zero();
+        let side = DVec3::from_array(view.wave_up)
+            .cross(wind)
+            .normalize_or_zero();
+        // Sum the individual variances A²/2. Four standard deviations give Hs ≈ 5 m.
+        let wavelengths: [f64; 8] = [132.0, 97.0, 68.0, 46.0, 31.0, 19.0, 8.0, 3.8];
+        let heights = [1.12, 1.02, 0.86, 0.72, 0.55, 0.39, 0.20, 0.09];
+        let headings: [f64; 8] = [-0.26, 0.14, 0.42, -0.55, 0.78, -0.88, 1.03, -1.11];
+        let phases = [0.4, 3.2, 1.7, 5.2, 1.1, 4.4, 1.9, 3.1];
+        let waves = std::array::from_fn(|i| {
+            let (sin, cos) = headings[i].sin_cos();
+            let direction = wind * cos + side * sin;
+            let k = std::f64::consts::TAU / wavelengths[i];
+            let omega = (9.81 * k).sqrt();
+            let phase = (k * direction.dot(eye) - omega * view.time + phases[i])
+                .rem_euclid(std::f64::consts::TAU) as f32;
+            Wave {
+                direction: direction_and_w(direction.as_vec3().to_array(), k as f32),
+                phase: [heights[i] * view.storm, phase, omega as f32, 0.0],
+            }
+        });
+        let (shelf_origin, shelf_east, shelf_north) =
+            view.shelf.map_or(([0.0; 4], [0.0; 4], [0.0; 4]), |shelf| {
+                (
+                    direction_and_w(
+                        (DVec3::from_array(shelf.anchor) - eye).as_vec3().to_array(),
+                        1.0,
+                    ),
+                    direction_and_w(shelf.east, shelf.steps[0]),
+                    direction_and_w(shelf.north, shelf.steps[1]),
+                )
+            });
+        Self {
+            viewport: [view.size[0], view.size[1], view.origin[0], view.origin[1]],
+            forward: direction_and_w(view.forward, view.near),
+            right: direction_and_w(view.right, view.depth_range[0]),
+            up: direction_and_w(view.up, (view.depth_range[1] - view.depth_range[0]).recip()),
+            projection: view.projection,
+            radial: direction_and_w(
+                eye.normalize_or_zero().as_vec3().to_array(),
+                (eye.length() - view.radius) as f32,
+            ),
+            sea: [
+                view.radius as f32,
+                view.cube_warp,
+                view.atlas_uv_offset,
+                view.time.rem_euclid(4096.0) as f32,
+            ],
+            optics: [
+                view.exposure,
+                view.storm,
+                eye.dot(wind).rem_euclid(4096.0) as f32,
+                eye.dot(side).rem_euclid(4096.0) as f32,
+            ],
+            sun: direction_and_w(view.sun, 0.0),
+            wind: direction_and_w(wind.as_vec3().to_array(), 0.0),
+            wave_side: direction_and_w(side.as_vec3().to_array(), angular_count as f32),
+            shelf_origin,
+            shelf_east,
+            shelf_north,
+            waves,
+        }
+    }
+}
+
+fn texture(
+    device: &wgpu::Device,
+    label: &str,
+    size: [u32; 2],
+    format: wgpu::TextureFormat,
+    usage: wgpu::TextureUsages,
+) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: size[0],
+            height: size[1],
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage,
+        view_formats: &[],
+    })
+}
+
+fn bathymetry(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    data: Bathymetry<'_>,
+) -> wgpu::TextureView {
+    let t = texture(
+        device,
+        "Igor seabed",
+        data.size,
+        wgpu::TextureFormat::Rg32Float,
+        wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+    );
+    queue.write_texture(
+        t.as_image_copy(),
+        bytemuck::cast_slice(data.texels),
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(data.size[0] * 8),
+            rows_per_image: None,
+        },
+        t.size(),
+    );
+    t.create_view(&Default::default())
+}
+
+fn buffer(
+    device: &wgpu::Device,
+    label: &str,
+    size: u64,
+    usage: wgpu::BufferUsages,
+) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size,
+        usage,
+        mapped_at_creation: false,
+    })
+}
+
+fn bind(
+    binding: u32,
+    visibility: wgpu::ShaderStages,
+    ty: wgpu::BindingType,
+) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty,
+        count: None,
+    }
+}
+
+fn sampled(sample_type: wgpu::TextureSampleType, multisampled: bool) -> wgpu::BindingType {
+    wgpu::BindingType::Texture {
+        sample_type,
+        multisampled,
+        view_dimension: wgpu::TextureViewDimension::D2,
+    }
+}
+
+fn storage_texture(format: wgpu::TextureFormat) -> wgpu::BindingType {
+    wgpu::BindingType::StorageTexture {
+        access: wgpu::StorageTextureAccess::WriteOnly,
+        format,
+        view_dimension: wgpu::TextureViewDimension::D2,
+    }
+}
+
+fn storage(read_only: bool) -> wgpu::BindingType {
+    wgpu::BindingType::Buffer {
+        ty: wgpu::BufferBindingType::Storage { read_only },
+        has_dynamic_offset: false,
+        min_binding_size: None,
+    }
+}
+
+struct Compute {
+    layout: wgpu::BindGroupLayout,
+    samples: wgpu::ComputePipeline,
+    spray: wgpu::ComputePipeline,
+    surface: wgpu::ComputePipeline,
+}
+
+struct Targets {
+    size: [u32; 2],
+    color: wgpu::TextureView,
+    depth: wgpu::TextureView,
+    tiles: wgpu::Buffer,
+    indirect: wgpu::Buffer,
+    samples: wgpu::Buffer,
+    draw: wgpu::BindGroup,
+}
+
+/// Resolves spatial water samples into at most one point per visible viewport pixel.
+pub struct OceanRenderer {
+    atlas: wgpu::TextureView,
+    shelf: wgpu::TextureView,
+    params: wgpu::Buffer,
+    compute: HashMap<bool, Compute>,
+    draw_layout: wgpu::BindGroupLayout,
+    draw_shader: wgpu::ShaderModule,
+    draws: HashMap<PipelineKey, wgpu::RenderPipeline>,
+    targets: Option<Targets>,
+}
+
+impl OceanRenderer {
+    /// Start a view renderer and upload the host's read-only planet atlas.
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, atlas: Bathymetry<'_>) -> Self {
+        let vertex = wgpu::ShaderStages::VERTEX;
+        let color = sampled(wgpu::TextureSampleType::Float { filterable: false }, false);
+        Self {
+            atlas: bathymetry(device, queue, atlas),
+            shelf: bathymetry(
+                device,
+                queue,
+                Bathymetry {
+                    size: [1, 1],
+                    texels: &[[0.0; 2]],
+                },
+            ),
+            params: buffer(
+                device,
+                "Igor ocean view",
+                size_of::<Params>() as u64,
+                wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            ),
+            compute: HashMap::new(),
+            draw_layout: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("Igor ocean point list"),
+                entries: &[
+                    bind(0, vertex, color),
+                    bind(1, vertex, color),
+                    bind(2, vertex, storage(true)),
+                ],
+            }),
+            draw_shader: device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("Igor ocean point presentation"),
+                source: wgpu::ShaderSource::Wgsl(DRAW.into()),
+            }),
+            draws: HashMap::new(),
+            targets: None,
+        }
+    }
+
+    /// Replace the local, two-resolution coastal bathymetry grids.
+    pub fn set_shelf(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, shelf: Bathymetry<'_>) {
+        self.shelf = bathymetry(device, queue, shelf);
+    }
+
+    fn compute(device: &wgpu::Device, multisampled: bool) -> Compute {
+        let compute = wgpu::ShaderStages::COMPUTE;
+        let color = sampled(wgpu::TextureSampleType::Float { filterable: false }, false);
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Igor ocean inputs and point outputs"),
+            entries: &[
+                bind(
+                    0,
+                    compute,
+                    wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(size_of::<Params>() as u64),
+                    },
+                ),
+                bind(1, compute, color),
+                bind(2, compute, color),
+                bind(3, compute, color),
+                bind(
+                    4,
+                    compute,
+                    sampled(wgpu::TextureSampleType::Depth, multisampled),
+                ),
+                bind(
+                    5,
+                    compute,
+                    storage_texture(wgpu::TextureFormat::Rgba16Float),
+                ),
+                bind(6, compute, storage_texture(wgpu::TextureFormat::R32Float)),
+                bind(7, compute, storage(false)),
+                bind(8, compute, storage(false)),
+                bind(9, compute, storage(false)),
+            ],
+        });
+        let shader = if multisampled {
+            SURFACE.replace("texture_depth_2d", "texture_depth_multisampled_2d").replace(
+                "return textureLoad(scene_depth, pixel, 0);",
+                "var depth = 0.0;\n for (var i = 0u; i < textureNumSamples(scene_depth); i++) {\n  depth = max(depth, textureLoad(scene_depth, pixel, i32(i)));\n }\n return depth;")
+        } else {
+            SURFACE.to_owned()
+        };
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Igor ocean point generation"),
+            source: wgpu::ShaderSource::Wgsl(shader.into()),
+        });
+        let pipeline = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Igor ocean compute layout"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let make = |name| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(name),
+                layout: Some(&pipeline),
+                module: &module,
+                entry_point: Some(name),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        let samples = make("generate_surface_points");
+        let spray = make("generate_surf_spray");
+        let surface = make("generate_ocean");
+        Compute {
+            layout,
+            samples,
+            spray,
+            surface,
+        }
+    }
+
+    fn targets(&self, device: &wgpu::Device, size: [u32; 2]) -> Targets {
+        let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING;
+        let color = texture(
+            device,
+            "Igor resolved ocean optics",
+            size,
+            wgpu::TextureFormat::Rgba16Float,
+            usage,
+        )
+        .create_view(&Default::default());
+        let depth = texture(
+            device,
+            "Igor ocean point depth",
+            size,
+            wgpu::TextureFormat::R32Float,
+            usage,
+        )
+        .create_view(&Default::default());
+        let tiles = buffer(
+            device,
+            "Igor visible ocean tiles",
+            u64::from(size[0].div_ceil(TILE)) * u64::from(size[1].div_ceil(TILE)) * 4,
+            wgpu::BufferUsages::STORAGE,
+        );
+        let samples = buffer(
+            device,
+            "Igor nearest spatial water sample and spray",
+            u64::from(size[0]) * u64::from(size[1]) * 8,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        );
+        let indirect = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Igor ocean indirect point count"),
+            contents: bytemuck::cast_slice(&[0u32, 1, 0, 0]),
+            usage: wgpu::BufferUsages::INDIRECT
+                | wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST,
+        });
+        let draw = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Igor compacted ocean points"),
+            layout: &self.draw_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&color),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&depth),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: tiles.as_entire_binding(),
+                },
+            ],
+        });
+        Targets {
+            size,
+            color,
+            depth,
+            tiles,
+            indirect,
+            samples,
+            draw,
+        }
+    }
+
+    /// Encode spatial surface generation and depth-aware resolve against scene textures.
+    pub fn prepare(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        key: PipelineKey,
+        view: OceanView,
+        scene: &wgpu::TextureView,
+        depth: &wgpu::TextureView,
+    ) -> Result<(), Box<dyn Error>> {
+        let size = view.size;
+        let limits = device.limits();
+        if u64::from(size[0]) * u64::from(size[1]) * 8
+            > u64::from(limits.max_storage_buffer_binding_size)
+        {
+            return Err("ocean viewport exceeds the point depth storage binding size".into());
+        }
+        if self
+            .targets
+            .as_ref()
+            .is_none_or(|target| target.size != size)
+        {
+            self.targets = Some(self.targets(device, size));
+        }
+        let target = self.targets.as_ref().unwrap();
+        let focal = 0.5 * (size[1] as f32 * view.projection[1].abs())
+            .max(size[0] as f32 * view.projection[0].abs());
+        let angular = (focal * std::f32::consts::TAU * 1.25)
+            .ceil().clamp(2048.0, 8192.0) as u32;
+        let radial = (focal * 3.0).ceil().clamp(1024.0, 4096.0) as u32;
+        let angular = angular.div_ceil(TILE) * TILE;
+        let radial = radial.div_ceil(TILE) * TILE;
+        queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&Params::new(view, angular)));
+        let compute = self
+            .compute
+            .entry(key.samples > 1)
+            .or_insert_with(|| Self::compute(device, key.samples > 1));
+        let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Igor ocean frame"),
+            layout: &compute.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.params.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&self.atlas),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&self.shelf),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(scene),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(depth),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(&target.color),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(&target.depth),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: target.tiles.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: target.indirect.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: target.samples.as_entire_binding(),
+                },
+            ],
+        });
+        encoder.clear_buffer(&target.indirect, 0, Some(4));
+        encoder.clear_buffer(&target.samples, 0, None);
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("Igor ocean geometry and optics"),
+                timestamp_writes: None,
+            });
+            pass.set_bind_group(0, &bindings, &[]);
+            pass.set_pipeline(&compute.samples);
+            // Density follows screen resolution, without storing a mesh or a point cloud.
+            pass.dispatch_workgroups(angular.div_ceil(64), radial, 1);
+            pass.set_pipeline(&compute.spray);
+            pass.dispatch_workgroups(64, 1, 48);
+            pass.set_pipeline(&compute.surface);
+            pass.dispatch_workgroups(size[0].div_ceil(TILE), size[1].div_ceil(TILE), 1);
+        }
+        self.draws.entry(key).or_insert_with(|| {
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("Igor ocean draw layout"),
+                bind_group_layouts: &[Some(&self.draw_layout)],
+                immediate_size: 0,
+            });
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("Igor point ocean"),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &self.draw_shader,
+                    entry_point: Some("vs"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &self.draw_shader,
+                    entry_point: Some("fs"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: key.color,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::PointList,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: key.depth,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::Greater),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: wgpu::MultisampleState {
+                    count: key.samples,
+                    ..Default::default()
+                },
+                multiview_mask: None,
+                cache: None,
+            })
+        });
+        Ok(())
+    }
+
+    /// Draw the compacted point list into the pre-existing scene attachments.
+    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, key: PipelineKey) {
+        let Some(target) = &self.targets else { return };
+        pass.set_pipeline(&self.draws[&key]);
+        pass.set_bind_group(0, &target.draw, &[]);
+        pass.draw_indirect(&target.indirect, 0);
+    }
+}

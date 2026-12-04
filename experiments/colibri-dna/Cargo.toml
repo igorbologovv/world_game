@@ -1,0 +1,19 @@
+[package]
+name = "colibri-dna"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Standalone experiment. Keep the game workspace and its lockfile independent.
+[workspace]
+
+[dependencies]
+ab_glyph = "0.2.32"
+bevy_tasks = { version = "0.20.1", features = ["multi_threaded"] }
+bytemuck = { version = "1.25.2", features = ["derive"] }
+futures-lite = "2.6.1"
+gltf = { version = "1.4.1", default-features = false, features = ["utils"] }
+igor_renderer = { path = "vendor/igor-renderer" }
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+wgpu = { version = "30.0.2", default-features = false, features = ["std", "parking_lot", "wgsl", "vulkan"] }
+winit = { version = "0.30.13", default-features = false, features = ["x11", "rwh_06"] }

@@ -1,0 +1,126 @@
+{
+  "method": "sweep",
+  "structure": {
+    "wood_sweeps": 404,
+    "source_sweep_edges": 1364,
+    "source_sweep_axis_length_m": 867.7142176132214,
+    "additional_unattached_sweeps": 0,
+    "segment_count": 1326,
+    "root_segments": 1,
+    "continuations": 922,
+    "branch_attachments": 403,
+    "terminal_segments": 341,
+    "joint_balls": 1,
+    "maximum_centerline_attachment_error_m": 1.1796561121144887e-06,
+    "total_axis_length_m": 868.3101529096064,
+    "median_radius_m": 0.018479682505130768
+  },
+  "uv": {
+    "authored_endpoint_samples": 29000,
+    "authored_u_wrapped_p95_repeats": 7.583742005434768e-06,
+    "authored_v_absolute_p95_repeats": 0.0,
+    "continuations_with_uv_discontinuity": 0
+  },
+  "size": {
+    "segment_binary_bytes": 53052,
+    "uv_binary_bytes": 26532,
+    "json_bytes": 338479,
+    "wood_to_segment_ratio": 14.80389052250622,
+    "wood_to_segment_plus_uv_ratio": 9.868516284680338,
+    "whole_tree_geometry_ratio_foliage_retained": 2.3342407331790755
+  },
+  "source": {
+    "whole_tree": {
+      "vertices": 32301,
+      "triangles": 33524,
+      "accessor_bytes": 1234776
+    },
+    "wood": {
+      "vertices": 19461,
+      "triangles": 27104,
+      "accessor_bytes": 785376
+    },
+    "foliage": {
+      "vertices": 12840,
+      "triangles": 6420,
+      "accessor_bytes": 449400
+    }
+  },
+  "settings": {
+    "cloud_samples": 150000,
+    "error_samples": 250000,
+    "thin_samples": 100000,
+    "error_tube_sides": 24,
+    "seed": 42,
+    "fit_tolerance_m": 0.008,
+    "weld_tolerance_m": 1e-05,
+    "thin_radius_threshold_m": 0.045,
+    "source_thin_triangles": 22646,
+    "glb_sha256": "0b7b8186eeffc1c371fa1b880a5e386099092d05c51d1f687d7610dbd770aa0c"
+  },
+  "timing_seconds": {
+    "load_and_recognize": 0.4133,
+    "fit_uv_and_export": 0.4789,
+    "total_conversion": 0.8922,
+    "error_measurement": 0.7918
+  },
+  "error": {
+    "source_to_reconstruction": {
+      "mean_m": 0.020796407720328976,
+      "rms_m": 0.024782040211257864,
+      "median_m": 0.01807403337193133,
+      "p95_m": 0.04550837749528798,
+      "max_m": 0.16735218958654716,
+      "within_2cm_fraction": 0.573864,
+      "within_5cm_fraction": 0.962672,
+      "within_10cm_fraction": 0.998124
+    },
+    "reconstruction_to_source": {
+      "mean_m": 0.02304387462138966,
+      "rms_m": 0.03282384159631989,
+      "median_m": 0.018232049262627902,
+      "p95_m": 0.05256811094935649,
+      "max_m": 0.43305632126158594,
+      "within_2cm_fraction": 0.566516,
+      "within_5cm_fraction": 0.943936,
+      "within_10cm_fraction": 0.985684
+    },
+    "chamfer_mean_m": 0.021920141170859317,
+    "chamfer_squared_mean_m2": 0.0008457770470863508,
+    "source_bounds_m": [
+      [
+        -9.197240829467773,
+        -0.19481903314590454,
+        -10.662501335144043
+      ],
+      [
+        9.197871208190918,
+        20.033842086791992,
+        9.02788257598877
+      ]
+    ],
+    "reconstructed_bounds_m": [
+      [
+        -9.19662023537891,
+        -0.19406789506855604,
+        -10.66174975395398
+      ],
+      [
+        9.197450721097484,
+        20.033411978207486,
+        9.027208978946433
+      ]
+    ],
+    "thin_source_to_reconstruction": {
+      "mean_m": 0.016140415440726537,
+      "rms_m": 0.018023079469177566,
+      "median_m": 0.015310005600150476,
+      "p95_m": 0.03064794275695543,
+      "max_m": 0.05844151972308656,
+      "within_2cm_fraction": 0.70241,
+      "within_5cm_fraction": 0.99985,
+      "within_10cm_fraction": 1.0
+    },
+    "source_self_chamfer_sample_baseline_m": 0.01592562771508834
+  }
+}

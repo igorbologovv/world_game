@@ -1,0 +1,292 @@
+# Colibri DNA point-source experiment
+
+The standalone window compares two sources for the original Colibri PROC4 point renderer. **PROC4** evaluates surface recipes built from the authored oak. **DNA** evaluates tapered cylinders from the converted oak. Press **Tab** to change the source while keeping the camera, placements, and render settings.
+
+![DNA source selected in the standalone benchmark window](benchmarks/window.jpg)
+
+## Run
+
+From the repository root, use a Vulkan driver and an X11 or XWayland session. `COLIBRI_FONT` can override the default DejaVu Sans Mono overlay font.
+
+```bash
+cargo run --release --locked --manifest-path experiments/colibri-dna/Cargo.toml
+```
+
+The window opens in DNA mode on one tree. Use `-- --mode proc4` or `-- --mode dna --count 10000` to change the initial scene. `--tree DIR` selects the PTRE and PTUV pair. `--source GLB` selects the paired PROC4 geometry reference and the original bark albedo and color factor used by both sources. DNA reads reference bounds and material metadata from the GLB and uses the PTRE/PTUV data to evaluate all wood points.
+
+| Control | Action |
+| --- | --- |
+| `Tab` | Switch between the PROC4 and DNA point sources |
+| `1`–`5` | Select 1, 100, 1,000, 7,000 or 10,000 trees |
+| `WASD`, `Q/E` | Fly forward, sideways or vertically |
+| Right mouse drag or arrows | Look around |
+| `Shift`, wheel | Move faster or dolly along the view |
+| `F1`, `F2` | Overview or close bark inspection |
+| `L`, `H` | Toggle common tree LOD or directional shadows |
+| `,` / `.` | Change the common point budget preset (0.5–8 million) |
+| `Esc` | Close |
+
+## Verify the shared rendering path
+
+1. `Forest::new` switches the model import between `add_point_mesh` and `add_point_cylinders`. Both use the same `PointRenderer`, placement code, and `prepare` and `draw` calls. They share the original camera, point budget, tree-level LOD, culling, near-density layers, and shadow settings. The demo supplies the same union bounds and nominal sample spacing to both planners. [Source selection and setup](src/baseline.rs) · [Shared frame](src/graphics.rs)
+2. The CPU builds cylinder domain descriptors and virtual sample ranges. Each GPU lane retrieves its range and sequence index through the existing `local_sample` function, then evaluates the surface position and UVs from the indexed recipe or the analytic domain. DNA carries the derived normal alongside its descriptor address in the per-lane sample. The cylindrical shader defines functions only, with no entry point, storage writes, geometry draw, or sample-position buffer. [Domain descriptors](vendor/igor-renderer/src/cylinder_points.rs) · [Source decoding](vendor/igor-renderer/src/point_forest.wgsl#L232) · [Cylindrical evaluator](vendor/igor-renderer/src/point_cylinders.wgsl)
+3. The original `fused_paint` projects the sample and reduces depth and owner with the same atomic key. The original texture lookup, mask, shading, shadow paint, `resolve` and `resolve_smooth` still run for both sources. The geometry path uses the original point footprint, with no triangle, quad or billboard generation. The original final screen composite presents the resolved pixels. The standalone ground and HUD are shared screen passes. [Original fused compute shader](vendor/igor-renderer/src/point_fused.wgsl) · [Shared shadow, shading and resolve](vendor/igor-renderer/src/point_forest.wgsl) · [Pipeline construction](vendor/igor-renderer/src/point_gpu.rs#L209)
+
+`point_fused.wgsl` matched revision `b9339ce` byte for byte. Removing the three source-decoding guards in `recipe_word`, `recipe_normal`, and `local_sample` also reproduced that revision's `point_forest.wgsl` byte for byte.
+
+## Matched-camera benchmark
+
+[Render comparison](benchmarks/comparison.jpg) · [Overview CSV](benchmarks/rx6750xt.csv) · [Close-up CSV](benchmarks/close.csv) · [Shadow check CSV](benchmarks/shadows.csv)
+
+| View | Selected samples per source | PROC4 GPU ms | DNA GPU ms | PROC4 / DNA GPU MiB |
+| --- | ---: | ---: | ---: | ---: |
+| 1 tree | 1,000,000 | 0.441 | 0.503 | 56.6 / 44.5 |
+| 100 trees | 537,174 | 0.609 | 0.526 | 56.6 / 44.6 |
+| 1,000 trees | 500,468 | 0.591 | 0.619 | 56.7 / 44.6 |
+| 7,000 trees | 1,715,000 | 4.621 | 3.819 | 57.6 / 45.6 |
+| 10,000 trees | 2,450,000 | 5.579 | 4.723 | 58.7 / 46.6 |
+| Bark close-up | 1,000,000 | 0.462 | 0.488 | 56.6 / 44.6 |
+
+The RX 6750 XT run used Mesa RADV 26.2.5 and a Ryzen 7 5700X, 1280 × 720, a one-million-site source template, and a four-million-site frame budget. Each mode used the same deterministic camera, placements, resolution, radius setting of 2 px, smooth resolve, tree LOD and culling. Shadows were off for the main runs. The harness checks visible tree counts, selected sample counts, footprint settings, and point budgets across both sources and fails on a mismatch. Selected samples count scheduled sites before GPU visibility tests. The CSV separates GPU compute (including on-demand geometry evaluation, culling, rasterization, and resolve) from ground and final composition. It records 120 measured frames after 24 warm-up frames for each main run, with completion of each offscreen submission before starting the next measurement.
+
+The oak has 1,326 tapered segments. PTRE/PTUV occupy 79,584 bytes on disk. The CPU point-source data are 450,788 bytes for DNA and 13,293,428 bytes for PROC4, including runtime descriptors and virtual page metadata. Runtime descriptor bytes alone are 205,984 and 11,246,140 respectively. Allocated GPU memory in the CSV is the active `Igor` allocator usage plus the shared camera depth and timestamp readback. It includes the bark atlas, visibility and resolve resources and excludes the shared color target, HUD, allocator reserve, and CPU data. The conversion and source-size figures refer to wood only.
+
+The one-tree images show similar silhouettes, with visible differences in bark UVs and branch junctions. The close-up resolves the cylindrical surface with the same footprint and budget as PROC4. The forest images retain differences in coverage and bark brightness from the evaluated geometry and normals. At very short camera distances or low budgets, the shared footprint can leave gaps. The original albedo, each source's UVs, and geometry normals feed the shared PROC4 shading. The sample uses one wood material and omits foliage and the GLB normal map. The experiment uses tree-level LOD because the optional PROC4 spatial repacker expects indexed-recipe headers. The current DNA descriptor address limits a template to 2,720 domains, including caps and junctions. The comparison profile is local to the standalone demo.
+
+### Reproduce
+
+```bash
+CARGO_TARGET_DIR=target/colibri-dna cargo build --release --locked \
+  --manifest-path experiments/colibri-dna/Cargo.toml
+mkdir -p target/colibri-captures
+target/colibri-dna/release/colibri-dna --bench --mode all --frames 120 --warmup 24 \
+  --csv target/colibri-captures/overview.csv --capture target/colibri-captures/overview
+target/colibri-dna/release/colibri-dna --bench --mode all --count 1 --detail \
+  --frames 120 --warmup 24 --csv target/colibri-captures/detail.csv \
+  --capture target/colibri-captures/detail
+target/colibri-dna/release/colibri-dna --bench --mode all --count 1 --shadows \
+  --size 1361x769 --frames 20 --warmup 8 --csv target/colibri-captures/shadows.csv
+cargo test --release --locked --manifest-path experiments/colibri-dna/Cargo.toml
+```
+
+The first PROC4 run builds its recipe cache in `.igor-cache/colibri-dna-proc4`. The window reports the active source's preparation and GPU stage times alongside the selected sample count and point budget.
+
+## Experimental native DNA (opt-in)
+
+```bash
+IGOR_DNA_NATIVE=1 IGOR_DNA_PIXEL_STEP=0.8 CARGO_TARGET_DIR=target/colibri-dna cargo run --release --locked --manifest-path experiments/colibri-dna/Cargo.toml
+```
+
+Tab still switches between PROC4 and DNA. Unset the flag for the previous matched-count source experiment. Native mode stores only descriptors and one AABB/address per analytic domain, in a single compatibility binding; the former virtual sample-range buffer holds one spatial bound per 32 domains. There is no precomputed density pyramid. Region/tree culling and the shared fused point reduction, shading and composite are retained. The demo forces radius zero and disables coverage expansion in both sources. Near domains are split into parameter patches and culled before GPU sampling. Far domains use one lane per domain. Sampling grids are computed from projected dimensions with a configurable pixel step (smaller means denser). Shadow grids use shadow-map scale. No geometry draws or intermediate point buffers are added.
+
+The native overlay reports GPU-generated sites before per-point projection/depth rejection, and active analytic domains; it does not pretend these equal the legacy CPU selected-sample count. The old point-budget and LOD toggles do not set a native sample limit. A per-patch safety cap bounds the grid, but no global adaptive budget is implemented yet. Extreme near-plane crossings can still be undersampled; no watertight coverage is promised. The existing matched-count benchmark is intentionally disabled with the flag. This is an experimental path requiring local Vulkan/WGSL validation; the existing results above do not measure it.
+
+### Continuous spline branches
+
+Native DNA now defaults to smooth tubes. The original linear-cylinder source is
+still available with `IGOR_DNA_SMOOTH_TUBES=0`. The loader reconstructs the
+continuation chains already present in the exported asset, shares knot frames
+and monotone radius derivatives, and evaluates cubic Hermite surfaces directly
+in the GPU point generator. Authored endpoint UVs and angular repeats are
+preserved, not replaced with random bark coordinates. No new mesh, sample buffer
+or rasterizer is used. Side-branch root disks are removed. A side branch starts
+at the parent's evaluated radius at its attachment parameter (projection onto
+the authored parent chord), then tapers monotonically. If the authored branch
+is oversized, its downstream radius profile is reduced proportionally; shared
+knots are preserved and radius increases are clamped. No expanding collar is
+used. The GPU evaluates a scalar monotone Hermite radius and a unit transported
+frame, rather than interpolating radial vectors that can shrink during rotation.
+True tips and the tree base retain their original caps. The existing rare
+exposed-end junction sphere is retained.
+
+This provides C1 continuity along a branch (in chord-length parameter, up to
+frame quantization); overlapping side tubes are not an exact smooth Boolean
+union and can still show a seam. The taper constraint changes the original
+geometry where an authored branch was wider than its parent. The original circular-section
+approximation, UV fit and missing normal map/foliage still limit fidelity.
+Curved surface culling uses conservative cubic control hulls. The additional
+geometry data is four floats per analytic domain in a shared descriptor tail,
+independent of sampling density. Old benchmark results do not describe the
+new geometry. No performance measurements were run for this change.
+
+### Native fork joints (experimental)
+
+With native smooth tubes, `IGOR_DNA_FORKS=1` is the default.
+Set `IGOR_DNA_FORKS=0` to restore the previous monotone tubes.
+Each side arm inherits the parent's evaluated center and ring plane at the
+attachment, then bends toward its authored endpoint with a shorter start
+tangent. Radius starts at the parent's radius and does not increase.
+The native source adds a compact bidirectional span adjacency table and
+uses a local implicit smooth-min junction envelope: exposed analytic
+samples are displaced toward the shared rounded boundary and interior
+samples are rejected. There are no extra geometry draws, triangles,
+intermediate point buffers or changes to the common single-pixel rasterizer.
+Authored UVs are retained per source arm; a seam can remain where UVs meet.
+
+This is an approximate fork patch, not an exact watertight Boolean union:
+ring-plane distance uses a short clamped solve, projection uses local
+tangent-plane distances, and the influence is limited to the connected
+parent and first child span. Very sharp or crowded forks and attachment
+near a span boundary can still have holes or creases. The extra computation
+is limited to spans with nearby fork links, but has not been timed.
+
+### Bounded camera-adaptive sampling
+
+Native camera density uses projected surface probes clipped against the near plane and viewport, rather than only the closest AABB depth. A clipped footprint bounds each grid (maximum 65,536 sites). Tiny domains retain a cheap estimate. Existing Hi-Z can reject complete patches. Base samples whose entire fork displacement sphere is outside the frustum skip the fork solve; wind fails open. The common single-pixel reduction is unchanged.
+
+The camera pass reserves actual generated sites with a GPU atomic compare/exchange against the interactive budget. Zero selects 4 million; the hard safety ceiling is 16 million. Shadows are separate. The native seed pass is disabled to prioritize closer bands. Comma/period change the budget. Allocation within a band is opportunistic, not a fair screen-error allocator; exhausted budgets can omit surfaces. Probe density is approximate and can undersample. Aggressive backface rejection is not enabled because open ends and fork geometry can make it incorrect. No GPU validation or performance measurement has been done for this change.
+
+### Ring-coherent native evaluation
+
+Native smooth tubes share center, radius, frame, and derivatives across angular
+samples. Near workgroups use up to 16 shared ring records; far lanes reuse a
+ring in their inner loop. Angular samples are staggered. Expanded AABBs in
+fork links reject unrelated spans before the nonlinear distance solve; whole
+rings can skip junction evaluation. Unmoved samples use the existing exact
+live pixel depth test before computing normals, rather than dropping all
+back-facing geometry. Moved junction samples retain the conservative path.
+No triangle, enlarged pixel, or intermediate point buffer is introduced.
+
+`IGOR_DNA_RING_CACHE=0` selects the preceding camera sampling order and
+per-site evaluator (tightened fork bounds still apply). Try
+`IGOR_DNA_PIXEL_STEP=1.0` for denser coverage. The hard frame budget remains.
+Neither the staggered grid nor depth rejection guarantees hole-free coverage.
+The fork bounds exclude spurious long-distance influences of the approximate
+ring-plane solver. This change has not been GPU-validated or timed.
+
+### Baked fork coefficients (opt-in)
+
+```bash
+IGOR_DNA_NATIVE=1 IGOR_DNA_FORKS=1 IGOR_DNA_BAKED_FORKS=1 IGOR_DNA_PIXEL_STEP=0.8 CARGO_TARGET_DIR=target/colibri-dna cargo run --release --locked --manifest-path experiments/colibri-dna/Cargo.toml
+```
+
+At source creation, the existing smooth fork evaluator is reproduced on the
+CPU. Each linked tube is divided into 4x8 parameter cells. Exposed cells
+are fitted to a compact bilinear displacement and normal correction:
+eight words per fitted cell, with quantized displacement and oct16 normals.
+Identity cells use a bit only. Forty-nine validation samples per cell test
+the quantized fit against a relative position tolerance of 0.1% of the
+largest span radius and normal dot >= 0.999. Invalid, poorly fitted and
+over-budget cells retain the original iterative solver; no sampled interior
+cell is blindly removed. A 64 KiB per-model ceiling includes the index and
+coefficients. The source log reports the number of fitted, identity and
+reference cells and exact extra descriptor bytes. No point cloud or mesh is
+stored. The ordinary smooth tube, UVs and single-pixel rasterizer are unchanged.
+
+This is a bounded precomputation experiment, not yet a compression of the
+entire model or a proof of global geometric error. Finite validation samples
+can miss a narrow trim contour; cell boundaries may have small approximation
+errors. Dynamic world transforms and wind still apply after local geometry
+evaluation. Unset the flag (or set it to 0) to retain the exact previous
+reference path. The CPU port and GPU path have not been compiled or timed.
+
+### Fair native sampling budget
+
+The native forward renderer now measures requested patch grids across all
+camera jobs before painting. When total demand exceeds the hard budget,
+each nonempty patch receives one sample (if the budget permits) and the
+remaining budget is apportioned proportionally to requested sites; its 2-D
+grid is reduced rather than abandoning whole spans when an earlier
+workgroup wins an atomic reservation. Occlusion is disabled for the demand
+estimate and remains enabled during paint. The hard cap and one-pixel
+writes are unchanged. `IGOR_DNA_FAIR_BUDGET=0` restores the previous
+first-come reservation scheme. The straight inverse experiment is unchanged.
+
+This is not a guarantee of watertight pixel coverage: if the budget is
+smaller than the number of patches, or projected density exceeds the
+budget, samples can still be missing. Grid rounding and subsequent
+occlusion can leave unused budget. The demand pass adds work and has not
+yet been GPU-validated. The last two native statistic counters now store
+requested sites and patch count instead of unused occlusion statistics
+in the fair path.
+
+### Compact native DNA pipeline (opt-in)
+
+```bash
+IGOR_DNA_NATIVE=1 IGOR_DNA_COMPACT=1 IGOR_DNA_FORKS=1 IGOR_DNA_BAKED_FORKS=1 IGOR_DNA_FAIR_BUDGET=1 IGOR_DNA_PIXEL_STEP=0.8 CARGO_TARGET_DIR=target/colibri-dna cargo run --release --locked --manifest-path experiments/colibri-dna/Cargo.toml
+```
+
+One atomic u64 per pixel stores exact depth, RGB565, and oct16 normal
+from the same site. The fragment compositor reads it directly. No
+full-size unpacked depth/owner/normal array, separate normal winner
+buffer, resolve textures or fullscreen compute resolve. Four counters
+and a small 4x4/16x16 Hi-Z hierarchy remain. Hi-Z reads packed depth
+directly. Two 1x1 textures and a 4-byte shadow binding are layout dummies.
+Compact mode disables shadows, instance hierarchy marks and fine Hi-Z
+pixel refinement. AO remains optional; equal-depth ties no longer use
+instance ID. The native geometry, sample density and host compositor
+are otherwise retained. Not enabled for PROC4 or straight inverse.
+Set IGOR_DNA_COMPACT=0 to restore the prior pipeline including shadows.
+No compilation or GPU validation has been performed.
+
+### Fast compact DNA (opt-in)
+
+```bash
+IGOR_DNA_NATIVE=1 IGOR_DNA_COMPACT=1 IGOR_DNA_FAST=1 IGOR_DNA_FORKS=1 IGOR_DNA_BAKED_FORKS=1 IGOR_DNA_FAIR_BUDGET=1 IGOR_DNA_PIXEL_STEP=0.8 CARGO_TARGET_DIR=target/colibri-dna cargo run --release --locked --manifest-path experiments/colibri-dna/Cargo.toml
+```
+
+* Precompute power-basis center and radius coefficients (48 bytes per
+  spline span). Ring and camera probes evaluate them with Horner.
+* Restrict angular sampling with a differential-based facing interval
+  and silhouette slack. Fail open on linked rings, masked/moving surfaces,
+  interior camera and near-plane intersections.
+* Walk retained angular sites with a complex rotation recurrence,
+  re-anchored every 16 lane steps. Small near grids and other primitives
+  keep the original sampling path.
+* Cache demanded grids and split dimensions in existing scratch
+  (up to 2 MiB, fallback per job). Keep coarse Hi-Z and patch bounds,
+  avoid the second set of projected probes. No stored points.
+
+The overlay reports reserved lattice sites, not actual angular evaluations.
+The freed angular budget is not redistributed yet. Set IGOR_DNA_FAST=0
+for the previous compact path. No GPU validation or benchmarks performed.
+
+### Temporal keyframe reuse (experimental)
+
+Enable `IGOR_DNA_TEMPORAL=1` with compact native DNA and `IGOR_WIND=0`. The first frame renders normally. An unchanged camera reuses the full keyframe without geometry dispatches. Small movements reproject the last full keyframe directly using packed depth/color/normal and the current camera, then run the native surface pass with a reduced budget (`IGOR_DNA_TEMPORAL_REPAIR=0.08`, range 0–1). This is a sparse geometry repair, not an exact disocclusion-only solver. A larger camera change, scene change, resize, stopped camera after motion, or expired keyframe age forces a complete render. `IGOR_DNA_TEMPORAL_AGE=3` bounds the number of approximate frames between full renders (0 disables moving-frame reuse). The optional extra history costs 8 bytes per pixel. Reprojection assumes the previous pixel center and can leave holes or stale foreground on movement; no temporal image is used to create a new keyframe. The reference renderer remains available with TEMPORAL=0. No GPU validation or performance measurements yet.
+
+### Native traversal safety guard
+
+The sample cap does not bound domain traversal. The 5 key selects 10,000 instances, potentially millions of domains. Native DNA interactive shortcuts now refuse counts above 100 by default (including switching from PROC4 to DNA); the scene remains unchanged. A separate renderer preflight refuses frames whose scheduled near patch / far lane slots exceed 500,000, including CLI runs. The limits are experimental and not a guarantee against GPU hangs. Demand accumulation now reduces within each workgroup before updating the two global counters; geometry and temporal reuse are unchanged. Large forest support still requires hierarchical or instance-level LOD and bounded scheduling. The limits are controlled by IGOR_DNA_MAX_TREES and IGOR_DNA_MAX_TRAVERSAL; do not raise them until smaller tests are stable. No GPU validation performed.
+
+### Retained native DNA baseline
+
+Direct projection, compact packed winners, ring reuse, baked forks, cubic power basis, exact rational orientation basis and single immutable temporal keyframes. Recurrent, mask/UV, layered/image-warp, differential and screen-ray experiments removed. History is retained in archive/colibri-dna-native-temporal-20261202. Rational basis from 7f95395 applied to pre-recurrent renderer d71e3cb, preserving its traversal guard. Non-DNA renderer remains available.
+
+```bash
+bash experiments/colibri-dna/run-native.sh
+```
+
+With `IGOR_DNA_SURFACE=1`, model loading compiles the cubic center and
+radius, rational ring frame, angular velocity numerator, and LOD length
+bounds into the shared descriptor buffer. Ring painting, patch bounds, and
+density probes reuse these coefficients across instances and frames. The
+3 × 3 density probe evaluates three axial sections and combines each with
+three angles. For rigid instances, the renderer applies a single
+view transform to the ring coefficients and projects the angular samples
+from those camera-space coefficients. The length bounds add 8 bytes per
+domain. Angular velocity uses the existing frame coefficient padding.
+
+The model stores power coefficients only for spline spans and orientation
+coefficients only for accepted frames. Each span addresses its records
+through the cylinder descriptor. The CPU fork baker and live GPU fallback
+locate the adjoining ring plane with bounded, bracketed interpolation. They
+project the smooth union of its tangent planes along their bisector, with
+the existing displacement and trim limits.
+
+The model groups 32 spatially adjacent domains under each 24-byte bound.
+For partially visible trees the CPU selects conservative domain ranges.
+Far workgroups test four group bounds before reading individual domains,
+then reserve the surviving sample grids together. Tiny domains can use
+exact winner depths from up to four pixels, including winners painted
+in the current band. A projected footprint bound also lets small domains
+take the existing LOD when the pixel-area cap provably cannot reduce it.
+
+The compact path builds Hi-Z between occupied depth bands. In crowded
+far views the nearer quarter can populate depth for the remaining trees.
+Temporal saves a full frame to history on its first moving reuse. Large
+repair frames build Hi-Z from reprojected winners before measuring demand.
+
+## Integration branch
+
+The DNA benchmark uses an isolated snapshot of its renderer under `vendor/igor-renderer` relative to this experiment. This preserves the original Fauna planetary renderer, including its newer mixed-cloud and terrain changes. It is not yet a shared GPU pipeline with the surfel cache.
