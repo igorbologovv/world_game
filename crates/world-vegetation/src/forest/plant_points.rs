@@ -109,7 +109,7 @@ fn draw(view:ViewQuery<(&ExtractedCamera,&ExtractedView,&ViewTarget,&ViewDepthSt
   }
  };
  if state.last_report.is_none()||(std::env::var("IGOR_PLANT_GPU_STATS").as_deref()==Ok("1")&&state.last_report.is_some_and(|t|t.elapsed().as_secs_f32()>=1.0)){
-  info!("Colibri GPU plants: {} batches/instances, {} selected points, {} geometry upload bytes, CPU {:.3} ms, {} resident models, {} pending models, {} deferred instances, {} cache MiB; {} DNA points generated ({} prefetched); NO mesh fallback",work.patches,work.cells,work.upload_bytes,work.cpu_ms,work.resident_models,work.pending_models,work.deferred_instances,work.cache_bytes/1048576,work.generated_points,work.prefetched_points);
+  info!("Colibri GPU plants: {} batches/instances, {} selected points, {} geometry upload bytes, CPU {:.3} ms, {} resident models, {} pending models, {} deferred instances, {} cache MiB; {} DNA points generated ({} prefetched), {} near-detail points, {} pending near chunks, {:.1} near cache MiB; NO mesh fallback",work.patches,work.cells,work.upload_bytes,work.cpu_ms,work.resident_models,work.pending_models,work.deferred_instances,work.cache_bytes/1048576,work.generated_points,work.prefetched_points,work.near_points,work.near_pending,work.near_cache_bytes as f64/1048576.0);
   if !frame.clusters.is_empty(){info!("Colibri distant ground cover: {} resident clusters, {} selected points",frame.clusters.len(),work.cluster_points);}
   state.last_report=Some(std::time::Instant::now());
  }

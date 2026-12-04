@@ -90,6 +90,7 @@ fn reconstruct(@builtin(global_invocation_id) id:vec3<u32>){
     let c=mix(section_color(s.a,q,s.flags.x),section_color(s.b,q,s.flags.x),t);
     let v=(p-job.lo.xyz)/job.extent.xyz;
     let x=quant16(v.x);let y=quant16(v.y);let z=quant16(v.z);
-    points[job.range.x+i]=vec4<u32>(x|(y<<16u),z,
+    // Destination offset and deterministic sample index are independent.
+    points[job.range.x+id.x]=vec4<u32>(x|(y<<16u),z,
         pack4x8unorm(vec4<f32>(n*0.5+0.5,0.0)),pack4x8unorm(vec4<f32>(clamp(c,vec3<f32>(0.0),vec3<f32>(1.0)),1.0)));
 }
