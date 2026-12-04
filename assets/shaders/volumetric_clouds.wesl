@@ -8,6 +8,13 @@ import super::cloud_view::{cloud, view_ray, scene_view_depth, orbital_cloud_weig
 @group(1) @binding(4) var air_field: texture_2d<f32>;
 @group(1) @binding(5) var air_sampler: sampler;
 
+@if(COLIBRI_ATMOSPHERE)
+@group(1) @binding(6) var next_weather: texture_cube<f32>;
+@if(COLIBRI_ATMOSPHERE)
+@group(1) @binding(7) var previous_drift: texture_cube<f32>;
+@if(COLIBRI_ATMOSPHERE)
+@group(1) @binding(8) var next_drift: texture_cube<f32>;
+
 const LIQUID_EXTINCTION: f32 = 0.0053;
 const ICE_EXTINCTION: f32 = 0.00028;
 const WEIGHT_CUTOFF: f32 = 0.008;
@@ -76,9 +83,40 @@ fn wind_position(p: vec3<f32>) -> vec3<f32> {
     return p - cloud.wind_offset.xyz;
 }
 
+@if(!COLIBRI_ATMOSPHERE)
 fn weather(p: vec3<f32>, footprint: f32) -> vec4<f32> {
     let lod = log2(max(1.0, footprint / 17000.0));
     return textureSampleLevel(weather_field, weather_sampler, wind_position(p), lod);
+}
+
+@if(COLIBRI_ATMOSPHERE)
+fn atmospheric_lod(footprint: f32) -> f32 {
+    let texel = 1.6 * cloud.radii.x / f32(textureDimensions(weather_field, 0).x);
+    return log2(max(1.0, footprint / texel));
+}
+
+@if(COLIBRI_ATMOSPHERE)
+fn weather(p: vec3<f32>, footprint: f32) -> vec4<f32> {
+    let lod = atmospheric_lod(footprint);
+    let alpha = cloud.radii.w;
+    if alpha >= 1.0 {
+        return textureSampleLevel(next_weather, weather_sampler, p, lod);
+    }
+    let old = textureSampleLevel(weather_field, weather_sampler, p, lod);
+    let updated = textureSampleLevel(next_weather, weather_sampler, p, lod);
+    return mix(old, updated, alpha);
+}
+
+@if(COLIBRI_ATMOSPHERE)
+fn advected_detail(p: vec3<f32>, footprint: f32, mass: f32) -> vec3<f32> {
+    let lod = atmospheric_lod(footprint);
+    let alpha = cloud.radii.w;
+    var drift = textureSampleLevel(next_drift, weather_sampler, p, lod).xyz;
+    if alpha < 1.0 {
+        drift = mix(textureSampleLevel(previous_drift, weather_sampler, p, lod).xyz, drift, alpha);
+    }
+    let shear = 1.0 + 0.25 * saturate((length(p) - cloud.radii.x) / 8000.0);
+    return p - (1000.0 * shear / max(mass, 0.001)) * drift;
 }
 
 fn skew(p: vec3<f32>) -> vec3<f32> {
@@ -94,10 +132,12 @@ fn noise(p: vec3<f32>, scale: f32, footprint: f32) -> vec4<f32> {
     return textureSampleLevel(shape_field, shape_sampler, p / scale, lod);
 }
 
+@if(!COLIBRI_ATMOSPHERE)
 fn active_weather(w: vec4<f32>, ice: bool) -> bool {
     return select(w.x > 0.23, w.z > 0.26, ice);
 }
 
+@if(!COLIBRI_ATMOSPHERE)
 fn liquid_profile(w: vec4<f32>) -> vec2<f32> {
     let convection = smoothstep(0.31, 0.65, w.a + 0.23 * (w.y - 0.5));
     let development = smoothstep(0.16, 0.80, w.y);
@@ -105,6 +145,7 @@ fn liquid_profile(w: vec4<f32>) -> vec2<f32> {
     return vec2<f32>(convection, depth);
 }
 
+@if(!COLIBRI_ATMOSPHERE)
 fn density(
     p: vec3<f32>, radius: f32, w: vec4<f32>, profile: vec2<f32>, footprint: f32,
     ice: bool, details: bool, local_mass: f32,
@@ -168,6 +209,64 @@ fn density(
     let shoulder = mix(0.43, 0.45 + 0.27 * billow.g, convection);
     let top = 1.0 - smoothstep(shoulder, 1.0, h);
     return Sample(LIQUID_EXTINCTION * base * top * condensation * interior, h, mass);
+}
+
+@if(COLIBRI_ATMOSPHERE)
+fn active_weather(w: vec4<f32>, ice: bool) -> bool {
+    return select(w.x > 0.008, w.y > 0.006, ice);
+}
+
+@if(COLIBRI_ATMOSPHERE)
+fn liquid_profile(w: vec4<f32>) -> vec2<f32> {
+    let meters_per_mass = 1000.0 / max(w.x, 0.001);
+    let base = max(0.0, meters_per_mass * w.z - (cloud.layers.x - cloud.radii.x));
+    return vec2<f32>(base, base + meters_per_mass * w.w);
+}
+
+@if(COLIBRI_ATMOSPHERE)
+fn density(
+    p: vec3<f32>, radius: f32, w: vec4<f32>, profile: vec2<f32>, footprint: f32,
+    ice: bool, details: bool, local_mass: f32,
+) -> Sample {
+    let condensate = select(w.x, w.y, ice);
+    if !active_weather(w, ice) {
+        return Sample(0.0, 0.0, -1.0);
+    }
+    let base = select(cloud.layers.x + profile.x, cloud.layers.z, ice);
+    let depth = select(profile.y - profile.x, cloud.layers.w - cloud.layers.z, ice);
+    let h = (radius - base) / max(depth, 1.0);
+    if h <= 0.0 || h >= 1.0 {
+        return Sample(0.0, saturate(h), -1.0);
+    }
+
+    let advected = advected_detail(p, footprint, w.x + w.y);
+    if ice {
+        let q = skew(advected) * vec3<f32>(0.18, 1.0, 0.56);
+        let streak = noise(q, 56000.0, footprint);
+        let sheet = smoothstep(0.0, 0.22, h) * (1.0 - smoothstep(0.36 + 0.25 * streak.r, 1.0, h));
+        let occupied = smoothstep(0.42, 0.73, streak.g + 0.42 * condensate);
+        return Sample(ICE_EXTINCTION * sheet * occupied * saturate(1.45 * condensate), h, -1.0);
+    }
+
+    // Condensate sets the available optical mass. These texture octaves
+    // redistribute it into billows, gaps and entrained edges within the deck.
+    var mass = local_mass;
+    if mass < 0.0 {
+        mass = noise(advected, 87000.0, footprint).r;
+    }
+    let q = skew(advected - (p / radius) * (h * 580.0));
+    let billow = noise(q + vec3<f32>(8573.0, 325.0, 2981.0), 9100.0, footprint);
+    let threshold = mix(0.70, 0.43, smoothstep(0.04, 1.9, condensate));
+    var body = mix(mass, billow.r, 0.46) - threshold - 0.08 * h * h;
+    if details && body > -0.07 && footprint < 1700.0 {
+        let edge = 1.0 - smoothstep(0.035, 0.21, body);
+        let fine = noise(q + 650.0 * billow.gba, 1800.0, footprint);
+        body -= edge * fine.b * 0.13 * (1.0 - smoothstep(210.0, 1700.0, footprint));
+    }
+    let vertical = smoothstep(0.0, 0.19, h) * (1.0 - smoothstep(0.44 + 0.25 * billow.g, 1.0, h));
+    let extinction = LIQUID_EXTINCTION * vertical * smoothstep(-0.02, 0.16, body)
+        * saturate(condensate * 0.8);
+    return Sample(extinction, h, mass);
 }
 
 fn air_transmission(radius: f32, zenith: f32) -> vec3<f32> {
@@ -305,6 +404,7 @@ fn march(ray: Ray, interval: vec2<f32>, ice: bool, result: ptr<function, Integra
             let skip_limit = select(0.18, 0.22, ice);
             let start_cover = select(w.x, w.z, ice);
             var clear = false;
+            @if(!COLIBRI_ATMOSPHERE)
             if orbital == 0.0 && start_cover < skip_limit {
                 let end = weather(cloud.eye.xyz + (start + skip) * ray.direction, sample_width);
                 clear = select(end.x, end.z, ice) < skip_limit;

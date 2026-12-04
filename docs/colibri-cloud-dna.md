@@ -1,9 +1,10 @@
 # Colibri Cloud DNA — isolated experiment
 
 Branch: experiment/colibri-cloud-dna, forked from d684a4a.
-Run normally for the original cloud ray marcher:
+The default renderer now uses [Colibri Atmospheric Field V1](colibri-atmospheric-field.md).
+Select the original procedural cloud density with:
 ```sh
-./run.sh
+IGOR_CLOUD_SOURCE=procedural ./run.sh
 ```
 Enable one analytic test cloud (the procedural global deck is replaced for
 this experiment, not overlaid):

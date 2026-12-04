@@ -4,12 +4,13 @@ mod dna;
 
 use bevy::{
     camera::Exposure,
-    core_pipeline::{schedule::Core3d, Core3dSystems, FullscreenShader},
+    core_pipeline::{Core3dSystems, FullscreenShader, schedule::Core3d},
     diagnostic::FrameCount,
     math::DVec3,
     pbr::resources::AtmosphereTextures,
     prelude::*,
     render::{
+        Extract, ExtractSchedule, RenderApp, RenderStartup,
         diagnostic::RecordDiagnostics,
         render_asset::RenderAssets,
         render_resource::{binding_types::*, *},
@@ -17,7 +18,6 @@ use bevy::{
         sync_world::RenderEntity,
         texture::GpuImage,
         view::{ExtractedView, ViewDepthStencilTexture, ViewTarget},
-        Extract, ExtractSchedule, RenderApp, RenderStartup,
     },
 };
 use world_core::{
@@ -25,7 +25,10 @@ use world_core::{
     runtime::{GridCell, PlanetRoot, ReferenceFrame, WorldCamera},
 };
 
-use super::{CloudFields, CloudMode, CloudVisibility, BASE, TOP};
+use super::{
+    BASE, CloudFields, CloudMode, CloudSource, CloudVisibility, TOP,
+    atmosphere::{self, Atmosphere, FieldCache, FieldPipelines, Snapshot},
+};
 
 const LOWER_TOP: f32 = 4_650.0;
 const UPPER_BASE: f32 = 4_950.0;
@@ -63,6 +66,7 @@ struct CloudCamera {
     sun: Vec3,
     sunlight: Vec3,
     elapsed: f64,
+    detail_wind: Vec3,
     weather: Handle<Image>,
     shape: Handle<Image>,
 }
@@ -79,6 +83,7 @@ fn extract_camera(
     mode: Extract<Res<CloudMode>>,
     fields: Extract<Option<Res<CloudFields>>>,
     time: Extract<Res<Time>>,
+    atmosphere: Extract<Option<Res<Atmosphere>>>,
 ) {
     for (entity, cell, transform, exposure, projection) in &*cameras {
         let active = **mode == CloudMode::Volumetric
@@ -93,8 +98,12 @@ fn extract_camera(
             continue;
         };
 
+        let eye = frame.grid_position_double(cell, transform);
         commands.entity(entity).insert(CloudCamera {
-            eye: frame.grid_position_double(cell, transform),
+            eye,
+            detail_wind: atmosphere.as_ref().map_or(WIND, |field| {
+                field.detail_wind(eye.normalize_or_zero().as_vec3())
+            }),
             rotation: transform.rotation,
             projection: projection.get_clip_from_view(),
             sun: sun.back().as_vec3(),
@@ -136,6 +145,7 @@ struct History {
     frames: [HistoryFrame; 2],
     write: usize,
     previous: Option<Pose>,
+    last_composite: Option<u32>,
     uniform: UniformBuffer<CloudUniform>,
 }
 
@@ -146,7 +156,7 @@ struct Pose {
     elapsed: f64,
     sun: Vec3,
     sunlight: Vec3,
-    frame: u32,
+    detail_wind: Vec3,
 }
 
 impl History {
@@ -180,14 +190,34 @@ impl History {
             }),
             write: 0,
             previous: None,
+            last_composite: None,
             uniform: UniformBuffer::default(),
         }
+    }
+
+    fn needs_march(&self, camera: &CloudCamera, frame: u32, hz: f64) -> bool {
+        hz == 0.0
+            || self
+                .last_composite
+                .is_none_or(|last| last.wrapping_add(1) != frame)
+            || self.previous.as_ref().is_none_or(|last| {
+                let height = (camera.eye.length() - RADIUS - f64::from(TOP)).max(0.0);
+                camera.elapsed - last.elapsed >= 1.0 / hz
+                    || last.eye.distance(camera.eye) > 2.0 + height * 0.00015
+                    || last.rotation.angle_between(camera.rotation).abs() > 0.0007
+                    || last.sun.dot(camera.sun) < 0.99999
+                    || last.sunlight.distance(camera.sunlight)
+                        > 0.002 * camera.sunlight.length().max(0.1)
+                    || last.projection != camera.projection
+            })
     }
 
     fn update(
         &mut self,
         camera: &CloudCamera,
         frame: u32,
+        field_blend: Option<f32>,
+        marching: bool,
         device: &RenderDevice,
         queue: &RenderQueue,
     ) {
@@ -195,7 +225,8 @@ impl History {
             let dt = camera.elapsed - last.elapsed;
             let height = (camera.eye.length() - RADIUS).max(0.0);
             let cut_distance = (height * 0.04).clamp(1_600.0, 60_000.0);
-            last.frame.wrapping_add(1) == frame
+            self.last_composite
+                .is_some_and(|last| last.wrapping_add(1) == frame)
                 && (0.0..=0.25).contains(&dt)
                 && last.rotation.dot(camera.rotation).abs() > 0.88
                 && last.eye.distance(camera.eye) < cut_distance
@@ -206,7 +237,8 @@ impl History {
                 && (last.projection.y_axis.y - camera.projection.y_axis.y).abs() < 0.1
         });
         let previous_projection = previous.map_or(Mat4::IDENTITY, |last| {
-            let wind_motion = WIND.as_dvec3() * (camera.elapsed - last.elapsed);
+            let wind_motion = (0.5 * (camera.detail_wind + last.detail_wind)).as_dvec3()
+                * (camera.elapsed - last.elapsed);
             let delta = (camera.eye - last.eye - wind_motion).as_vec3();
             let rotation = last.rotation.conjugate();
             last.projection * Mat4::from_rotation_translation(rotation, rotation * delta)
@@ -223,22 +255,34 @@ impl History {
                 RADIUS as f32,
                 (RADIUS + WATER_SURFACE_ELEVATION) as f32,
                 RADIUS as f32 + 60_000.0,
-                0.0,
+                field_blend.unwrap_or_default(),
             ),
-            layers: Vec4::new(BASE, LOWER_TOP, UPPER_BASE, TOP) + Vec4::splat(RADIUS as f32),
+            layers: Vec4::new(
+                BASE,
+                if field_blend.is_some() {
+                    UPPER_BASE
+                } else {
+                    LOWER_TOP
+                },
+                UPPER_BASE,
+                TOP,
+            ) + Vec4::splat(RADIUS as f32),
             viewport: self.viewport,
             frame: UVec4::new(frame, u32::from(previous.is_some()), 0, 0),
         });
         self.uniform.write_buffer(device, queue);
-        self.previous = Some(Pose {
-            eye: camera.eye,
-            rotation: camera.rotation,
-            projection: camera.projection,
-            elapsed: camera.elapsed,
-            sun: camera.sun,
-            sunlight: camera.sunlight,
-            frame,
-        });
+        self.last_composite = Some(frame);
+        if marching {
+            self.previous = Some(Pose {
+                eye: camera.eye,
+                rotation: camera.rotation,
+                projection: camera.projection,
+                elapsed: camera.elapsed,
+                sun: camera.sun,
+                sunlight: camera.sunlight,
+                detail_wind: camera.detail_wind,
+            });
+        }
     }
 }
 
@@ -250,9 +294,9 @@ struct CloudPipelines {
     temporal: BindGroupLayoutDescriptor,
     upscale: BindGroupLayoutDescriptor,
     march_ids: [CachedRenderPipelineId; 2],
-    dna: bool,
-    cumulus: bool,
-    field: bool,
+    source: CloudSource,
+    atmospheric: Option<FieldPipelines>,
+    hz: f64,
     temporal_id: CachedRenderPipelineId,
     upscale_ids: [CachedRenderPipelineId; 2],
     atmosphere_sampler: Sampler,
@@ -290,26 +334,56 @@ fn init_pipelines(
     let sample = TextureSampleType::Float { filterable: true };
     let filtering = sampler(SamplerBindingType::Filtering);
     let image = || texture_2d(TextureSampleType::Float { filterable: false });
-    let dna = std::env::var("IGOR_CLOUD_DNA").is_ok_and(|v| v == "1");
-    let profile = std::env::var("IGOR_CLOUD_PROFILE").unwrap_or_default();
-    let cumulus = dna && profile != "bank";
-    let field = cumulus && profile != "humilis";
-    info!("Colibri cloud renderer: {}", if field { "160-cloud fractured humilis field" } else if cumulus { "eight-cloud humilis DNA" } else if dna { "V6 analytic cloud bank" } else { "legacy volume march" });
-    let march = layout(
-        "cloud density and atmosphere",
-        &BindGroupLayoutEntries::sequential(
-            stages,
-            (
-                texture_3d(sample),
-                filtering,
-                texture_cube(sample),
-                filtering,
-                texture_2d(sample),
-                filtering,
-                if field { storage_buffer_read_only::<dna::field::FieldLayout>(false) } else { uniform_buffer::<dna::DnaUniform>(false) },
-            ),
+    let source = CloudSource::selected();
+    let (path, label) = match source {
+        CloudSource::Atmosphere => (
+            "shaders/volumetric_clouds.wesl",
+            "Colibri Atmospheric Field V1",
         ),
-    );
+        CloudSource::Procedural => ("shaders/volumetric_clouds.wesl", "procedural volume march"),
+        CloudSource::DnaBank => ("shaders/cloud_dna.wesl", "V6 analytic cloud bank"),
+        CloudSource::DnaHumilis => ("shaders/cloud_dna_cumulus.wesl", "eight-cloud humilis DNA"),
+        CloudSource::DnaField => (
+            "shaders/cloud_dna_field.wesl",
+            "160-cloud fractured humilis field",
+        ),
+    };
+    info!("Colibri cloud renderer: {label}");
+    let mut density_bindings = BindGroupLayoutEntries::sequential(
+        stages,
+        (
+            texture_3d(sample),
+            filtering,
+            texture_cube(sample),
+            filtering,
+            texture_2d(sample),
+            filtering,
+        ),
+    )
+    .to_vec();
+    match source {
+        CloudSource::Atmosphere => {
+            density_bindings.extend(
+                BindGroupLayoutEntries::with_indices(
+                    stages,
+                    (
+                        (6, texture_cube(sample)),
+                        (7, texture_cube(sample)),
+                        (8, texture_cube(sample)),
+                    ),
+                )
+                .iter()
+                .cloned(),
+            );
+        }
+        CloudSource::DnaField => density_bindings
+            .push(storage_buffer_read_only::<dna::field::FieldLayout>(false).build(6, stages)),
+        CloudSource::DnaBank | CloudSource::DnaHumilis => {
+            density_bindings.push(uniform_buffer::<dna::DnaUniform>(false).build(6, stages))
+        }
+        CloudSource::Procedural => {}
+    }
+    let march = layout("cloud density and atmosphere", &density_bindings);
     let temporal = layout(
         "cloud temporal inputs",
         &BindGroupLayoutEntries::sequential(stages, (image(), image(), image(), image())),
@@ -337,11 +411,14 @@ fn init_pipelines(
                 shader: assets.load(path),
                 entry_point: Some(entry.into()),
                 constants: vec![],
-                shader_defs: if variant == 1 {
-                    vec!["CLOUD_MSAA".into()]
-                } else {
-                    vec![]
-                },
+                shader_defs: [
+                    (variant == 1).then(|| "CLOUD_MSAA".into()),
+                    (entry == "march_clouds" && source == CloudSource::Atmosphere)
+                        .then(|| "COLIBRI_ATMOSPHERE".into()),
+                ]
+                .into_iter()
+                .flatten()
+                .collect(),
                 targets: formats
                     .iter()
                     .map(|&format| {
@@ -359,7 +436,7 @@ fn init_pipelines(
     let march_ids = [0, 1].map(|msaa| {
         pipeline(
             "march_clouds",
-            if field { "shaders/cloud_dna_field.wesl" } else if cumulus { "shaders/cloud_dna_cumulus.wesl" } else if dna { "shaders/cloud_dna.wesl" } else { "shaders/volumetric_clouds.wesl" },
+            path,
             msaa,
             &common[msaa],
             &march,
@@ -394,9 +471,10 @@ fn init_pipelines(
         temporal,
         upscale,
         march_ids,
-        dna,
-        cumulus,
-        field,
+        source,
+        atmospheric: (source == CloudSource::Atmosphere)
+            .then(|| FieldPipelines::new(&assets, &cache, &device)),
+        hz: atmosphere::render_hz(),
         temporal_id,
         upscale_ids,
         atmosphere_sampler: device.create_sampler(&SamplerDescriptor {
@@ -419,6 +497,8 @@ fn render_clouds(
     mut history: Local<Option<History>>,
     mut dna_cache: Local<Option<dna::DnaCache>>,
     mut field_cache: Local<Option<dna::field::FieldCache>>,
+    mut atmospheric_cache: Local<Option<FieldCache>>,
+    snapshot: Option<Res<Snapshot>>,
     mut ctx: RenderContext,
     gpu: Res<RenderDevice>,
     queue: Res<RenderQueue>,
@@ -430,15 +510,18 @@ fn render_clouds(
     let entity = view.entity();
     let (camera, view, target, depths, atmosphere, msaa) = view.into_inner();
     let variant = usize::from(msaa.samples() > 1);
-    let (Some(march), Some(resolve), Some(upscale), Some(shape), Some(weather)) = (
+    let (Some(march), Some(resolve), Some(upscale), Some(shape)) = (
         cache.get_render_pipeline(pipelines.march_ids[variant]),
         cache.get_render_pipeline(pipelines.temporal_id),
         cache.get_render_pipeline(pipelines.upscale_ids[variant]),
         images.get(&camera.shape),
-        images.get(&camera.weather),
     ) else {
         return;
     };
+    let weather = images.get(&camera.weather);
+    if pipelines.atmospheric.is_none() && weather.is_none() {
+        return;
+    }
     let viewport = view.viewport;
     if viewport.z == 0 || viewport.w == 0 {
         return;
@@ -453,20 +536,36 @@ fn render_clouds(
         *history = Some(History::new(&gpu, entity, viewport, target_id));
     }
     let history = history.as_mut().unwrap();
-    history.update(camera, frame.0, &gpu, &queue);
-    let wind = (WIND.as_dvec3()*camera.elapsed).as_vec3();
-    let dna_binding = if pipelines.field {
-        let field = field_cache.get_or_insert_with(|| dna::field::FieldCache::new(camera.eye.as_vec3(), camera.rotation, wind));
-        field.update(camera.sun, &gpu, &queue);
-        field.binding()
+    let atmospheric_views = if let Some(pipelines) = &pipelines.atmospheric {
+        let Some(snapshot) = snapshot.as_ref() else {
+            return;
+        };
+        let field =
+            atmospheric_cache.get_or_insert_with(|| FieldCache::new(&gpu, &queue, snapshot));
+        if !field.update(
+            snapshot,
+            camera.elapsed,
+            &mut ctx,
+            &gpu,
+            &queue,
+            &cache,
+            pipelines,
+        ) {
+            return;
+        }
+        Some(field.views(snapshot, camera.elapsed))
     } else {
-        let dna = dna_cache.get_or_insert_with(|| dna::DnaCache::new(
-            pipelines.dna, pipelines.cumulus, camera.eye.as_vec3(), camera.rotation, wind,
-        ));
-        dna.update(camera.sun, &gpu, &queue);
-        dna.binding()
+        None
     };
-
+    let marching = history.needs_march(camera, frame.0, pipelines.hz);
+    history.update(
+        camera,
+        frame.0,
+        atmospheric_views.as_ref().map(|(_, alpha)| *alpha),
+        marching,
+        &gpu,
+        &queue,
+    );
     let make_group = |layout: &BindGroupLayoutDescriptor, entries: &[BindGroupEntry]| {
         gpu.create_bind_group(
             layout.label.as_ref(),
@@ -484,54 +583,119 @@ fn render_clouds(
         &pipelines.resolve_uniform,
         &BindGroupEntries::sequential((uniform,)),
     );
-    let density = make_group(
-        &pipelines.march,
-        &BindGroupEntries::sequential((
-            &shape.texture_view,
-            &shape.sampler,
-            &weather.texture_view,
-            &weather.sampler,
-            &atmosphere.transmittance_lut.default_view,
-            &pipelines.atmosphere_sampler,
-            dna_binding,
-        )),
-    );
-    let current = &history.frames[history.write];
-    let previous = &history.frames[1 - history.write];
-    let temporal = make_group(
-        &pipelines.temporal,
-        &BindGroupEntries::sequential((
-            &history.raw,
-            &current.distances,
-            &previous.radiance,
-            &previous.distances,
-        )),
-    );
+    let diagnostics = ctx.diagnostic_recorder();
+    let diagnostics = diagnostics.as_deref();
+    let overall = (pipelines.source == CloudSource::Atmosphere)
+        .then(|| diagnostics.time_span(ctx.command_encoder(), "atmospheric_cloud_rendering"));
+
+    if marching {
+        let density = if let Some(([previous, current, previous_flow, current_flow], _)) =
+            atmospheric_views
+        {
+            let sampler = &pipelines.atmospheric.as_ref().unwrap().sampler;
+            make_group(
+                &pipelines.march,
+                &BindGroupEntries::sequential((
+                    &shape.texture_view,
+                    &shape.sampler,
+                    previous,
+                    sampler,
+                    &atmosphere.transmittance_lut.default_view,
+                    &pipelines.atmosphere_sampler,
+                    current,
+                    previous_flow,
+                    current_flow,
+                )),
+            )
+        } else {
+            let weather = weather.unwrap();
+            let wind = (WIND.as_dvec3() * camera.elapsed).as_vec3();
+            let dna_binding = match pipelines.source {
+                CloudSource::DnaField => {
+                    let field = field_cache.get_or_insert_with(|| {
+                        dna::field::FieldCache::new(camera.eye.as_vec3(), camera.rotation, wind)
+                    });
+                    field.update(camera.sun, &gpu, &queue);
+                    Some(field.binding())
+                }
+                CloudSource::DnaBank | CloudSource::DnaHumilis => {
+                    let dna = dna_cache.get_or_insert_with(|| {
+                        dna::DnaCache::new(
+                            true,
+                            pipelines.source == CloudSource::DnaHumilis,
+                            camera.eye.as_vec3(),
+                            camera.rotation,
+                            wind,
+                        )
+                    });
+                    dna.update(camera.sun, &gpu, &queue);
+                    Some(dna.binding())
+                }
+                _ => None,
+            };
+            let mut entries = BindGroupEntries::sequential((
+                &shape.texture_view,
+                &shape.sampler,
+                &weather.texture_view,
+                &weather.sampler,
+                &atmosphere.transmittance_lut.default_view,
+                &pipelines.atmosphere_sampler,
+            ))
+            .to_vec();
+            if let Some(resource) = dna_binding {
+                entries.push(BindGroupEntry {
+                    binding: 6,
+                    resource,
+                });
+            }
+            make_group(&pipelines.march, &entries)
+        };
+        let current = &history.frames[history.write];
+        let previous = &history.frames[1 - history.write];
+        let temporal = make_group(
+            &pipelines.temporal,
+            &BindGroupEntries::sequential((
+                &history.raw,
+                &current.distances,
+                &previous.radiance,
+                &previous.distances,
+            )),
+        );
+
+        draw(
+            &mut ctx,
+            if matches!(
+                pipelines.source,
+                CloudSource::Atmosphere | CloudSource::Procedural
+            ) {
+                "cloud_ray_march"
+            } else {
+                "cloud_dna_integrate"
+            },
+            march,
+            &common,
+            &density,
+            &[
+                attachment(&history.raw, true),
+                attachment(&current.distances, true),
+            ],
+            None,
+        );
+        draw(
+            &mut ctx,
+            "cloud_temporal_resolve",
+            resolve,
+            &resolve_layout,
+            &temporal,
+            &[attachment(&current.radiance, true)],
+            None,
+        );
+        history.write = 1 - history.write;
+    }
+    let finished = &history.frames[1 - history.write];
     let upsample = make_group(
         &pipelines.upscale,
-        &BindGroupEntries::sequential((&current.radiance, &current.distances)),
-    );
-
-    draw(
-        &mut ctx,
-        if pipelines.dna { "cloud_dna_integrate" } else { "cloud_ray_march" },
-        march,
-        &common,
-        &density,
-        &[
-            attachment(&history.raw, true),
-            attachment(&current.distances, true),
-        ],
-        None,
-    );
-    draw(
-        &mut ctx,
-        "cloud_temporal_resolve",
-        resolve,
-        &resolve_layout,
-        &temporal,
-        &[attachment(&current.radiance, true)],
-        None,
+        &BindGroupEntries::sequential((&finished.radiance, &finished.distances)),
     );
     draw(
         &mut ctx,
@@ -542,7 +706,9 @@ fn render_clouds(
         &[attachment(target.main_texture_view(), false)],
         Some(viewport),
     );
-    history.write = 1 - history.write;
+    if let Some(span) = overall {
+        span.end(ctx.command_encoder());
+    }
 }
 
 fn attachment(view: &TextureView, clear: bool) -> Option<RenderPassColorAttachment<'_>> {

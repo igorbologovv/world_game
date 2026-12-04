@@ -169,9 +169,13 @@ fn cloud_altitude_sweep() {
                     }
                 }
             }
-            let march = "render/cloud_ray_march/elapsed_gpu";
+            let march = if std::env::var("IGOR_CLOUD_DNA").as_deref() == Ok("1") {
+                "/cloud_dna_integrate/elapsed_gpu"
+            } else {
+                "/cloud_ray_march/elapsed_gpu"
+            };
             assert_eq!(
-                times.contains_key(march),
+                times.keys().any(|path| path.ends_with(march)),
                 mode == "volumetric",
                 "{name} {mode}: expected GPU timestamp availability to match the renderer"
             );
@@ -225,6 +229,24 @@ fn cloud_altitude_sweep() {
                 );
             } else {
                 render_frame(&mut app);
+            }
+        }
+        if atmospheric_field_enabled() {
+            let diagnostics = app.world().resource::<DiagnosticsStore>();
+            for (name, unit) in [
+                ("atmosphere/global_cpu_ms", "ms"),
+                ("atmosphere/regional_cpu_ms", "ms"),
+                ("atmosphere/coefficient_bytes", "B"),
+                ("atmosphere/cache_bytes", "B"),
+                ("atmosphere/cache_reuse_ratio", ""),
+                ("render/atmospheric_field_reconstruction/elapsed_gpu", "ms"),
+            ] {
+                let average = diagnostics
+                    .get(&bevy::diagnostic::DiagnosticPath::new(name))
+                    .and_then(|d| d.average())
+                    .unwrap_or_else(|| panic!("missing atmospheric diagnostic {name}"));
+                assert!(average.is_finite(), "non-finite atmospheric diagnostic {name}");
+                println!("cloud passage {name} {average:.3} {unit}");
             }
         }
     }
@@ -338,6 +360,11 @@ fn capture_celestial_cycle(app: &mut App, target: &Handle<Image>, output: &Path)
     );
 }
 
+fn atmospheric_field_enabled() -> bool {
+    std::env::var("IGOR_CLOUD_DNA").as_deref() != Ok("1")
+        && std::env::var("IGOR_CLOUD_SOURCE").as_deref() != Ok("procedural")
+}
+
 fn assert_cloud_pipelines(app: &App, experimental: bool) {
     let labels: &[&str] = if experimental {
         &["march_clouds", "resolve_clouds", "upscale_clouds"]
@@ -349,6 +376,15 @@ fn assert_cloud_pipelines(app: &App, experimental: bool) {
         .resource::<AssetServer>()
         .load("shaders/planet_clouds.wesl");
     let cache = app.sub_app(RenderApp).world().resource::<PipelineCache>();
+    if experimental && atmospheric_field_enabled() {
+        for entry in ["reconstruct_atmosphere", "downsample_atmosphere"] {
+            assert!(cache.pipelines().any(|pipeline| {
+                matches!(&pipeline.descriptor, PipelineDescriptor::ComputePipelineDescriptor(d)
+                    if d.entry_point.as_deref() == Some(entry))
+                    && matches!(pipeline.state, CachedPipelineState::Ok(_))
+            }), "{entry} did not compile");
+        }
+    }
     for label in labels {
         let mut ready = false;
         for pipeline in cache.pipelines() {

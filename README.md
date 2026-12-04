@@ -17,6 +17,10 @@ zooms in at the destination. Dry ground lands the explorer, and ocean or river
 targets put the explorer in flight above the surface. A plain click starts
 normal travel.
 
+[Colibri Atmospheric Field V1](docs/colibri-atmospheric-field.md) drives
+planetary clouds. F6 cycles the cloud render modes. The launch settings
+include the previous procedural source for comparison.
+
 The launcher uses `cargo run` internally to resolve the shared Bevy library
 and uses this checkout's own `target` directory. Logs are written to
 `/tmp/colibri-plant-dna.log`.

@@ -1,5 +1,6 @@
 //! The transparent planet-centered cloud volume.
 
+mod atmosphere;
 mod fields;
 mod volumetric;
 
@@ -29,7 +30,35 @@ pub(super) fn install(app: &mut App) {
         .init_resource::<CloudMode>()
         .add_systems(Startup, spawn.after(WorldReady))
         .add_systems(Update, select_renderer);
+    if CloudSource::selected() == CloudSource::Atmosphere {
+        atmosphere::install(app);
+    }
     volumetric::install(app);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CloudSource {
+    Atmosphere,
+    Procedural,
+    DnaBank,
+    DnaHumilis,
+    DnaField,
+}
+
+impl CloudSource {
+    fn selected() -> Self {
+        if std::env::var("IGOR_CLOUD_DNA").as_deref() == Ok("1") {
+            match std::env::var("IGOR_CLOUD_PROFILE").as_deref() {
+                Ok("bank") => Self::DnaBank,
+                Ok("humilis") => Self::DnaHumilis,
+                _ => Self::DnaField,
+            }
+        } else if std::env::var("IGOR_CLOUD_SOURCE").as_deref() == Ok("procedural") {
+            Self::Procedural
+        } else {
+            Self::Atmosphere
+        }
+    }
 }
 
 #[derive(Default, Resource, Clone, Copy, PartialEq, Eq)]

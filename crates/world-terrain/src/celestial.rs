@@ -21,7 +21,7 @@ use world_core::{
     runtime::{CameraMotion, WorldMovement, GridCell, PlanetRoot, ReferenceFrame, WorldCamera, WorldReady},
 };
 
-const DAY: f64 = 86_400.0;
+pub(super) const DAY: f64 = 86_400.0;
 const YEAR: f64 = 365.25 * DAY;
 const STAR_DISTANCE: f64 = 149.6e9;
 // Planet-fixed +Y at the epoch is the spin axis; all orbit angles are radians.
@@ -58,8 +58,8 @@ struct Moon(usize);
 struct Moonlight(usize);
 
 #[derive(Resource, Default)]
-struct Clock {
-    seconds: f64,
+pub(super) struct Clock {
+    pub(super) seconds: f64,
     rate: usize,
     paused: bool,
 }
