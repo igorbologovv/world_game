@@ -1,8 +1,11 @@
 // Experimental analytic cloud: no regular density march. Each intersected
 // compact billow contributes its optical-depth integral to ordered depth slices.
 // Lighting is approximated within each slice; overlap extinction is additive.
+// A shared turbulent coordinate field bends the ray through the DNA skeleton.
 import bevy_core_pipeline::fullscreen_vertex_shader::FullscreenVertexOutput;
 import super::cloud_view::{cloud, view_ray, scene_view_depth, orbital_cloud_weight, NO_OCCLUDER};
+@group(1) @binding(0) var shape_field: texture_3d<f32>;
+@group(1) @binding(1) var shape_sampler: sampler;
 @group(1) @binding(4) var air_field: texture_2d<f32>;
 @group(1) @binding(5) var air_sampler: sampler;
 const GROUPS:u32=8u;
@@ -12,6 +15,36 @@ const SLICES:u32=24u;
 const SUPPORT:f32=1.0;
 const CORE2:f32=0.64*0.64;
 const CACHE_RADIUS:f32=0.80;
+// Each component of the displacement is at most 73 m, hence its
+// Euclidean norm is <=126.44 m. All traversal bounds include the margin.
+const WARP_BOUND:f32=132.0;
+struct WarpedSegment {
+ origin_gain:vec4<f32>, // relative to the advected eye, w = density multiplier
+ direction_length:vec4<f32>, // unit direction, length in warped coordinates
+}
+fn cloud_noise(p:vec3<f32>,period:f32,footprint:f32)->vec4<f32>{
+ let lod=log2(max(1.0,footprint*64.0/period));
+ return textureSampleLevel(shape_field,shape_sampler,p/period,lod);
+}
+fn turbulence(p:vec3<f32>,footprint:f32)->vec4<f32>{
+ // Advected planet coordinates, shared across every lobe and every view.
+ // The texture has four/eight-cell billows per period, so these periods
+ // create features around 180-360 m, 55-110 m and 20-40 m.
+ let q=p-dna.root.xyz;
+ let broad=cloud_noise(q+vec3<f32>(71.0,193.0,311.0),1440.0,footprint);
+ let middle=cloud_noise(q+vec3<f32>(413.0,59.0,137.0)+(broad.rga-0.5)*85.0,440.0,footprint);
+ let fine=cloud_noise(q+vec3<f32>(29.0,177.0,63.0)+(middle.rga-0.5)*26.0,152.0,footprint);
+ let a=1.0-smoothstep(90.0,420.0,footprint);
+ let b=1.0-smoothstep(25.0,110.0,footprint);
+ let c=1.0-smoothstep(8.0,38.0,footprint);
+ let displacement=(broad.rga*2.0-1.0)*(48.0*a)
+     +(middle.agr*2.0-1.0)*(18.0*b)+(fine.gar*2.0-1.0)*(7.0*c);
+ // Erode in low-density eddies, leaving condensed regions largely intact.
+ let erosion=smoothstep(0.31,0.70,0.55*middle.b+0.45*fine.b);
+ let gain=clamp(1.0+(broad.a-0.5)*0.38*a
+     -(0.10+0.38*erosion)*b+(fine.r-0.5)*0.24*c,0.52,1.22);
+ return vec4<f32>(displacement,gain);
+}
 struct DnaUniform{
  root:vec4<f32>,
  groups:array<vec4<f32>,8>,
@@ -160,34 +193,43 @@ fn lighting(index:u32,local:vec3<f32>,radius:f32,peak:f32,sun:vec3<f32>,direct:v
  return ambient*sky_visibility+direct*(beam*phase.x+multiple+edge_light);
 }
 fn add_lobe(index:u32,fraction:f32,eye:vec3<f32>,dir:vec3<f32>,range:vec2<f32>,step_size:f32,
- direct:vec3<f32>,ambient:vec3<f32>,phase:vec2<f32>,bins:ptr<function,array<vec4<f32>,24>>){
+ direct:vec3<f32>,ambient:vec3<f32>,phase:vec2<f32>,
+ segments:ptr<function,array<WarpedSegment,24>>,bins:ptr<function,array<vec4<f32>,24>>){
  if fraction<=0.0{return;}
  let c=dna.centers[index];let rel=c.xyz-eye;
- let interval=ball_span(rel,c.w*SUPPORT,dir);
+ // Conservative sphere of the deformed primitive. Its real density is
+ // evaluated in the common warped coordinate field below.
+ let interval=ball_span(rel,c.w+WARP_BOUND,dir);
  let lo=max(interval.x,range.x);let hi=min(interval.y,range.y);
  if hi<=lo{return;}
- let mid=dot(rel,dir);let off=rel-dir*mid;
  let peak=dna.properties[index].x;
- let impact=dot(off,off)/(c.w*c.w);
- if impact>=1.0{return;}
- let amp=fraction*peak*c.w;
  let first=min(SLICES-1u,u32(max(0.0,floor((lo-range.x)/step_size))));
  let last=min(SLICES-1u,u32(max(0.0,floor((hi-range.x)/step_size))));
- var a=lo;
  for(var k=first;k<=last;k+=1u){
-  let b=min(hi,range.x+f32(k+1u)*step_size);
+  let segment=(*segments)[k];
+  let length_w=segment.direction_length.w;
+  let ray_w=segment.direction_length.xyz;
+  let local_rel=rel-segment.origin_gain.xyz;
+  let mid=dot(local_rel,ray_w);
+  let off=local_rel-ray_w*mid;
+  let impact=dot(off,off)/(c.w*c.w);
+  if impact>=1.0{continue;}
+  let half=sqrt(max(0.0,1.0-impact))*c.w;
+  let a=max(0.0,mid-half);let b=min(length_w,mid+half);
   if b<=a{continue;}
-  let tau=max(0.0,amp*compact_integral(impact,(a-mid)/c.w,(b-mid)/c.w));
-  if tau>1e-5{
-   // Weight the scattering source toward the viewer-facing side of an
-   // optically thick interval; sampling its center washes out the billows.
-   let f=clamp(0.5/(1.0+0.35*tau),0.12,0.5);
-   let t=mix(a,b,f);
-   let local=dir*t-rel;
-   let light=lighting(index,local,c.w,peak,cloud.sun.xyz,direct,ambient,phase);
-   (*bins)[k]+=vec4<f32>(light*tau,tau);
-  }
-  a=b;
+  // Exact integral for each straight segment of the warped ray. Correct
+  // its coordinate-space length back to physical travel in the medium.
+  let gain=segment.origin_gain.w;
+  let tau=fraction*peak*c.w*gain*step_size/max(length_w,1e-4)
+      *compact_integral(impact,(a-mid)/c.w,(b-mid)/c.w);
+  if tau<=1e-5{continue;}
+  let f=clamp(0.5/(1.0+0.35*tau),0.12,0.5);
+  let local=ray_w*mix(a,b,f)-local_rel;
+  // Approximate solar attenuation in the deformed local coordinates.
+  // The shared coarse shadow cache is still valid as a low-frequency
+  // approximation; the local kernel now supplies irregular billow shading.
+  let light=lighting(index,local,c.w,peak*gain,cloud.sun.xyz,direct,ambient,phase);
+  (*bins)[k]+=vec4<f32>(light*tau,tau);
  }
 }
 @fragment
@@ -199,7 +241,7 @@ fn march_clouds(input:FullscreenVertexOutput)->Fragment{
  if orbital<1.0{depth=scene_view_depth(input.uv);}
  let clear=Fragment(vec4<f32>(0.0),vec2<f32>(0.0,depth));
  let eye=cloud.eye.xyz-cloud.wind_offset.xyz;
- var range=ball_span(dna.root.xyz-eye,dna.root.w,dir);
+ var range=ball_span(dna.root.xyz-eye,dna.root.w+WARP_BOUND,dir);
  range.x=max(range.x,0.0);
  range.y=min(range.y,depth/max(-p_view.z,1e-5));
  let line=sphere_line(cloud.eye.xyz,cloud.eye.w,dir);
@@ -211,7 +253,7 @@ fn march_clouds(input:FullscreenVertexOutput)->Fragment{
  var tight=vec2<f32>(range.y,range.x);
  for(var g=0u;g<GROUPS;g+=1u){
   let group=dna.groups[g];
-  let span=ball_span(group.xyz-eye,group.w,dir);
+  let span=ball_span(group.xyz-eye,group.w+WARP_BOUND,dir);
   let a=max(span.x,range.x);let b=min(span.y,range.y);
   if b>a{tight.x=min(tight.x,a);tight.y=max(tight.y,b);}
  }
@@ -230,16 +272,32 @@ fn march_clouds(input:FullscreenVertexOutput)->Fragment{
  var bins:array<vec4<f32>,24>;
  let focal=0.25*max(f32(cloud.viewport.z)/max(cloud.view_from_clip[0].x,1e-5),
                    f32(cloud.viewport.w)/max(cloud.view_from_clip[1].y,1e-5));
+ // Sample the continuous deformation once per ray boundary, not once per
+ // lobe. Adjacent intervals share their endpoints, so there are no gaps.
+ // Filtering depends on projected texel size, never on a frame seed.
+ let footprint=max(1.0,(range.x+range.y)*0.5/max(focal,1.0));
+ var segments:array<WarpedSegment,24>;
+ var previous=turbulence(eye+dir*range.x,footprint);
+ for(var k=0u;k<SLICES;k+=1u){
+  let a=range.x+f32(k)*step_size;
+  let next=turbulence(eye+dir*(a+step_size),footprint);
+  let origin=dir*a+previous.xyz;
+  let delta=dir*step_size+next.xyz-previous.xyz;
+  let len=max(length(delta),1e-4);
+  segments[k]=WarpedSegment(vec4<f32>(origin,0.5*(previous.w+next.w)),
+     vec4<f32>(delta/len,len));
+  previous=next;
+ }
  for(var g=0u;g<GROUPS;g+=1u){
   let group=dna.groups[g];let rel=group.xyz-eye;
-  let interval=ball_span(rel,group.w,dir);
+  let interval=ball_span(rel,group.w+WARP_BOUND,dir);
   if min(interval.y,range.y)<=max(interval.x,range.x){continue;}
   let pixels=group.w*focal/max(length(rel)-group.w,1.0);
   let detail=smoothstep(3.0,12.0,pixels);
-  if detail<1.0{add_lobe(FINE+g,1.0-detail,eye,dir,range,step_size,direct,ambient,phase,&bins);}
+  if detail<1.0{add_lobe(FINE+g,1.0-detail,eye,dir,range,step_size,direct,ambient,phase,&segments,&bins);}
   if detail>0.0{
    for(var j=0u;j<CHILDREN;j+=1u){
-    add_lobe(g*CHILDREN+j,detail,eye,dir,range,step_size,direct,ambient,phase,&bins);
+    add_lobe(g*CHILDREN+j,detail,eye,dir,range,step_size,direct,ambient,phase,&segments,&bins);
    }
   }
  }

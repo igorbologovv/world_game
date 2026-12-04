@@ -59,3 +59,19 @@ is 14992 bytes, within a 16 KiB minimum uniform binding limit. All coefficients
 are generated once, no external assets required. The old global cloud path is
 unchanged. Day/night and atmosphere are still handled by the existing renderer.
 No claim of photorealism or measured speed until Vulkan testing.
+
+## V3: continuous turbulent deformation
+The compact V2 billows looked like smooth marshmallows. V3 bends the
+coordinates through a shared advected 3D field, using the existing filtered
+shape texture at three spatial scales (1440, 440 and 152 m texture periods).
+The maximum displacement is conservatively bounded by 132 m. The traversal
+expands all relevant bounding spheres by that amount. Each of the 24 ordered
+ray intervals uses a linear approximation of the deformation between shared
+endpoints, with analytic compact-kernel integration and a correction for
+warped path length. Optical density is also modulated by coherent erosion.
+Only 25 turbulence evaluations per intersecting ray, shared across all
+224 lobes. The old CPU sunlight cache remains an approximation of the
+undeformed skeleton; local self attenuation is computed at the warped point.
+The finest spatial frequencies can be undersampled by the 24 depth intervals.
+No additional textures, uniform fields or lobe count. This is a visual and
+performance experiment; shader compilation and GPU validation remain pending.
