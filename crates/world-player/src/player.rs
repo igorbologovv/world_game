@@ -777,23 +777,27 @@ pub(super) const WALK_CONTROLS: &str = "F: fly     R: center on explorer     WAS
 const SWIM_CONTROLS: &str = "Swimming     WASD: swim     F: fly     R: center on explorer     V: switch view\nRight-drag: look     Scroll: zoom     T: free camera";
 const FLIGHT_CONTROLS: &str = "Flying     WASD: steer     Space: rise     Ctrl: descend     Shift: boost\nF: land     R: center on explorer     Right-drag: look     Scroll: zoom     V: switch view\nCtrl+Click: debug map teleport     F9: save spawn";
 const WET_FLIGHT_CONTROLS: &str = "Flying     WASD: steer     Space: rise     Ctrl: descend     Shift: boost\nFind dry ground to land     R: center on explorer     Right-drag: look     Scroll: zoom     V: switch view\nCtrl+Click: debug map teleport     F9: save spawn";
-const FREE_CONTROLS: &str = "Free camera     Arrow keys: move     Page Up / Down: rise / descend     Mouse: look\nR: return to explorer     F: toggle explorer flight     T: exit free camera";
+const FREE_CONTROLS: &str = "WASD / arrows: move     Space / Ctrl: rise / descend     Mouse: look\n[ / ]: speed     Shift: 5x boost     Home: reset speed     R / T: return to explorer";
 
 #[derive(Component)]
 pub(super) struct Controls;
 
 pub(super) fn update_controls(
     player: Query<&Player>,
-    camera: Query<&WorldCamera>,
+    camera: Query<(&WorldCamera, &DebugCameraController)>,
     mut label: Query<&mut Text, With<Controls>>,
 ) {
-    let (Ok(player), Ok(camera), Ok(mut label)) =
+    let (Ok(player), Ok((camera, debug)), Ok(mut label)) =
         (player.single(), camera.single(), label.single_mut())
     else {
         return;
     };
     let text = if *camera == WorldCamera::Free {
-        FREE_CONTROLS
+        let speed = debug.effective_speed();
+        let text = format!("{} camera     {:.0} m/s ({:.2} km/s)\n{}", 
+            if debug.boost { "Rocket" } else { "Free" }, speed, speed / 1000.0, FREE_CONTROLS);
+        if label.0 != text { label.0 = text; }
+        return;
     } else {
         match &player.flight {
             Some(Flight { can_land: true }) => FLIGHT_CONTROLS,
