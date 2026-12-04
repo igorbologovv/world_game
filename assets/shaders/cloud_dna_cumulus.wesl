@@ -22,6 +22,9 @@ fn recipe_vector(v:vec3<f32>)->vec3<f32>{
  let vertical=dna.up.xyz*dot(v,dna.up.xyz);
  return (v-vertical)/HORIZONTAL_SCALE+vertical/VERTICAL_SCALE;
 }
+fn ellipsoid_vector(v:vec3<f32>,ratio:f32)->vec3<f32>{
+ return v+dna.up.xyz*dot(v,dna.up.xyz)*(1.0/ratio-1.0);
+}
 fn physical_vector(v:vec3<f32>)->vec3<f32>{
  let vertical=dna.up.xyz*dot(v,dna.up.xyz);
  return (v-vertical)*HORIZONTAL_SCALE+vertical*VERTICAL_SCALE;
@@ -63,7 +66,10 @@ fn turbulence(p:vec3<f32>,footprint:f32)->vec4<f32>{
  let broken_gain=gain*holes*mix(fringe,1.0,smoothstep(0.35,0.85,holes));
  // A gently irregular condensation floor. Unlike clipping spheres,
  // this fades density across a common altitude band.
- return vec4<f32>(displacement,broken_gain);
+ // Keep the vertical displacement much smaller than the horizontal one:
+ // a 40 m vertical perturbation would swallow the shallow condensation bed.
+ let warp=displacement-dna.up.xyz*dot(displacement,dna.up.xyz)*0.63;
+ return vec4<f32>(warp,broken_gain);
 }
 struct DnaUniform{
  root:vec4<f32>,
@@ -195,15 +201,21 @@ fn compact_depth(rel:vec3<f32>,radius:f32,peak:f32,dir:vec3<f32>,lo:f32,hi:f32)-
  let a=max((lo-mid)/radius,-half);let b=min((hi-mid)/radius,half);
  return peak*radius*compact_integral(impact,a,b);
 }
+fn ellipsoid_depth(index:u32,local:vec3<f32>,sun:vec3<f32>,peak:f32)->f32{
+ let ratio=dna.properties[index].z;
+ let ray=ellipsoid_vector(sun,ratio);
+ let speed=max(length(ray),1e-6);
+ return compact_depth(-ellipsoid_vector(local,ratio),dna.centers[index].w,peak/speed,ray/speed,0.0,1e9);
+}
 fn cache_plane(v:vec4<f32>,q:vec2<f32>)->f32{
  return mix(mix(v.x,v.y,q.x),mix(v.z,v.w,q.x),q.y);
 }
 fn lighting(index:u32,local:vec3<f32>,radius:f32,peak:f32,sun:vec3<f32>,direct:vec3<f32>,ambient:vec3<f32>,phase:vec2<f32>)->vec3<f32>{
- let q=clamp(local/(radius*CACHE_RADIUS)*0.5+0.5,vec3<f32>(0.0),vec3<f32>(1.0));
+ let ratio=dna.properties[index].z;
+ let local_e=ellipsoid_vector(local,ratio);
+ let q=clamp(local_e/(radius*CACHE_RADIUS)*0.5+0.5,vec3<f32>(0.0),vec3<f32>(1.0));
  let other=mix(cache_plane(dna.shadows_lo[index],q.xy),cache_plane(dna.shadows_hi[index],q.xy),q.z);
- let sun_recipe=recipe_vector(sun);
- let sun_scale=max(length(sun_recipe),1e-6);
- let self_depth=compact_depth(-local,radius,peak*DENSITY_SCALE/sun_scale,sun_recipe/sun_scale,0.0,1e9);
+ let self_depth=ellipsoid_depth(index,local,sun,peak);
  // Recover shadows from dominant cores missed by the coarse corner cache.
  var core_shadow=0.0;
  if index<FINE{
@@ -213,16 +225,20 @@ fn lighting(index:u32,local:vec3<f32>,radius:f32,peak:f32,sun:vec3<f32>,direct:v
    let i=first+j;
    if i==index{continue;}
    let c=dna.centers[i];
-   let rel=c.xyz-p;
-   let mid=dot(rel,sun);
-   let perpendicular=rel-sun*mid;
+   let ratio_i=dna.properties[i].z;
+   let rel=ellipsoid_vector(c.xyz-p,ratio_i);
+   let sun_e=ellipsoid_vector(sun,ratio_i);
+   let speed=max(length(sun_e),1e-6);
+   let ray=sun_e/speed;
+   let mid=dot(rel,ray);
+   let perpendicular=rel-ray*mid;
    let impact=dot(perpendicular,perpendicular)/(c.w*c.w);
    if impact>=1.0{continue;}
    let half=c.w*sqrt(max(0.0,1.0-impact));
    let a=max(0.0,mid-half);let b=mid+half;
    if b<=a{continue;}
    let q=(0.5*(a+b)-mid)/c.w;
-   core_shadow+=(b-a)*dna.properties[i].x*kernel(impact+q*q)*0.72;
+   core_shadow+=(b-a)*dna.properties[i].x*kernel(impact+q*q)*0.72/speed;
   }
  }
  let tau=max(0.0,max(other,core_shadow)+self_depth);
@@ -231,7 +247,8 @@ fn lighting(index:u32,local:vec3<f32>,radius:f32,peak:f32,sun:vec3<f32>,direct:v
  // contrast of the condensed edge and a dim, cool shadowed interior.
  let diffuse=exp(-0.19*tau);
  let multiple=(0.125+phase.y)*diffuse*(1.0-beam);
- let normal=local/max(length(local),1e-5);
+ let gradient=ellipsoid_vector(local_e,ratio);
+ let normal=gradient/max(length(gradient),1e-5);
  let facing=max(0.0,dot(normal,sun));
  let edge_light=0.025*facing*exp(-0.65*self_depth)*exp(-0.4*other);
  let sky_visibility=0.36+0.64*exp(-0.14*tau);
@@ -242,9 +259,15 @@ fn add_lobe(index:u32,fraction:f32,eye:vec3<f32>,dir:vec3<f32>,range:vec2<f32>,s
  segments:ptr<function,array<WarpedSegment,24>>,bins:ptr<function,array<vec4<f32>,24>>){
  if fraction<=0.0{return;}
  let c=dna.centers[index];let rel=c.xyz-eye;
- // Conservative sphere of the deformed primitive. Its real density is
- // evaluated in the common warped coordinate field below.
- let interval=ball_span(rel,c.w+WARP_BOUND,dir);
+ let ratio=dna.properties[index].z;
+ // Enclose the warped ellipsoid by a slightly enlarged ellipsoid.
+ // Minkowski sum with the warp sphere is conservatively enclosed by
+ // scaling all axes by 1+WARP_BOUND/min_axis.
+ let dir_e=ellipsoid_vector(dir,ratio);
+ let speed_e=max(length(dir_e),1e-6);
+ let oblate=ball_span(ellipsoid_vector(rel,ratio),c.w+WARP_BOUND/ratio,dir_e/speed_e)/speed_e;
+ let sphere=ball_span(rel,c.w+WARP_BOUND,dir);
+ let interval=vec2<f32>(max(oblate.x,sphere.x),min(oblate.y,sphere.y));
  let lo=max(interval.x,range.x);let hi=min(interval.y,range.y);
  if hi<=lo{return;}
  let peak=dna.properties[index].x;
@@ -256,24 +279,29 @@ fn add_lobe(index:u32,fraction:f32,eye:vec3<f32>,dir:vec3<f32>,range:vec2<f32>,s
   let length_w=segment.direction_length.w;
   let ray_w=segment.direction_length.xyz;
   let local_rel=rel-segment.origin_gain.xyz;
-  let mid=dot(local_rel,ray_w);
-  let off=local_rel-ray_w*mid;
+  let rel_e=ellipsoid_vector(local_rel,ratio);
+  let ray_e=ellipsoid_vector(ray_w,ratio);
+  let speed=max(length(ray_e),1e-6);
+  let unit=ray_e/speed;
+  let mid=dot(rel_e,unit);
+  let off=rel_e-unit*mid;
   let impact=dot(off,off)/(c.w*c.w);
   if impact>=1.0{continue;}
   let half=sqrt(max(0.0,1.0-impact))*c.w;
-  let a=max(0.0,mid-half);let b=min(length_w,mid+half);
+  let a=max(0.0,mid-half);let b=min(length_w*speed,mid+half);
   if b<=a{continue;}
   // Exact integral for each straight segment of the warped ray. Correct
   // its coordinate-space length back to physical travel in the medium.
   // Each cloud has a separate condensation floor in recipe coordinates.
-  let physical_sample=eye+dir*(range.x+(f32(k)+0.5)*step_size);
+  let sample_fraction=clamp((a+b)*0.5/max(length_w*speed,1e-4),0.0,1.0);
+  let physical_sample=eye+dir*(range.x+(f32(k)+sample_fraction)*step_size);
   let height=dot(physical_sample-dna.base.xyz,dna.up.xyz)-dna.properties[index].y;
-  let gain=segment.origin_gain.w*smoothstep(-24.0,55.0,height);
-  let tau=fraction*peak*DENSITY_SCALE*c.w*gain*step_size/max(length_w*ray_scale,1e-4)
+  let gain=segment.origin_gain.w*smoothstep(-18.0,32.0,height);
+  let tau=fraction*peak*DENSITY_SCALE*c.w*gain*step_size/max(length_w*speed*ray_scale,1e-4)
       *compact_integral(impact,(a-mid)/c.w,(b-mid)/c.w);
   if tau<=1e-5{continue;}
   let f=clamp(0.5/(1.0+0.35*tau),0.12,0.5);
-  let local=ray_w*mix(a,b,f)-local_rel;
+  let local=ray_w*(mix(a,b,f)/speed)-local_rel;
   // Approximate solar attenuation in the deformed local coordinates.
   // The shared coarse shadow cache is still valid as a low-frequency
   // approximation; the local kernel now supplies irregular billow shading.

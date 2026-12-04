@@ -25,7 +25,7 @@ pub(super) struct DnaUniform{
  up:Vec4,
  groups:[Vec4;GROUPS],
  centers:[Vec4;TOTAL], // world-space xyz, support radius in metres
- properties:[Vec4;TOTAL], // peak extinction in inverse metres
+ properties:[Vec4;TOTAL], // x: peak extinction, y: floor, z: vertical/horizontal radius (humilis)
  shadows_lo:[Vec4;TOTAL], // external optical depth at four lower-z corners
  shadows_hi:[Vec4;TOTAL], // and four upper-z corners
 }
@@ -72,6 +72,20 @@ fn optical(center:Vec4,peak:f32,origin:Vec3,dir:Vec3,lo:f32,hi:f32)->f32{
  let half=(1.0-impact).sqrt();
  let a=((lo-mid)/radius).max(-half);let b=((hi-mid)/radius).min(half);
  peak*radius*compact_integral(impact,a,b)
+}
+// The same compact kernel in an oblate ellipsoid. Transform both the
+// ray origin and direction and correct the optical path back to metres.
+fn ellipsoid_vector(v:Vec3,up:Vec3,ratio:f32)->Vec3{
+ v+up*v.dot(up)*(1.0/ratio-1.0)
+}
+fn ellipsoid_inverse(v:Vec3,up:Vec3,ratio:f32)->Vec3{
+ v+up*v.dot(up)*(ratio-1.0)
+}
+fn ellipsoid_optical(center:Vec4,peak:f32,origin:Vec3,dir:Vec3,up:Vec3,ratio:f32,lo:f32,hi:f32)->f32{
+ let local=ellipsoid_vector(origin-center.truncate(),up,ratio);
+ let ray=ellipsoid_vector(dir,up,ratio);
+ let speed=ray.length().max(1e-6);
+ optical(Vec3::ZERO.extend(center.w),peak/speed,local,ray/speed,lo*speed,hi*speed)
 }
 fn bound(centers:&[Vec4])->Vec4{
  let mut lo=Vec3::splat(f32::INFINITY);let mut hi=Vec3::splat(f32::NEG_INFINITY);
@@ -125,42 +139,48 @@ impl DnaUniform{
    let floor=if cumulus{y-0.64*radius}else{0.0};
    let lift=|p:Vec3,r:f32|p+up*(floor+0.50*r-(p-origin).dot(up)).max(0.0);
    if cumulus{
-    // Three unequal, overlapping convective cores instead of a single sphere.
+    // Humilis: broad condensation bed, shallow billows on top.
+    // The vertical radius is independently encoded in properties.z.
     let angle=rng.range(0.0,std::f32::consts::TAU);
     let axis=right*angle.cos()+forward*angle.sin();
     let across=up.cross(axis).normalize();
-    let width=[1.45,0.85,1.9,1.55,1.1,1.85,0.95,1.7][g];
-    let height=[0.78,1.12,0.44,0.67,0.58,0.72,0.95,0.46][g];
+    let width=[1.55,1.10,1.65,1.45,1.20,1.75,1.25,1.60][g];
+    let thickness=[0.25,0.31,0.19,0.27,0.23,0.24,0.33,0.20][g];
     let base=c-up*(0.64*radius);
-    let core_radius=[0.93,0.73,0.56];
+    let core_radius=[0.95,0.76,0.62];
     for i in 0..3{
      let k=i as f32-1.0;
-     let rr=radius*core_radius[i]*rng.range(0.91,1.09);
-     let p=base+axis*(k*radius*width*0.68)
+     let rr=radius*core_radius[i]*rng.range(0.92,1.08);
+     let ratio=thickness*rng.range(0.86,1.12);
+     let p=base+axis*(k*radius*width*0.72)
        +across*(radius*rng.range(-0.25,0.25))
-       +up*(rr*0.73+radius*height*rng.range(0.05,0.38));
-     d.centers[first+i]=lift(p,rr).extend(rr);
-     d.properties[first+i].x=rng.range(0.017,0.027)*strength;
+       +up*(rr*ratio*0.76);
+     d.centers[first+i]=p.extend(rr);
+     d.properties[first+i]=Vec4::new(rng.range(0.019,0.030)*strength,floor,ratio,0.0);
     }
     for i in 0..9{
      let p=d.centers[first+i%3];
      let a=i as f32*2.399963+rng.range(-0.45,0.45);
-     let h=rng.range(-0.15,1.1)*height;
-     let radial=(axis*a.cos()+across*a.sin()+up*h).normalize();
-     let rr=p.w*rng.range(0.38,0.68);
-     let pos=lift(p.truncate()+radial*p.w*rng.range(0.55,0.94),rr);
+     let rr=p.w*rng.range(0.34,0.65);
+     let ratio=(thickness*rng.range(1.3,1.9)).min(0.62);
+     let horizontal=(axis*a.cos()+across*a.sin())*p.w*rng.range(0.30,0.77);
+     let h=(p.truncate()-base).dot(up)+p.w*d.properties[first+i%3].z*rng.range(0.22,0.74);
+     let pos=p.truncate()+horizontal+up*(h-(p.truncate()-base).dot(up)).max(0.0);
      d.centers[first+3+i]=pos.extend(rr);
-     d.properties[first+3+i].x=rng.range(0.016,0.032)*strength;
+     d.properties[first+3+i]=Vec4::new(rng.range(0.017,0.033)*strength,floor,ratio,0.0);
     }
     for i in 0..16{
-     let p=d.centers[first+3+i%9];
+     let parent=first+3+i%9;
+     let p=d.centers[parent];
      let a=i as f32*2.399963+rng.range(-0.5,0.5);
-     let radial=(axis*a.cos()+across*a.sin()+up*rng.range(-0.5,0.9)).normalize();
-     let rr=p.w*rng.range(0.20,0.43);
-     let distance=if i%7==0{1.30}else{0.87};
-     let pos=lift(p.truncate()+radial*p.w*distance,rr);
+     let rr=p.w*rng.range(0.20,0.45);
+     let ratio=(thickness*rng.range(1.2,2.1)).min(0.72);
+     let horizontal=(axis*a.cos()+across*a.sin())*p.w*rng.range(0.50,1.00);
+     let h=p.w*d.properties[parent].z*rng.range(-0.18,0.70);
+     let pos=p.truncate()+horizontal+up*h;
+     let pos=pos+up*(rr*ratio*0.45-(pos-base).dot(up)).max(0.0);
      d.centers[first+12+i]=pos.extend(rr);
-     d.properties[first+12+i].x=rng.range(0.016,0.035)*strength*if i%7==0{0.55}else{1.0};
+     d.properties[first+12+i]=Vec4::new(rng.range(0.012,0.032)*strength*if i%7==0{0.48}else{1.0},floor,ratio,0.0);
     }
    }else{
    d.centers[first]=c.extend(radius);
@@ -195,19 +215,29 @@ impl DnaUniform{
    // variance per axis is approximately 0.144; mass is proportional to R^3.
    let mut mass=0.0;let mut mean=Vec3::ZERO;
    for i in first..first+CHILDREN{
-    let c=d.centers[i];let m=d.properties[i].x*c.w.powi(3);
+    let c=d.centers[i];let ratio=if cumulus{d.properties[i].z}else{1.0};
+    let m=d.properties[i].x*c.w.powi(3)*ratio;
     mass+=m;mean+=c.truncate()*m;
    }
    mean/=mass;
-   let mut variance=0.0;
+   let mut variance=0.0;let mut vertical_variance=0.0;
    for i in first..first+CHILDREN{
-    let c=d.centers[i];let m=d.properties[i].x*c.w.powi(3);
-    variance+=m*(c.w*c.w+c.truncate().distance_squared(mean)/(3.0*0.144));
+    let c=d.centers[i];let ratio=if cumulus{d.properties[i].z}else{1.0};
+    let m=d.properties[i].x*c.w.powi(3)*ratio;
+    if cumulus{
+     let diff=c.truncate()-mean;let h=diff.dot(up);
+     variance+=m*(c.w*c.w+(diff-up*h).length_squared()/(2.0*0.144));
+     vertical_variance+=m*((c.w*ratio).powi(2)+h*h/0.144);
+    }else{
+     variance+=m*(c.w*c.w+c.truncate().distance_squared(mean)/(3.0*0.144));
+    }
    }
    let s=(variance/mass).sqrt();
+   let ratio=if cumulus{((vertical_variance/mass).sqrt()/s).clamp(0.12,1.0)}else{1.0};
    d.centers[FINE+g]=mean.extend(s);
-   d.properties[FINE+g].x=mass/s.powi(3);
+   d.properties[FINE+g].x=mass/(s.powi(3)*ratio);
    d.properties[FINE+g].y=floor;
+   if cumulus{d.properties[FINE+g].z=ratio;}
    let mut b=bound(&d.centers[first..first+CHILDREN]);
    b.w=b.w.max(b.truncate().distance(mean)+SUPPORT*s);
    d.groups[g]=b;
@@ -229,7 +259,19 @@ impl DnaUniform{
    let b=self.groups[g];let rel=b.truncate()-p;let mid=rel.dot(sun);
    if mid+b.w<=0.0||(rel-sun*mid).length_squared()>=b.w*b.w{continue;}
    for j in g*CHILDREN..(g+1)*CHILDREN{
-    if j!=index{tau+=optical(self.centers[j],self.properties[j].x*density_scale/speed,p,sun,0.0,f32::INFINITY);}
+    if j!=index{
+     if cumulus{
+      // Ignore the fully evaporated region below the condensation floor.
+      let h=(p-self.base.truncate()).dot(self.up.truncate())-self.properties[j].y+24.0;
+      let dy=sun.dot(self.up.truncate());
+      let mut lo=0.0f32;let mut hi=f32::INFINITY;
+      if dy>1e-6{lo=lo.max(-h/dy);}else if dy< -1e-6{hi=hi.min(-h/dy);}else if h<0.0{continue;}
+      if hi<=lo{continue;}
+      tau+=ellipsoid_optical(self.centers[j],self.properties[j].x,p,sun,self.up.truncate(),self.properties[j].z,lo,hi);
+     }else{
+      tau+=optical(self.centers[j],self.properties[j].x*density_scale/speed,p,sun,0.0,f32::INFINITY);
+     }
+    }
    }
    if tau>=24.0{return 24.0;}
   }
@@ -243,7 +285,8 @@ impl DnaUniform{
    let taps:[f32;8]=std::array::from_fn(|k|{
     let corner=Vec3::new(if k&1!=0{1.0}else{-1.0},if k&2!=0{1.0}else{-1.0},
      if k&4!=0{1.0}else{-1.0});
-    self.other_depth(i,p+corner*delta,sun)
+    let offset=if self.up.w>0.5{ellipsoid_inverse(corner*delta,self.up.truncate(),self.properties[i].z)}else{corner*delta};
+    self.other_depth(i,p+offset,sun)
    });
    self.shadows_lo[i]=Vec4::new(taps[0],taps[1],taps[2],taps[3]);
    self.shadows_hi[i]=Vec4::new(taps[4],taps[5],taps[6],taps[7]);
@@ -304,6 +347,15 @@ mod tests{
   assert!((recipe_vector(Vec3::X,up).length()-0.5).abs()<1e-6);
   assert!((recipe_vector(Vec3::Y,up).length()-1.0/1.4).abs()<1e-6);
  }
+ #[test]fn ellipsoid_optical_paths(){
+  let c=Vec3::ZERO.extend(300.0);
+  let x=ellipsoid_optical(c,0.02,Vec3::ZERO,Vec3::X,Vec3::Y,0.25,0.0,1000.0);
+  let y=ellipsoid_optical(c,0.02,Vec3::ZERO,Vec3::Y,Vec3::Y,0.25,0.0,1000.0);
+  assert!((y/x-0.25).abs()<1e-5);
+  let up=Vec3::new(0.3,0.8,0.5).normalize();
+  let v=Vec3::new(12.0,-44.0,7.0);
+  assert!(ellipsoid_inverse(ellipsoid_vector(v,up,0.31),up,0.31).distance(v)<1e-4);
+ }
  #[test]fn generated_groups_and_light_are_finite(){
   for cumulus in [false,true]{
   let mut d=DnaUniform::generate(Vec3::Y*(RADIUS as f32+10.0),Quat::IDENTITY,Vec3::ZERO,cumulus);
@@ -311,6 +363,7 @@ mod tests{
   for i in 0..TOTAL{
    let c=d.centers[i];let g=if i<FINE{i/CHILDREN}else{i-FINE};
    assert!(c.is_finite()&&d.shadows_lo[i].is_finite()&&d.shadows_hi[i].is_finite());
+   if cumulus{assert!(d.properties[i].z>0.0&&d.properties[i].z<=1.0);}
    assert!(c.truncate().distance(d.groups[g].truncate())+SUPPORT*c.w<=d.groups[g].w+0.1);
    assert!(c.truncate().distance(d.root.truncate())+SUPPORT*c.w<=d.root.w+0.1);
    assert!(d.shadows_lo[i].min_element()>=0.0&&d.shadows_hi[i].min_element()>=0.0);

@@ -132,3 +132,20 @@ solar attenuation combined with the existing cache using max rather than
 double counting. Reduce artificial radial edge lighting. Total 224 fine
 billows, 24 intervals and uniform allocation unchanged. V6 bank profile
 and shader unchanged. Compilation and GPU validation pending.
+
+## Cumulus humilis: actual oblate density primitives
+The fair-weather profile now grows three shallow condensation-bed cores,
+nine raised shoulders and sixteen edge billows. Horizontal radii are
+stored as before; properties.z stores the vertical/horizontal radius ratio.
+Main cores use roughly 0.16–0.35; shoulders and small lobes have somewhat
+rounder profiles. The same compact polynomial density is integrated by
+transforming rays into the ellipsoid metric, including the physical path
+length correction. CPU external shadows, GPU self shadows, dominant-core
+estimates and coarse LOD mass/variance account for the ellipsoid shape.
+The vertical warp is reduced and the floor evaluated at the actual lobe
+interval midpoint, rather than at an unrelated slice midpoint. Existing
+224 detailed primitives and uniform allocation retained. V6 bank generation
+and shader retain their spherical kernel and previous parameters. The
+condensation-floor attenuation and turbulence still approximate scattering.
+CPU tests added for directional optical thickness and metric inversion;
+Rust/Vulkan compilation and visual validation pending.
