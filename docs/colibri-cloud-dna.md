@@ -84,3 +84,15 @@ The lobe count and interval count remain unchanged. The stronger deformation
 can increase candidate intersection work; the coarse sunlight cache remains
 an approximation and does not include the new floor. Visual/GPU validation
 pending. Uniform payload: 15024 bytes.
+
+## V5: fragmented convective bank
+Replaces the centered silhouette with three connected tall cells on one side,
+a lower saddle, an offset secondary bank and two weaker outlying fragments.
+Vary local condensation and add wind shear to medium lobes; some fine lobes
+are displaced and dilute. Coherent dry-air entrainment cuts density channels,
+with small-scale erosion concentrated around their edges. The mask can drive
+density to zero. Existing 224 billows, 24 integration intervals, bounds and
+textures retained. Empty warped intervals skip integration. The lighting
+cache still approximates the undeformed skeleton. No changes to camera,
+ocean, vegetation, atmosphere or the old global cloud path. Compilation and
+visual validation pending; detached appearance varies by view.

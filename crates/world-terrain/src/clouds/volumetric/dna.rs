@@ -92,27 +92,30 @@ impl DnaUniform{
   let origin=up*(RADIUS as f32+1800.0)-wind;
   d.base=origin.extend(0.0);
   d.up=up.extend(0.0);
-  // Broader asymmetric body; deliberately break the centered pyramid.
+  // Uneven convective cells, a deep saddle, a detached bank and two
+  // evaporating fragments. Offset in depth as well as across the sky.
+  // Last column is condensation strength, not a screen-space opacity.
   let layout=[
-   (-1660.0,-190.0,355.0,560.0),(-940.0,200.0,435.0,680.0),
-   (-180.0,-280.0,490.0,690.0),(620.0,160.0,420.0,620.0),
-   (1370.0,-130.0,340.0,530.0),(-790.0,90.0,850.0,550.0),
-   (-220.0,-80.0,1070.0,520.0),(830.0,250.0,670.0,480.0),
+   (-1510.0,-420.0,470.0,640.0,1.0),(-820.0,170.0,790.0,730.0,1.0),
+   (-370.0,-280.0,1320.0,490.0,0.86),(380.0,390.0,300.0,370.0,0.54),
+   (1550.0,180.0,480.0,520.0,0.82),(2110.0,-400.0,650.0,300.0,0.52),
+   (-2550.0,360.0,310.0,240.0,0.34),(2910.0,170.0,390.0,150.0,0.22),
   ];
   let lift=|p:Vec3,r:f32|p+up*(0.50*r-(p-origin).dot(up)).max(0.0);
-  for (g,(x,z,y,radius)) in layout.into_iter().enumerate(){
+  for (g,(x,z,y,radius,strength)) in layout.into_iter().enumerate(){
    let first=g*CHILDREN;
    let c=origin+right*x+forward*z+up*y;
    d.centers[first]=c.extend(radius);
-   d.properties[first].x=rng.range(0.011,0.017);
+   d.properties[first].x=rng.range(0.010,0.016)*strength;
    for i in 0..7{
     let angle=i as f32*2.399963+rng.range(-0.25,0.25);
     let h=rng.range(-0.45,0.60);
     let radial=(right*angle.cos()+forward*angle.sin()+up*h).normalize();
     let r=radius*rng.range(0.42,0.60);
-    let p=lift(c+radial*radius*rng.range(0.72,0.98),r);
+    let shear=right*(h*radius*0.40);
+    let p=lift(c+radial*radius*rng.range(0.60,1.12)+shear,r);
     d.centers[first+1+i]=p.extend(r);
-    d.properties[first+1+i].x=rng.range(0.014,0.023);
+    d.properties[first+1+i].x=rng.range(0.011,0.024)*strength;
    }
    for i in 0..20{
     let parent=d.centers[first+1+i%7];
@@ -121,9 +124,10 @@ impl DnaUniform{
     let side=(right*angle.cos()+forward*angle.sin()+up*rng.range(-0.25,0.95)).normalize();
     let radial=(outward*0.82+side*0.65).normalize_or_zero();
     let r=parent.w*rng.range(0.22,0.43);
-    let p=lift(parent.truncate()+radial*parent.w*rng.range(0.72,0.98),r);
+    let detached=if i%6==0{1.45}else{1.0};
+    let p=lift(parent.truncate()+radial*parent.w*rng.range(0.68,1.15)*detached,r);
     d.centers[first+8+i]=p.extend(r);
-    d.properties[first+8+i].x=rng.range(0.020,0.038);
+    d.properties[first+8+i].x=rng.range(0.012,0.033)*strength*if i%6==0{0.42}else{1.0};
    }
    // Moment-matched far LOD for this compact radial kernel. Its normalized
    // variance per axis is approximately 0.144; mass is proportional to R^3.

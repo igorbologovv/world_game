@@ -42,12 +42,19 @@ fn turbulence(p:vec3<f32>,footprint:f32)->vec4<f32>{
  // Erode in low-density eddies, leaving condensed regions largely intact.
  let erosion=smoothstep(0.31,0.70,0.55*middle.b+0.45*fine.b);
  let gain=clamp(1.0+(broad.a-0.5)*0.65*a
-     -(0.08+0.65*erosion)*b+(fine.r-0.5)*0.38*c,0.28,1.28);
+     -(0.08+0.65*erosion)*b+(fine.r-0.5)*0.38*c,0.20,1.28);
+ // Dry-air entrainment: coherent voids, not white noise or alpha sprites.
+ // A shared broad mask cuts channels through neighbouring lobes; small
+ // eddies rip the edges of those channels into thinner wisps.
+ let dry=0.58*broad.b+0.29*middle.b+0.13*fine.b;
+ let holes=mix(1.0,1.0-smoothstep(0.46,0.70,dry),a);
+ let fringe=mix(1.0,0.24+0.76*smoothstep(0.23,0.57,fine.r),c);
+ let broken_gain=gain*holes*mix(fringe,1.0,smoothstep(0.35,0.85,holes));
  // A gently irregular condensation floor. Unlike clipping spheres,
  // this fades density across a common altitude band.
  let height=dot(p-dna.base.xyz,dna.up.xyz);
  let floor=smoothstep(-45.0,95.0,height+(middle.r-0.5)*85.0);
- let density_gain=gain*floor;
+ let density_gain=broken_gain*floor;
  return vec4<f32>(displacement,density_gain);
 }
 struct DnaUniform{
@@ -214,6 +221,7 @@ fn add_lobe(index:u32,fraction:f32,eye:vec3<f32>,dir:vec3<f32>,range:vec2<f32>,s
  let last=min(SLICES-1u,u32(max(0.0,floor((hi-range.x)/step_size))));
  for(var k=first;k<=last;k+=1u){
   let segment=(*segments)[k];
+  if segment.origin_gain.w<0.002{continue;}
   let length_w=segment.direction_length.w;
   let ray_w=segment.direction_length.xyz;
   let local_rel=rel-segment.origin_gain.xyz;
@@ -300,7 +308,7 @@ fn march_clouds(input:FullscreenVertexOutput)->Fragment{
   let interval=ball_span(rel,group.w+WARP_BOUND,dir);
   if min(interval.y,range.y)<=max(interval.x,range.x){continue;}
   let pixels=group.w*focal/max(length(rel)-group.w,1.0);
-  let detail=smoothstep(3.0,12.0,pixels);
+  let detail=smoothstep(2.0,10.0,pixels);
   if detail<1.0{add_lobe(FINE+g,1.0-detail,eye,dir,range,step_size,direct,ambient,phase,&segments,&bins);}
   if detail>0.0{
    for(var j=0u;j<CHILDREN;j+=1u){
