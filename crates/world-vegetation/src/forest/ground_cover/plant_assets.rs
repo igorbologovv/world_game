@@ -116,7 +116,7 @@ pub(super) fn request(mut commands: Commands, server: Res<AssetServer>) {
                     let flowering=species.family==Family::Flower||matches!(species.name,
                         "flowering_heather"|"sea_lavender"|"beach_morning_glory"|"sea_rocket"|"beach_pea"|"sea_thrift");
                     let bloom=if flowering&&crate::forest::insects::bees_enabled(){
-                        igor_renderer::plant_gpu::dna::bloom(&cloud)
+                        igor_renderer::plant_gpu::dna::bloom(&cloud).map(|point| Vec3::from_array(point.to_array()))
                     }else{None};
                     for variant in 0..VARIANTS{
                         let empty=||Geometry{positions:Vec::new(),normals:Vec::new(),colors:Vec::new(),indices:Vec::new()};
