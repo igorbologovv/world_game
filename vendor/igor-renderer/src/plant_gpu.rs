@@ -119,14 +119,21 @@ const PREFETCH_RADIUS:f64=32.0;
 const PREFETCH_MAX:usize=32768;
 // Forest-style density refinement. Only analytic plants have an unlimited
 // deterministic sample sequence; legacy point clouds retain their old LOD.
-const NEAR_FACTOR:usize=8;
-const NEAR_LIMIT:usize=2_097_152;
+const NEAR_FACTOR:usize=16;
+const NEAR_LIMIT:usize=4_194_304;
 const NEAR_CHUNK:usize=65_536;
 type CacheKey=(usize,usize); // model identity, 0=base; 1..=close suffix chunks
 fn near_capacity(base:usize)->usize{base.saturating_mul(NEAR_FACTOR).min(NEAR_LIMIT).max(base)}
+// Continuous cap across the near and middle distance bands. The projected
+// surface demand still decides how many samples are actually submitted.
+fn near_factor(distance:f32)->f32{
+ if distance<=1.0{NEAR_FACTOR as f32}
+ else if distance<3.0{16.0-8.0*((distance-1.0)/2.0)}
+ else if distance<6.0{8.0-4.0*((distance-3.0)/3.0)}
+ else{1.0+3.0*((12.0-distance)/6.0).clamp(0.0,1.0)}
+}
 fn near_count(base:usize,wanted:usize,distance:f32)->usize{
- let factor=1.0+(NEAR_FACTOR as f32-1.0)*((3.0-distance)/2.0).clamp(0.0,1.0);
- wanted.min(((base as f32*factor).ceil() as usize).min(near_capacity(base)))
+ wanted.min(((base as f32*near_factor(distance)).ceil() as usize).min(near_capacity(base)))
 }
 // Both scheduling and drawing use exactly the same non-overlapping intervals.
 fn ranges(base:usize,count:usize)->impl Iterator<Item=(usize,usize)>{
@@ -214,7 +221,10 @@ impl PlantRenderer{
   let local=rotation.conjugate()*((eye-DVec3::from_array(p.anchor)).as_vec3());
   let a=g.min*Vec3::from_array(p.scale);let b=(g.min+g.extent)*Vec3::from_array(p.scale);
   let distance=(local-local.clamp(a.min(b),a.max(b))).length();
-  near_count(base,wanted,distance)
+  // Random one-pixel samples need oversampling to fill holes. Increase
+  // the existing 3 samples/pixel target toward 6 only in the close band.
+  let extra=1.0+((12.0-distance)/9.0).clamp(0.0,1.0);
+  near_count(base,((wanted as f32)*extra).ceil() as usize,distance)
  }
  pub fn prepare(&mut self,d:&wgpu::Device,q:&wgpu::Queue,encoder:&mut wgpu::CommandEncoder,key:PipelineKey,view:TerrainView,patches:&[PlantPatch],time:f32)->Result<PlantWork>{
   self.prepare_with_clusters(d,q,encoder,key,view,patches,time,None)
@@ -275,7 +285,7 @@ impl PlantRenderer{
   for id in &protected{if let Some(r)=self.resident.get_mut(id){r.last_used=self.frame;}}
   let mut needed:Vec<_>=needed.into_iter().collect();
   needed.sort_unstable_by(|a,b|b.1.3.cmp(&a.1.3)
-   .then((a.0.1!=0).cmp(&(b.0.1!=0)))
+   .then(a.0.1.cmp(&b.0.1))
    .then_with(||a.1.1.total_cmp(&b.1.1)).then(a.0.cmp(&b.0)));
   let mut remaining=UPLOAD_BYTES;
   let mut uploaded=0u64;
@@ -398,10 +408,13 @@ impl PlantRenderer{
  use super::*;
  #[test]fn close_density_and_ranges_are_bounded(){
   let base=262144;
-  assert_eq!(near_count(base,usize::MAX,3.0),base);
-  assert_eq!(near_count(base,usize::MAX,1.0),base*8);
+  assert_eq!(near_count(base,usize::MAX,12.0),base);
+  assert_eq!(near_count(base,usize::MAX,6.0),base*4);
+  assert_eq!(near_count(base,usize::MAX,3.0),base*8);
+  assert_eq!(near_count(base,usize::MAX,1.0),base*16);
   assert_eq!(near_count(base,100,0.0),100);
-  assert_eq!(near_capacity(base),2_097_152);
+  assert_eq!(near_capacity(base),4_194_304);
+  assert!((0..120).all(|i|near_factor(i as f32/10.0)>=near_factor((i+1) as f32/10.0)));
   for base in [512,12345,65536,262144]{
    for count in [128,base,base+1,near_capacity(base)]{
     let mut end=0;

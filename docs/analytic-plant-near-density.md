@@ -19,3 +19,13 @@ needed. The density increase can reduce close-up FPS and cannot guarantee
 complete pixel coverage at arbitrary magnification. Local compilation and
 GPU image/performance validation pending. No changes to water, terrain,
 clouds, trees or the stable branch.
+
+## Extended middle-distance refinement
+Visual testing showed improved close shrubs but sparse reeds and ferns farther
+away. The density cap is now 16x at <=1 m, 8x at 3 m, 4x at 6 m and 1x at 12 m,
+interpolated continuously. The original projected-area target is multiplied by
+up to two in this range. Suffix chunks are scheduled by progressive layer
+before distance so one very close model does not monopolize refinement. The
+512 MiB pool and 8 MiB generation budget remain unchanged. No expansion of
+legacy geometry or horizon clusters; no point-radius increase. This is a
+quality/performance experiment, not yet validated on the target GPU.
