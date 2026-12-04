@@ -99,6 +99,10 @@ fn cloud_altitude_sweep() {
         capture_celestial_cycle(&mut app, &target, &output);
         return;
     }
+    if case.as_deref() == Some("sunset") {
+        capture_sunset(&mut app, &target, &output);
+        return;
+    }
     // The shoreline is about 9.2 km from the Palm Coast spawn toward its look target.
     let shore_distance = 9_190.0;
     for (name, distance, altitude, tilt) in [
@@ -179,6 +183,12 @@ fn cloud_altitude_sweep() {
                 mode == "volumetric",
                 "{name} {mode}: expected GPU timestamp availability to match the renderer"
             );
+            if mode == "volumetric"
+                && atmospheric_field_enabled()
+                && std::env::var("IGOR_CLOUD_TYPE").as_deref() == Ok("cumulus")
+            {
+                assert!(times.contains_key("render/cumulus_cloud_rendering/elapsed_gpu"));
+            }
             for (path, mut samples) in times {
                 samples.sort_by(f64::total_cmp);
                 println!("{name} {mode} {path} {:.3} ms", samples[samples.len() / 2]);
@@ -254,6 +264,57 @@ fn cloud_altitude_sweep() {
 
 fn toggle_renderer(app: &mut App) {
     press_key(app, KeyCode::F6, Key::F6);
+}
+
+fn capture_sunset(app: &mut App, target: &Handle<Image>, output: &Path) {
+    let up = terrain_aligned_direction(PALM_COAST_REGION.spawn.direction);
+    let elevation = |seconds| up.dot(world_terrain::sun_direction_at(seconds));
+    let target_elevation = 3.0_f64.to_radians().sin();
+    let interval = (0..96)
+        .map(|step| (f64::from(step) * 900.0, f64::from(step + 1) * 900.0))
+        .find(|&(a, b)| elevation(a) > target_elevation && elevation(b) <= target_elevation)
+        .expect("the sun should reach the sunset angle");
+    let (mut lo, mut hi) = interval;
+    for _ in 0..20 {
+        let mid = (lo + hi) * 0.5;
+        if elevation(mid) > target_elevation {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    app.world_mut()
+        .insert_resource(world_terrain::PresentationSun {
+            seconds: Some((lo + hi) * 0.5),
+        });
+    set_camera(app.world_mut(), 9_190.0, 100.0, 0.15);
+    render_frame(app);
+    let world = app.world_mut();
+    let root = world.resource::<PlanetRoot>().entity();
+    let grid = world.get::<ReferenceFrame>(root).unwrap().clone();
+    let mut cameras = world.query_filtered::<GridTransform, With<WorldCamera>>();
+    let mut camera = cameras.single_mut(world).unwrap();
+    let up = grid
+        .grid_position_double(&camera.cell, &camera.transform)
+        .normalize();
+    let sun = world_terrain::sun_direction_at((lo + hi) * 0.5);
+    let tangent = (sun - up * up.dot(sun)).normalize();
+    let side = up.cross(tangent);
+    let aim = tangent * 0.86 + side * 0.49 + up * 0.11;
+    camera.transform.rotation = Transform::IDENTITY
+        .looking_to(aim.as_vec3(), up.as_vec3())
+        .rotation;
+    for _ in 0..65 {
+        render_frame(app);
+    }
+    assert_cloud_pipelines(app, true);
+    capture(app, target, output.join("12-sunset-volumetric.png"));
+    toggle_renderer(app);
+    toggle_renderer(app);
+    for _ in 0..12 {
+        render_frame(app);
+    }
+    capture(app, target, output.join("12-sunset-clear.png"));
 }
 
 pub(super) fn press_key(app: &mut App, key_code: KeyCode, logical_key: Key) {

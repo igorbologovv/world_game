@@ -1,6 +1,7 @@
 //! Reduced-resolution cloud march, temporal resolve, and HDR composition.
 
 mod dna;
+mod morphology;
 
 use bevy::{
     camera::Exposure,
@@ -69,6 +70,7 @@ struct CloudCamera {
     detail_wind: Vec3,
     weather: Handle<Image>,
     shape: Handle<Image>,
+    curl: Option<Handle<Image>>,
 }
 
 fn extract_camera(
@@ -111,6 +113,7 @@ fn extract_camera(
             elapsed: time.elapsed_secs_f64(),
             weather: fields.weather.clone(),
             shape: fields.shape.clone(),
+            curl: fields.curl.clone(),
         });
     }
 }
@@ -300,6 +303,7 @@ struct CloudPipelines {
     temporal_id: CachedRenderPipelineId,
     upscale_ids: [CachedRenderPipelineId; 2],
     atmosphere_sampler: Sampler,
+    cumulus: Option<UniformBuffer<morphology::CumulusParameters>>,
 }
 
 fn init_pipelines(
@@ -307,6 +311,7 @@ fn init_pipelines(
     assets: Res<AssetServer>,
     cache: Res<PipelineCache>,
     device: Res<RenderDevice>,
+    queue: Res<RenderQueue>,
     fullscreen: Res<FullscreenShader>,
 ) {
     let layout =
@@ -340,6 +345,10 @@ fn init_pipelines(
             "shaders/volumetric_clouds.wesl",
             "Colibri Atmospheric Field V1",
         ),
+        CloudSource::Cumulus => (
+            "shaders/volumetric_clouds.wesl",
+            "Colibri Cumulus humilis V1",
+        ),
         CloudSource::Procedural => ("shaders/volumetric_clouds.wesl", "procedural volume march"),
         CloudSource::DnaBank => ("shaders/cloud_dna.wesl", "V6 analytic cloud bank"),
         CloudSource::DnaHumilis => ("shaders/cloud_dna_cumulus.wesl", "eight-cloud humilis DNA"),
@@ -362,7 +371,7 @@ fn init_pipelines(
     )
     .to_vec();
     match source {
-        CloudSource::Atmosphere => {
+        CloudSource::Atmosphere | CloudSource::Cumulus => {
             density_bindings.extend(
                 BindGroupLayoutEntries::with_indices(
                     stages,
@@ -375,6 +384,12 @@ fn init_pipelines(
                 .iter()
                 .cloned(),
             );
+            if source == CloudSource::Cumulus {
+                density_bindings.extend([
+                    texture_3d(sample).build(9, stages),
+                    uniform_buffer::<morphology::CumulusParameters>(false).build(10, stages),
+                ]);
+            }
         }
         CloudSource::DnaField => density_bindings
             .push(storage_buffer_read_only::<dna::field::FieldLayout>(false).build(6, stages)),
@@ -413,8 +428,10 @@ fn init_pipelines(
                 constants: vec![],
                 shader_defs: [
                     (variant == 1).then(|| "CLOUD_MSAA".into()),
-                    (entry == "march_clouds" && source == CloudSource::Atmosphere)
+                    (entry == "march_clouds" && source.uses_atmosphere())
                         .then(|| "COLIBRI_ATMOSPHERE".into()),
+                    (entry == "march_clouds" && source == CloudSource::Cumulus)
+                        .then(|| "COLIBRI_CUMULUS".into()),
                 ]
                 .into_iter()
                 .flatten()
@@ -472,7 +489,8 @@ fn init_pipelines(
         upscale,
         march_ids,
         source,
-        atmospheric: (source == CloudSource::Atmosphere)
+        atmospheric: source
+            .uses_atmosphere()
             .then(|| FieldPipelines::new(&assets, &cache, &device)),
         hz: atmosphere::render_hz(),
         temporal_id,
@@ -481,6 +499,11 @@ fn init_pipelines(
             min_filter: FilterMode::Linear,
             mag_filter: FilterMode::Linear,
             ..default()
+        }),
+        cumulus: (source == CloudSource::Cumulus).then(|| {
+            let mut uniform = UniformBuffer::from(morphology::CumulusParameters::from_env());
+            uniform.write_buffer(&device, &queue);
+            uniform
         }),
     });
 }
@@ -519,6 +542,10 @@ fn render_clouds(
         return;
     };
     let weather = images.get(&camera.weather);
+    let curl = camera.curl.as_ref().and_then(|handle| images.get(handle));
+    if pipelines.cumulus.is_some() && curl.is_none() {
+        return;
+    }
     if pipelines.atmospheric.is_none() && weather.is_none() {
         return;
     }
@@ -585,28 +612,47 @@ fn render_clouds(
     );
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
-    let overall = (pipelines.source == CloudSource::Atmosphere)
-        .then(|| diagnostics.time_span(ctx.command_encoder(), "atmospheric_cloud_rendering"));
+    let overall = pipelines.source.uses_atmosphere().then(|| {
+        let label = if pipelines.cumulus.is_some() {
+            "cumulus_cloud_rendering"
+        } else {
+            "atmospheric_cloud_rendering"
+        };
+        diagnostics.time_span(ctx.command_encoder(), label)
+    });
 
     if marching {
         let density = if let Some(([previous, current, previous_flow, current_flow], _)) =
             atmospheric_views
         {
             let sampler = &pipelines.atmospheric.as_ref().unwrap().sampler;
-            make_group(
-                &pipelines.march,
-                &BindGroupEntries::sequential((
-                    &shape.texture_view,
-                    &shape.sampler,
-                    previous,
-                    sampler,
-                    &atmosphere.transmittance_lut.default_view,
-                    &pipelines.atmosphere_sampler,
-                    current,
-                    previous_flow,
-                    current_flow,
-                )),
-            )
+            let entries = BindGroupEntries::sequential((
+                &shape.texture_view,
+                &shape.sampler,
+                previous,
+                sampler,
+                &atmosphere.transmittance_lut.default_view,
+                &pipelines.atmosphere_sampler,
+                current,
+                previous_flow,
+                current_flow,
+            ));
+            if let Some(uniform) = &pipelines.cumulus {
+                let mut entries = entries.to_vec();
+                entries.extend([
+                    BindGroupEntry {
+                        binding: 9,
+                        resource: BindingResource::TextureView(&curl.unwrap().texture_view),
+                    },
+                    BindGroupEntry {
+                        binding: 10,
+                        resource: uniform.binding().unwrap(),
+                    },
+                ]);
+                make_group(&pipelines.march, &entries)
+            } else {
+                make_group(&pipelines.march, &entries)
+            }
         } else {
             let weather = weather.unwrap();
             let wind = (WIND.as_dvec3() * camera.elapsed).as_vec3();
@@ -666,7 +712,7 @@ fn render_clouds(
             &mut ctx,
             if matches!(
                 pipelines.source,
-                CloudSource::Atmosphere | CloudSource::Procedural
+                CloudSource::Atmosphere | CloudSource::Cumulus | CloudSource::Procedural
             ) {
                 "cloud_ray_march"
             } else {

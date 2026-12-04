@@ -1,5 +1,7 @@
 import bevy_core_pipeline::fullscreen_vertex_shader::FullscreenVertexOutput;
 import super::cloud_view::{cloud, view_ray, scene_view_depth, orbital_cloud_weight, NO_OCCLUDER};
+@if(COLIBRI_CUMULUS)
+import super::cloud_cumulus::cumulus_extinction;
 
 @group(1) @binding(0) var shape_field: texture_3d<f32>;
 @group(1) @binding(1) var shape_sampler: sampler;
@@ -18,7 +20,10 @@ import super::cloud_view::{cloud, view_ray, scene_view_depth, orbital_cloud_weig
 const LIQUID_EXTINCTION: f32 = 0.0053;
 const ICE_EXTINCTION: f32 = 0.00028;
 const WEIGHT_CUTOFF: f32 = 0.008;
+@if(!COLIBRI_CUMULUS)
 const MAX_MARCH_STEPS: u32 = 88u;
+@if(COLIBRI_CUMULUS)
+const MAX_MARCH_STEPS: u32 = 112u;
 
 struct Ray {
     direction: vec3<f32>,
@@ -108,13 +113,19 @@ fn weather(p: vec3<f32>, footprint: f32) -> vec4<f32> {
 }
 
 @if(COLIBRI_ATMOSPHERE)
-fn advected_detail(p: vec3<f32>, footprint: f32, mass: f32) -> vec3<f32> {
+fn atmospheric_drift(p: vec3<f32>, footprint: f32) -> vec4<f32> {
     let lod = atmospheric_lod(footprint);
     let alpha = cloud.radii.w;
-    var drift = textureSampleLevel(next_drift, weather_sampler, p, lod).xyz;
+    var drift = textureSampleLevel(next_drift, weather_sampler, p, lod);
     if alpha < 1.0 {
-        drift = mix(textureSampleLevel(previous_drift, weather_sampler, p, lod).xyz, drift, alpha);
+        drift = mix(textureSampleLevel(previous_drift, weather_sampler, p, lod), drift, alpha);
     }
+    return drift;
+}
+
+@if(COLIBRI_ATMOSPHERE && !COLIBRI_CUMULUS)
+fn advected_detail(p: vec3<f32>, footprint: f32, mass: f32) -> vec3<f32> {
+    let drift = atmospheric_drift(p, footprint).xyz;
     let shear = 1.0 + 0.25 * saturate((length(p) - cloud.radii.x) / 8000.0);
     return p - (1000.0 * shear / max(mass, 0.001)) * drift;
 }
@@ -211,7 +222,7 @@ fn density(
     return Sample(LIQUID_EXTINCTION * base * top * condensation * interior, h, mass);
 }
 
-@if(COLIBRI_ATMOSPHERE)
+@if(COLIBRI_ATMOSPHERE && !COLIBRI_CUMULUS)
 fn active_weather(w: vec4<f32>, ice: bool) -> bool {
     return select(w.x > 0.008, w.y > 0.006, ice);
 }
@@ -223,7 +234,7 @@ fn liquid_profile(w: vec4<f32>) -> vec2<f32> {
     return vec2<f32>(base, base + meters_per_mass * w.w);
 }
 
-@if(COLIBRI_ATMOSPHERE)
+@if(COLIBRI_ATMOSPHERE && !COLIBRI_CUMULUS)
 fn density(
     p: vec3<f32>, radius: f32, w: vec4<f32>, profile: vec2<f32>, footprint: f32,
     ice: bool, details: bool, local_mass: f32,
@@ -269,6 +280,33 @@ fn density(
     return Sample(extinction, h, mass);
 }
 
+@if(COLIBRI_CUMULUS)
+fn active_weather(w: vec4<f32>, ice: bool) -> bool {
+    return !ice && w.x > 0.008;
+}
+
+@if(COLIBRI_CUMULUS)
+fn density(
+    p: vec3<f32>, radius: f32, w: vec4<f32>, profile: vec2<f32>, footprint: f32,
+    ice: bool, details: bool, local_mass: f32,
+) -> Sample {
+    if !active_weather(w, ice) {
+        return Sample(0.0, 0.0, -1.0);
+    }
+    let base = cloud.layers.x + profile.x;
+    let h = (radius - base) / max(profile.y - profile.x, 1.0);
+    if h <= 0.0 || h >= 1.0 {
+        return Sample(0.0, saturate(h), -1.0);
+    }
+    let state = atmospheric_drift(p, footprint) / w.x;
+    let altitude = radius - cloud.radii.x;
+    let shear = 1.0 + 0.25 * saturate(altitude / 8000.0);
+    let extinction = cumulus_extinction(p, p / radius, altitude,
+        (1000.0 * shear) * state.xyz, h, w.x - 0.008, saturate(w.y / w.x),
+        saturate(state.w), footprint, details);
+    return Sample(extinction, h, -1.0);
+}
+
 fn air_transmission(radius: f32, zenith: f32) -> vec3<f32> {
     let ground = cloud.radii.x;
     let top = cloud.radii.z;
@@ -300,7 +338,12 @@ fn shadow_span(
     var start = range.x;
     for (var i = 1u; i <= count; i += 1u) {
         let fraction = f32(i) / f32(count);
+        @if(!COLIBRI_CUMULUS)
         let finish = range.x + span * fraction * fraction;
+        // Shallow cloud cores need the closest shadow tap to remain local
+        // when a low sun stays in the planetary shell for many kilometers.
+        @if(COLIBRI_CUMULUS)
+        let finish = range.x + span * fraction * fraction * fraction;
         let step_size = finish - start;
         let distance = start + step_size * 0.5;
         let q = p + cloud.sun.xyz * distance;
@@ -353,11 +396,17 @@ fn scattered_light(
         liquid = shell_spans(liquid_exit, sphere_span(sun_line, cloud.layers.x), 45000.0);
         ice = shell_spans(ice_exit, ice_base, 45000.0);
     }
+    @if(!COLIBRI_CUMULUS)
     var optical = shadow_span(p, liquid.xy, footprint, w, profile, sample.mass, false)
         + shadow_span(p, ice.xy, footprint, w, profile, -1.0, true);
+    @if(COLIBRI_CUMULUS)
+    var optical = shadow_span(p, liquid.xy, footprint, w, profile, sample.mass, false);
     if zenith < 0.0 {
+        @if(!COLIBRI_CUMULUS)
         optical += shadow_span(p, liquid.zw, footprint, w, profile, sample.mass, false)
             + shadow_span(p, ice.zw, footprint, w, profile, -1.0, true);
+        @if(COLIBRI_CUMULUS)
+        optical += shadow_span(p, liquid.zw, footprint, w, profile, sample.mass, false);
     }
     let direct = sun_rgb * air_transmission(radius, max(zenith, horizon)) * daylight;
     let beam = exp(-optical);
@@ -380,20 +429,37 @@ fn march(ray: Ray, interval: vec2<f32>, ice: bool, result: ptr<function, Integra
     // longest possible near-horizontal path inside a deck.
     let orbital = orbital_cloud_weight();
     let orbital_step = span / select(16.0, 8.0, ice);
+    @if(!COLIBRI_CUMULUS)
     let min_step = span / f32(MAX_MARCH_STEPS);
-    let max_step = max(span / select(10.0, 5.0, ice), min_step);
+    let max_step = span / select(10.0, 5.0, ice);
     var start = interval.x;
     var light_t = -1e9;
     var light_extinction = 0.0;
     var lighting = vec3<f32>(0.0);
     for (var i = 0u; i < MAX_MARCH_STEPS; i += 1u) {
         let footprint = start * ray.footprint;
-        let liquid_spacing = 88.0 + 34.0 * smoothstep(850.0, 2800.0, start);
-        let spacing = max(select(liquid_spacing, 420.0, ice) + start * 0.013, footprint * 0.46);
+        // A geometric floor on step size fits the remaining shell in the
+        // march budget without taking kilometer-wide taps at the camera.
+        @if(COLIBRI_CUMULUS)
+        let min_step = (start - interval.x + span / (exp(4.5) - 1.0))
+            * (exp(4.5 / f32(MAX_MARCH_STEPS)) - 1.0);
+        @if(!COLIBRI_CUMULUS)
+        let base_spacing = select(88.0 + 34.0 * smoothstep(850.0, 2800.0, start), 420.0, ice)
+            + start * 0.013;
+        @if(COLIBRI_CUMULUS)
+        let base_spacing = mix(52.0 + 0.007 * start, 122.0 + 0.013 * start,
+            smoothstep(12000.0, 45000.0, start));
+        let spacing = max(base_spacing, footprint * 0.46);
         // Uniform quadrature over the analytic deck at orbit: no changing
         // sample count or weather-dependent skipping across adjacent pixels.
         let step_size = min(mix(clamp(spacing, min_step, max_step), orbital_step, orbital), interval.y - start);
-        let t = start + step_size * mix(ray.jitter, 0.5, orbital);
+        @if(!COLIBRI_CUMULUS)
+        let jitter = ray.jitter;
+        // Decorrelation between strata breaks up coherent bands when rays
+        // cross sharp billow edges. The orbital quadrature remains centered.
+        @if(COLIBRI_CUMULUS)
+        let jitter = 0.12 + 0.76 * fract((ray.jitter - 0.12) / 0.76 + f32(i) * 0.75487766);
+        let t = start + step_size * mix(jitter, 0.5, orbital);
         let p = cloud.eye.xyz + t * ray.direction;
         let sample_width = max(footprint, step_size * 0.53);
         let w = weather(p, sample_width);
@@ -542,9 +608,11 @@ fn march_clouds(input: FullscreenVertexOutput) -> Fragment {
     let jitter = march_jitter(vec2<u32>(input.position.xy), max(outer.x, 0.0) * footprint);
     let ray = Ray(direction, footprint, phase, jitter);
     var result = Integral(vec3<f32>(0.0), 1.0, 0.0);
+    @if(!COLIBRI_CUMULUS)
     march(ray, ice.xy, true, &result);
     march(ray, liquid.xy, false, &result);
     march(ray, liquid.zw, false, &result);
+    @if(!COLIBRI_CUMULUS)
     march(ray, ice.zw, true, &result);
     let alpha = 1.0 - result.transmission;
     if alpha < 0.001 {

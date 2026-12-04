@@ -46,13 +46,13 @@ impl Column {
         (base, depth)
     }
 
-    pub fn render(self, ground: f32) -> [Vec4; 2] {
+    fn render(self, ground: f32, cumulus: bool) -> [Vec4; 2] {
         let (base, depth) = self.deck(ground);
         // Quantization bounds cache invalidation from very small coefficient
         // changes. The two rendered endpoints are still blended continuously.
         let liquid = (self.thermo.w * 1024.0).round() / 1024.0;
         let ice = (self.ice * 1024.0).round() / 1024.0;
-        let weather = Vec4::new(
+        let mut weather = Vec4::new(
             liquid,
             ice,
             0.001 * liquid * base.round(),
@@ -61,6 +61,27 @@ impl Column {
         // Premultiply the profile and displacement by their relevant mass.
         // Dry nodes remain zero, and mip filtering does not mix dry columns'
         // arbitrary profiles or displacements into nearby cloud.
+        if cumulus {
+            // Humidity of the air available to entrain, estimated from the
+            // environmental column below cloud base. The undiluted core is
+            // represented independently by the condensate.
+            let h = base * 0.55;
+            let vapor = self.thermo.z * (-h / 6_200.0).exp();
+            let cap = saturation(
+                self.thermo.x - LAPSE * h,
+                self.thermo.y * (-h / 8_350.0).exp(),
+            );
+            let humidity = (vapor / cap).clamp(0.0, 1.0);
+            let uplift = ((self.lift + 0.12) / 0.55).clamp(0.0, 1.0);
+            let ventilation = (self.wind.length() / MAX_WIND).clamp(0.0, 1.0);
+            let activity = (0.38 * uplift + 0.42 * humidity + 0.20 * ventilation).clamp(0.0, 1.0);
+            weather.y = liquid * (activity * 256.0).round() / 256.0;
+            let drift = (self.drift * 2.0).round() * (0.0005 * liquid);
+            return [
+                weather,
+                drift.extend(liquid * (humidity * 256.0).round() / 256.0),
+            ];
+        }
         let drift = (self.drift * 2.0).round() * (0.0005 * (liquid + ice));
         [weather, drift.extend(0.0)]
     }
@@ -412,12 +433,18 @@ impl Model {
         )
     }
 
-    pub fn render_coefficients(&self, alpha: f32, mut output: &mut [[Vec4; 2]], pool: &TaskPool) {
+    pub fn render_coefficients(
+        &self,
+        alpha: f32,
+        mut output: &mut [[Vec4; 2]],
+        cumulus: bool,
+        pool: &TaskPool,
+    ) {
         output.par_chunk_map_mut(pool, 512, |chunk, coefficients| {
             for (i, coeff) in (chunk * 512..).zip(coefficients) {
                 *coeff = self.old[i]
                     .blend(self.current[i], alpha)
-                    .render(self.surface[i].mean_height);
+                    .render(self.surface[i].mean_height, cumulus);
             }
         });
     }
@@ -474,6 +501,28 @@ mod tests {
     use super::*;
     use bevy::tasks::{TaskPool, TaskPoolBuilder};
 
+    #[test]
+    fn cumulus_cache_weights_state_and_excludes_dry_columns() {
+        let mut column = Column {
+            thermo: Vec4::new(290.0, 1013.0, 10.0, 0.5),
+            wind: Vec3::X * 15.0,
+            lift: 0.25,
+            ice: 0.125,
+            drift: Vec3::new(100.0, -50.0, 25.0),
+        };
+        let [weather, flow] = column.render(0.0, true);
+        let [old_weather, old_flow] = column.render(0.0, false);
+        assert_eq!(weather.xzw(), old_weather.xzw());
+        assert_eq!(old_weather.y, column.ice);
+        assert_eq!(old_flow.w, 0.0);
+        assert!(weather.y > 0.0 && weather.y <= weather.x);
+        assert!(flow.w > 0.0 && flow.w <= weather.x);
+        assert!((flow.xyz() * (1000.0 / weather.x)).abs_diff_eq(column.drift, 1e-4));
+
+        column.thermo.w = 0.0;
+        assert_eq!(column.render(0.0, true), [Vec4::ZERO; 2]);
+        assert_eq!(column.render(0.0, false)[0].y, column.ice);
+    }
     #[test]
     fn moisture_flux_crosses_faces_and_preserves_every_phase() {
         let pool = TaskPoolBuilder::new().num_threads(2).build();

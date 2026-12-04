@@ -8,6 +8,7 @@ use bevy::{
         Extent3d, TextureDataOrder, TextureDimension, TextureFormat, TextureViewDescriptor,
         TextureViewDimension,
     },
+    tasks::{ComputeTaskPool, ParallelSliceMut},
 };
 
 const WEATHER_SIZE: u32 = 256;
@@ -138,6 +139,122 @@ pub(super) fn shape() -> Image {
     image
 }
 
+pub(super) fn cumulus() -> (Image, Image) {
+    let pool = ComputeTaskPool::get();
+    let side = 128_u32;
+    let low = Worley::new(8);
+    let high = Worley::new(16);
+    let mut shape = vec![0; side.pow(3) as usize * 4];
+    shape.par_chunk_map_mut(pool, 16_384, |chunk, bytes| {
+        for (i, texel) in (chunk * 4096..).zip(bytes.chunks_exact_mut(4)) {
+            let p = texel_center(i, side);
+            let broad = gradient_noise(p, 8, 41);
+            let bud = gradient_noise(p, 16, 173);
+            texel.copy_from_slice(
+                [
+                    0.64 * broad + 0.36 * (low.sample(p) + 0.05),
+                    0.64 * bud + 0.36 * (high.sample(p) + 0.05),
+                    1.0 - high.sample(p),
+                    gradient_noise(p, 8, 397),
+                ]
+                .map(unorm)
+                .as_slice(),
+            );
+        }
+    });
+
+    let side_curl = 64_u32;
+    let mut potential = vec![Vec3::ZERO; side_curl.pow(3) as usize];
+    potential.par_chunk_map_mut(pool, 4096, |chunk, texels| {
+        for (i, texel) in (chunk * 4096..).zip(texels) {
+            let p = texel_center(i, side_curl);
+            *texel = Vec3::new(
+                gradient_noise(p, 8, 379),
+                gradient_noise(p, 8, 443),
+                gradient_noise(p, 8, 541),
+            );
+        }
+    });
+    let mut curl = vec![Vec3::ZERO; potential.len()];
+    let n = side_curl as usize;
+    curl.par_chunk_map_mut(pool, 4096, |chunk, texels| {
+        for (i, texel) in (chunk * 4096..).zip(texels) {
+            let [x, y, z] = [i % n, i / n % n, i / (n * n)];
+            let at = |x, y, z| potential[(z * n + y) * n + x];
+            let ahead = |i| (i + 1) & (n - 1);
+            let behind = |i| (i + n - 1) & (n - 1);
+            let dx = at(ahead(x), y, z) - at(behind(x), y, z);
+            let dy = at(x, ahead(y), z) - at(x, behind(y), z);
+            let dz = at(x, y, ahead(z)) - at(x, y, behind(z));
+            *texel = Vec3::new(dy.z - dz.y, dz.x - dx.z, dx.y - dy.x);
+        }
+    });
+    // Use one normalization for all components to preserve the curl's
+    // direction. The potential derivatives are never evaluated in the march.
+    let peak = curl.iter().map(|u| u.length()).fold(0.0, f32::max);
+    let mut vectors = vec![0; curl.len() * 4];
+    vectors.par_chunk_map_mut(pool, 16_384, |chunk, bytes| {
+        for (i, texel) in (chunk * 4096..).zip(bytes.chunks_exact_mut(4)) {
+            let u = (0.5 + 0.5 / peak * curl[i]).to_array();
+            texel.copy_from_slice(
+                [u[0], u[1], u[2], {
+                    let p = texel_center(i, side_curl);
+                    0.78 * gradient_noise(p, 8, 613) + 0.22 * gradient_noise(p, 16, 811)
+                }]
+                .map(unorm)
+                .as_slice(),
+            );
+        }
+    });
+    let volume = |side, data| {
+        let mut image = with_mips(
+            side,
+            side,
+            TextureDimension::D3,
+            TextureFormat::Rgba8Unorm,
+            data,
+        );
+        image.sampler = filtered(ImageAddressMode::Repeat);
+        image
+    };
+    (volume(side, shape), volume(side_curl, vectors))
+}
+
+fn texel_center(index: usize, side: u32) -> Vec3 {
+    let i = index as u32;
+    (UVec3::new(i % side, i / side % side, i / side.pow(2)).as_vec3() + 0.5) / side as f32
+}
+
+fn gradient_noise(p: Vec3, cells: i32, seed: u32) -> f32 {
+    let p = p * cells as f32;
+    let cell = p.floor().as_ivec3();
+    let f = p - cell.as_vec3();
+    let weight = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    let corner = |x, y, z| {
+        let offset = IVec3::new(x, y, z);
+        let c = (cell + offset) & IVec3::splat(cells - 1);
+        let hash = lattice_hash(c, seed);
+        // Improved Perlin's twelve edge gradients, with four repeated entries.
+        let h = hash & 15;
+        let d = f - offset.as_vec3();
+        let u = if h < 8 { d.x } else { d.y };
+        let v = if h < 4 {
+            d.y
+        } else if h == 12 || h == 14 {
+            d.x
+        } else {
+            d.z
+        };
+        (if h & 1 == 0 { u } else { -u }) + (if h & 2 == 0 { v } else { -v })
+    };
+    let slice = |z| {
+        corner(0, 0, z)
+            .lerp(corner(1, 0, z), weight.x)
+            .lerp(corner(0, 1, z).lerp(corner(1, 1, z), weight.x), weight.y)
+    };
+    (0.5 + 0.57 * slice(0).lerp(slice(1), weight.z)).clamp(0.0, 1.0)
+}
+
 struct Worley {
     period: i32,
     points: Vec<Vec3>,
@@ -196,13 +313,7 @@ fn value_noise(position: Vec3, period: i32, seed: u32) -> f32 {
         if period != 0 {
             c = c.rem_euclid(IVec3::splat(period));
         }
-        let mut h = seed
-            ^ (c.x as u32).wrapping_mul(0x9e37_79b9)
-            ^ (c.y as u32).wrapping_mul(0x85eb_ca6b)
-            ^ (c.z as u32).wrapping_mul(0xc2b2_ae35);
-        h = (h ^ (h >> 16)).wrapping_mul(0x7feb_352d);
-        h = (h ^ (h >> 15)).wrapping_mul(0x846c_a68b);
-        ((h ^ (h >> 16)) >> 8) as f32 * (1.0 / 16_777_215.0)
+        (lattice_hash(c, seed) >> 8) as f32 * (1.0 / 16_777_215.0)
     };
     let slice = |z| {
         let a = lattice(0, 0, z).lerp(lattice(1, 0, z), weight.x);
@@ -210,6 +321,16 @@ fn value_noise(position: Vec3, period: i32, seed: u32) -> f32 {
         a.lerp(b, weight.y)
     };
     slice(0).lerp(slice(1), weight.z)
+}
+
+fn lattice_hash(c: IVec3, seed: u32) -> u32 {
+    let mut h = seed
+        ^ (c.x as u32).wrapping_mul(0x9e37_79b9)
+        ^ (c.y as u32).wrapping_mul(0x85eb_ca6b)
+        ^ (c.z as u32).wrapping_mul(0xc2b2_ae35);
+    h = (h ^ (h >> 16)).wrapping_mul(0x7feb_352d);
+    h = (h ^ (h >> 15)).wrapping_mul(0x846c_a68b);
+    h ^ (h >> 16)
 }
 
 fn filtered(mode: ImageAddressMode) -> ImageSampler {

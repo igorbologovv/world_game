@@ -91,6 +91,7 @@ IGOR_CLOUD_DNA=1 ./run.sh --spawn palm-coast
 `IGOR_CLOUD_SOURCE=procedural` selects the previous procedural volumetric
 density source. `IGOR_CLOUD_DNA=1` takes precedence and keeps the previous
 DNA profiles, including `IGOR_CLOUD_PROFILE=bank` and `humilis`.
+`IGOR_CLOUD_TYPE=cumulus` selects the [Cumulus humilis morphology](colibri-cloud-morphology.md) driven by the atmospheric field.
 
 | Variable | Default | Range and effect |
 | --- | ---: | --- |

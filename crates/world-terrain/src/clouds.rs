@@ -30,7 +30,7 @@ pub(super) fn install(app: &mut App) {
         .init_resource::<CloudMode>()
         .add_systems(Startup, spawn.after(WorldReady))
         .add_systems(Update, select_renderer);
-    if CloudSource::selected() == CloudSource::Atmosphere {
+    if CloudSource::selected().uses_atmosphere() {
         atmosphere::install(app);
     }
     volumetric::install(app);
@@ -39,6 +39,7 @@ pub(super) fn install(app: &mut App) {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CloudSource {
     Atmosphere,
+    Cumulus,
     Procedural,
     DnaBank,
     DnaHumilis,
@@ -55,9 +56,15 @@ impl CloudSource {
             }
         } else if std::env::var("IGOR_CLOUD_SOURCE").as_deref() == Ok("procedural") {
             Self::Procedural
+        } else if std::env::var("IGOR_CLOUD_TYPE").as_deref() == Ok("cumulus") {
+            Self::Cumulus
         } else {
             Self::Atmosphere
         }
+    }
+
+    fn uses_atmosphere(self) -> bool {
+        matches!(self, Self::Atmosphere | Self::Cumulus)
     }
 }
 
@@ -79,6 +86,7 @@ struct LegacyProxy;
 struct CloudFields {
     shape: Handle<Image>,
     weather: Handle<Image>,
+    curl: Option<Handle<Image>>,
 }
 
 fn select_renderer(
@@ -165,9 +173,23 @@ fn spawn(
     // The margin encloses the analytic shell between the proxy's vertices.
     let proxy = Sphere::new(radius + TOP + 500.0).mesh().ico(24).unwrap();
     let weather = images.add(fields::weather());
+    let (shape, curl) = if CloudSource::selected() == CloudSource::Cumulus {
+        let start = std::time::Instant::now();
+        let (shape, curl) = fields::cumulus();
+        let bytes =
+            shape.data.as_ref().map_or(0, Vec::len) + curl.data.as_ref().map_or(0, Vec::len);
+        info!(
+            "Cumulus noise and curl precomputation: {:.1} ms, {bytes} texture bytes",
+            start.elapsed().as_secs_f64() * 1_000.0
+        );
+        (images.add(shape), Some(images.add(curl)))
+    } else {
+        (images.add(fields::shape()), None)
+    };
     commands.insert_resource(CloudFields {
-        shape: images.add(fields::shape()),
+        shape,
         weather: weather.clone(),
+        curl,
     });
     root.spawn(
         &mut commands,

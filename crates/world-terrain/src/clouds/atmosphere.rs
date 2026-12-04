@@ -18,6 +18,7 @@ use bevy::{
 };
 use world_core::{SurfaceHeights, runtime::WorldReady};
 
+use super::CloudSource;
 use crate::celestial::{Clock, DAY, PresentationSun, sun_direction_at};
 use model::Model;
 
@@ -45,6 +46,7 @@ struct Settings {
     cache_side: u32,
     scale: f32,
     seed: u32,
+    cumulus: bool,
 }
 
 impl Settings {
@@ -64,6 +66,7 @@ impl Settings {
                 .next_power_of_two(),
             scale: parameter("TIME_SCALE", 8.0_f32).clamp(0.0, 120.0),
             seed: parameter("SEED", 19_u32),
+            cumulus: CloudSource::selected() == CloudSource::Cumulus,
         }
     }
 }
@@ -159,7 +162,7 @@ fn initialize(
         pool,
     );
     let mut coefficients = vec![[Vec4::ZERO; 2]; model.current.len()];
-    model.render_coefficients(0.0, &mut coefficients, pool);
+    model.render_coefficients(0.0, &mut coefficients, settings.cumulus, pool);
     commands.insert_resource(Snapshot {
         layout: Arc::new(cache::Layout::new(&model.grid, settings.cache_side)),
         coefficients: coefficients.into(),
@@ -245,7 +248,7 @@ fn tick(
         if *revision > 0 {
             let alpha = (*regional_phase / regional_period) as f32;
             let mut values = vec![[Vec4::ZERO; 2]; model.current.len()];
-            model.render_coefficients(alpha, &mut values, pool);
+            model.render_coefficients(alpha, &mut values, settings.cumulus, pool);
             if values.as_slice() != &*snapshot.coefficients {
                 snapshot.coefficients = values.into();
                 snapshot.revision += 1;
