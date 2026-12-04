@@ -6,15 +6,17 @@ root="$PWD"
 spawn=saved
 prepare_only=0
 rebuild_dna=0
+baseline=0
 while (($#)); do
     case "$1" in
         --spawn)
             if (($# < 2)); then echo "Missing --spawn value" >&2; exit 2; fi
             spawn="$2"; shift 2 ;;
+        --baseline) baseline=1; shift ;;
         --rebuild-dna) rebuild_dna=1; shift ;;
         --prepare-only) prepare_only=1; shift ;;
         -h|--help)
-            echo "Usage: ./run.sh [--spawn saved|palm-coast|starter-river] [--rebuild-dna] [--prepare-only]"
+            echo "Usage: ./run.sh [--spawn saved|palm-coast|starter-river] [--baseline] [--rebuild-dna] [--prepare-only]"
             exit 0 ;;
         *) echo "Unknown argument: $1" >&2; exit 2 ;;
     esac
@@ -118,11 +120,18 @@ prepare_dna() {
 }
 
 launch() {
-    prepare_dna
+    if ((baseline && !prepare_only)); then
+        export IGOR_PLANT_DNA=0
+    else
+        prepare_dna
+    fi
     if ((prepare_only)); then return 0; fi
-    echo "Colibri: spawn=$spawn, ocean=V4, forest=PROC4/60M, plant DNA=on"
+    echo "Colibri: spawn=$spawn, ocean=V4, forest=PROC4/60M, plant DNA=$IGOR_PLANT_DNA" 
+    echo "Water: V1=$IGOR_WATER_V1 REAL=$IGOR_WATER_REAL OCCLUSION=$IGOR_WATER_OCCLUSION TURBIDITY=${IGOR_WATER_TURBIDITY:-default}"
     # Cargo supplies the shared Bevy library path. Do not execute a stale binary.
     cargo run --release --locked -p world-client -- --spawn "$spawn"
 }
 # Keep diagnostics in one predictable location and preserve Cargo's exit code.
-launch 2>&1 | tee /tmp/colibri-plant-dna.log
+log=/tmp/colibri-plant-dna.log
+if ((baseline)); then log=/tmp/colibri-plant-baseline.log; fi
+launch 2>&1 | tee "$log"
