@@ -251,6 +251,7 @@ struct CloudPipelines {
     upscale: BindGroupLayoutDescriptor,
     march_ids: [CachedRenderPipelineId; 2],
     dna: bool,
+    cumulus: bool,
     temporal_id: CachedRenderPipelineId,
     upscale_ids: [CachedRenderPipelineId; 2],
     atmosphere_sampler: Sampler,
@@ -289,7 +290,8 @@ fn init_pipelines(
     let filtering = sampler(SamplerBindingType::Filtering);
     let image = || texture_2d(TextureSampleType::Float { filterable: false });
     let dna = std::env::var("IGOR_CLOUD_DNA").is_ok_and(|v| v == "1");
-    info!("Colibri cloud renderer: {}", if dna { "experimental analytic DNA" } else { "legacy volume march" });
+    let cumulus = dna && !std::env::var("IGOR_CLOUD_PROFILE").is_ok_and(|v| v == "bank");
+    info!("Colibri cloud renderer: {}", if cumulus { "fair-weather cumulus DNA" } else if dna { "V6 analytic cloud bank" } else { "legacy volume march" });
     let march = layout(
         "cloud density and atmosphere",
         &BindGroupLayoutEntries::sequential(
@@ -354,7 +356,7 @@ fn init_pipelines(
     let march_ids = [0, 1].map(|msaa| {
         pipeline(
             "march_clouds",
-            if dna { "shaders/cloud_dna.wesl" } else { "shaders/volumetric_clouds.wesl" },
+            if cumulus { "shaders/cloud_dna_cumulus.wesl" } else if dna { "shaders/cloud_dna.wesl" } else { "shaders/volumetric_clouds.wesl" },
             msaa,
             &common[msaa],
             &march,
@@ -390,6 +392,7 @@ fn init_pipelines(
         upscale,
         march_ids,
         dna,
+        cumulus,
         temporal_id,
         upscale_ids,
         atmosphere_sampler: device.create_sampler(&SamplerDescriptor {
@@ -447,7 +450,7 @@ fn render_clouds(
     let history = history.as_mut().unwrap();
     history.update(camera, frame.0, &gpu, &queue);
     let dna_cache = dna_cache.get_or_insert_with(|| dna::DnaCache::new(
-        pipelines.dna, camera.eye.as_vec3(), camera.rotation,
+        pipelines.dna, pipelines.cumulus, camera.eye.as_vec3(), camera.rotation,
         (WIND.as_dvec3()*camera.elapsed).as_vec3(),
     ));
     dna_cache.update(camera.sun, &gpu, &queue);

@@ -108,3 +108,18 @@ paths. Desaturate ambient illumination and soften internal shadow contrast.
 The lobe count, uniform size and 24 integration intervals stay unchanged.
 The CPU shadow cache remains approximate with respect to turbulent erosion.
 GPU and Rust validation pending. Only the experimental cloud path changes.
+
+## Fair-weather cumulus profile
+`IGOR_CLOUD_DNA=1 ./run.sh` now spawns eight independent small clouds of
+different radii and condensation heights (roughly 1.7–2.1 km base, depending
+on group). Each cloud has 28 shared-hierarchy billows, plus its coarse LOD.
+A dedicated shader uses smaller turbulence scales, gentler erosion and
+separate condensation floors. It sorts and merges intersected group spans,
+integrates only those spans, and composites front to back without marching
+empty sky between clouds. The 224 fine billow / 8 coarse group uniform
+payload is unchanged. The CPU cache uses unscaled light rays for this profile.
+Run `IGOR_CLOUD_DNA=1 IGOR_CLOUD_PROFILE=bank ./run.sh` for the preserved
+V6 bank (original shader unchanged), or `./run.sh` for legacy global clouds.
+This is a fixed test cluster around the initial camera, not planet-wide weather.
+Cloud bases and lighting are artistic approximations; compilation, visual
+quality and GPU timings require local verification.

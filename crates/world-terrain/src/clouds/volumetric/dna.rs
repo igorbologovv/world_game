@@ -81,7 +81,7 @@ fn bound(centers:&[Vec4])->Vec4{
  c.extend(r)
 }
 impl DnaUniform{
- fn generate(eye:Vec3,rotation:Quat,wind:Vec3)->Self{
+ fn generate(eye:Vec3,rotation:Quat,wind:Vec3,cumulus:bool)->Self{
   let mut d=Self::default();let mut rng=Rng(0x891f42ad);
   let up=eye.normalize_or_zero();
   let look=rotation*Vec3::NEG_Z;
@@ -89,34 +89,46 @@ impl DnaUniform{
    let a=if up.y.abs()<0.9{Vec3::Y}else{Vec3::X};up.cross(a).normalize()
   });
   // Anchor the cloud 13.5 km along the surface, in the initial heading.
-  let angle=13500.0/RADIUS as f32;
+  let angle=(if cumulus{7500.0}else{13500.0})/RADIUS as f32;
   let up=(up*angle.cos()+tangent*angle.sin()).normalize();
   let right=tangent.cross(up).normalize();
   let forward=up.cross(right).normalize();
   // A low, connected condensation base with progressively higher towers.
   // All child billows overlap their parent; the smallest sit on exposed
   // surfaces rather than filling the already opaque interior.
-  let origin=up*(RADIUS as f32+3000.0)-wind;
+  let origin=up*(RADIUS as f32+if cumulus{1600.0}else{3000.0})-wind;
   d.base=origin.extend(0.0);
-  d.up=up.extend(0.0);
+  d.up=up.extend(if cumulus{1.0}else{0.0});
   // Uneven convective cells, a deep saddle, a detached bank and two
   // evaporating fragments. Offset in depth as well as across the sky.
   // Last column is condensation strength, not a screen-space opacity.
-  let layout=[
+  // Eight independent fair-weather clouds at different distances,
+  // heights and sizes. Each group has its own condensation floor.
+  let layout=if cumulus{[
+   (-3100.0,-3100.0,210.0,220.0,0.82),
+   (-1250.0,-1700.0,330.0,310.0,1.0),
+   (850.0,-2600.0,170.0,175.0,0.73),
+   (2850.0,-750.0,430.0,350.0,0.96),
+   (-4750.0,2250.0,530.0,270.0,0.90),
+   (-1800.0,3700.0,680.0,380.0,1.0),
+   (1700.0,5100.0,380.0,255.0,0.80),
+   (5250.0,3100.0,620.0,300.0,0.92),
+  ]}else{[
    (-1510.0,-420.0,470.0,640.0,1.0),(-820.0,170.0,790.0,730.0,1.0),
    (-370.0,-280.0,1320.0,490.0,0.86),(380.0,390.0,300.0,370.0,0.54),
    (1550.0,180.0,480.0,520.0,0.82),(2110.0,-400.0,650.0,300.0,0.52),
    (-2550.0,360.0,310.0,240.0,0.34),(2910.0,170.0,390.0,150.0,0.22),
-  ];
-  let lift=|p:Vec3,r:f32|p+up*(0.50*r-(p-origin).dot(up)).max(0.0);
+  ]};
   for (g,(x,z,y,radius,strength)) in layout.into_iter().enumerate(){
    let first=g*CHILDREN;
    let c=origin+right*x+forward*z+up*y;
+   let floor=if cumulus{y-0.64*radius}else{0.0};
+   let lift=|p:Vec3,r:f32|p+up*(floor+0.50*r-(p-origin).dot(up)).max(0.0);
    d.centers[first]=c.extend(radius);
-   d.properties[first].x=rng.range(0.010,0.016)*strength;
+   d.properties[first].x=rng.range(0.010,0.016)*strength*(if cumulus{1.35}else{1.0});
    for i in 0..7{
     let angle=i as f32*2.399963+rng.range(-0.25,0.25);
-    let h=rng.range(-0.45,0.60);
+    let h=if cumulus{rng.range(-0.25,0.95)}else{rng.range(-0.45,0.60)};
     let radial=(right*angle.cos()+forward*angle.sin()+up*h).normalize();
     let r=radius*rng.range(0.42,0.60);
     let shear=right*(h*radius*0.40);
@@ -131,10 +143,13 @@ impl DnaUniform{
     let side=(right*angle.cos()+forward*angle.sin()+up*rng.range(-0.25,0.95)).normalize();
     let radial=(outward*0.82+side*0.65).normalize_or_zero();
     let r=parent.w*rng.range(0.22,0.43);
-    let detached=if i%6==0{1.45}else{1.0};
+    let detached=if i%6==0{if cumulus{1.20}else{1.45}}else{1.0};
     let p=lift(parent.truncate()+radial*parent.w*rng.range(0.68,1.15)*detached,r);
     d.centers[first+8+i]=p.extend(r);
     d.properties[first+8+i].x=rng.range(0.012,0.033)*strength*if i%6==0{0.42}else{1.0};
+   }
+   if cumulus{
+    for i in first..first+CHILDREN{d.properties[i].y=floor;}
    }
    // Moment-matched far LOD for this compact radial kernel. Its normalized
    // variance per axis is approximately 0.144; mass is proportional to R^3.
@@ -152,6 +167,7 @@ impl DnaUniform{
    let s=(variance/mass).sqrt();
    d.centers[FINE+g]=mean.extend(s);
    d.properties[FINE+g].x=mass/s.powi(3);
+   d.properties[FINE+g].y=floor;
    let mut b=bound(&d.centers[first..first+CHILDREN]);
    b.w=b.w.max(b.truncate().distance(mean)+SUPPORT*s);
    d.groups[g]=b;
@@ -160,7 +176,9 @@ impl DnaUniform{
   d
  }
  fn other_depth(&self,index:usize,p:Vec3,sun:Vec3)->f32{
-  let sun_recipe=recipe_vector(sun,self.up.truncate());
+  let cumulus=self.up.w>0.5;
+  let sun_recipe=if cumulus{sun}else{recipe_vector(sun,self.up.truncate())};
+  let density_scale=if cumulus{1.0}else{DENSITY_SCALE};
   let speed=sun_recipe.length().max(1e-6);
   let sun=sun_recipe/speed;
   let mut tau=0.0;
@@ -171,7 +189,7 @@ impl DnaUniform{
    let b=self.groups[g];let rel=b.truncate()-p;let mid=rel.dot(sun);
    if mid+b.w<=0.0||(rel-sun*mid).length_squared()>=b.w*b.w{continue;}
    for j in g*CHILDREN..(g+1)*CHILDREN{
-    if j!=index{tau+=optical(self.centers[j],self.properties[j].x*DENSITY_SCALE/speed,p,sun,0.0,f32::INFINITY);}
+    if j!=index{tau+=optical(self.centers[j],self.properties[j].x*density_scale/speed,p,sun,0.0,f32::INFINITY);}
    }
    if tau>=24.0{return 24.0;}
   }
@@ -196,8 +214,8 @@ pub(super) struct DnaCache{
  data:DnaUniform,uniform:UniformBuffer<DnaUniform>,enabled:bool,sun:Option<Vec3>,initialized:bool,
 }
 impl DnaCache{
- pub(super) fn new(enabled:bool,eye:Vec3,rotation:Quat,wind:Vec3)->Self{
-  let data=if enabled{DnaUniform::generate(eye,rotation,wind)}else{DnaUniform::default()};
+ pub(super) fn new(enabled:bool,cumulus:bool,eye:Vec3,rotation:Quat,wind:Vec3)->Self{
+  let data=if enabled{DnaUniform::generate(eye,rotation,wind,cumulus)}else{DnaUniform::default()};
   if enabled{info!("Colibri Cloud DNA: {} fine billows + {} coarse groups, root {:?}, analytic uniform {} bytes",
    FINE,GROUPS,data.root,16*(3+GROUPS+4*TOTAL));}
   Self{data,uniform:UniformBuffer::default(),enabled,sun:None,initialized:false}
@@ -247,7 +265,8 @@ mod tests{
   assert!((recipe_vector(Vec3::Y,up).length()-1.0/1.4).abs()<1e-6);
  }
  #[test]fn generated_groups_and_light_are_finite(){
-  let mut d=DnaUniform::generate(Vec3::Y*(RADIUS as f32+10.0),Quat::IDENTITY,Vec3::ZERO);
+  for cumulus in [false,true]{
+  let mut d=DnaUniform::generate(Vec3::Y*(RADIUS as f32+10.0),Quat::IDENTITY,Vec3::ZERO,cumulus);
   d.light(Vec3::new(0.2,1.0,-0.4).normalize());
   for i in 0..TOTAL{
    let c=d.centers[i];let g=if i<FINE{i/CHILDREN}else{i-FINE};
@@ -255,6 +274,7 @@ mod tests{
    assert!(c.truncate().distance(d.groups[g].truncate())+SUPPORT*c.w<=d.groups[g].w+0.1);
    assert!(c.truncate().distance(d.root.truncate())+SUPPORT*c.w<=d.root.w+0.1);
    assert!(d.shadows_lo[i].min_element()>=0.0&&d.shadows_hi[i].min_element()>=0.0);
+  }
   }
  }
 }
