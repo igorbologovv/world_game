@@ -1,0 +1,46 @@
+# Colibri Cloud DNA — isolated experiment
+
+Branch: experiment/colibri-cloud-dna, forked from d684a4a.
+Run normally for the original cloud ray marcher:
+```sh
+./run.sh
+```
+Enable one analytic test cloud (the procedural global deck is replaced for
+this experiment, not overlaid):
+```sh
+IGOR_CLOUD_DNA=1 ./run.sh
+```
+The cloud is anchored about 5.5 km ahead of the initial camera's horizontal
+look direction at ~2.35 km altitude; look up if at ground level. It advects
+with the existing wind and is not recreated when the camera moves. F6 retains
+the existing cloud/legacy/clear modes; restart to re-anchor the test cloud.
+The branch does not modify ocean, vegetation, terrain or the original march shader.
+
+## Implementation
+- Eight groups, each a core, five medium billows, six smaller billows.
+- Compact truncated Gaussian extinction with a 3.5 sigma support.
+- Bounding-sphere group rejection and moment-matched distant Gaussian LOD.
+- Analytic Beer-Lambert optical-depth integrals along each intersected ray
+  (erf polynomial approximation). Overlap uses additive optical depth.
+- Twelve ordered depth bins, with scattering source approximated per overlap
+  interval. This is not exact radiative transfer; it avoids a uniform density
+  march but still discretizes lighting and front-to-back composition.
+- Camera-independent CPU cache of external optical depth and a local gradient
+  for each lobe; refreshed when solar direction changes by approximately one
+  degree. Exact local analytic self attenuation in the shader. Approximate
+  higher-order scattering and existing atmosphere LUT, temporal resolve and
+  depth-aware composite. Cache coefficients occupy ~5 KiB; the existing cloud
+  render targets and original texture fields are still allocated.
+- Existing GPU diagnostics label cloud_dna_integrate (compare cloud_ray_march),
+  cloud_temporal_resolve and cloud_depth_aware_composite.
+- CPU tests compare analytic integration to numerical quadrature and check
+  group bounds and finite cache coefficients.
+
+This is deliberately one cloud, not a global weather solution. It has no
+fluid simulation or evolving condensation/evaporation yet, and no claim of
+speedup or photorealism until tested. Gaussian smoothing and approximate
+local shadow gradients can produce soft/incorrect internal lighting.
+For a meaningful A/B compare the same camera pose, sun and resolution; the
+original global cloud deck and one experimental cloud have different coverage.
+Unit tests: cargo test -p world-terrain clouds::volumetric::dna --lib
+GPU and compilation validation must be done on a Rust/Vulkan machine.

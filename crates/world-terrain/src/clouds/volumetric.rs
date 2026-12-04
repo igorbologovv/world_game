@@ -1,5 +1,7 @@
 //! Reduced-resolution cloud march, temporal resolve, and HDR composition.
 
+mod dna;
+
 use bevy::{
     camera::Exposure,
     core_pipeline::{schedule::Core3d, Core3dSystems, FullscreenShader},
@@ -248,6 +250,7 @@ struct CloudPipelines {
     temporal: BindGroupLayoutDescriptor,
     upscale: BindGroupLayoutDescriptor,
     march_ids: [CachedRenderPipelineId; 2],
+    dna: bool,
     temporal_id: CachedRenderPipelineId,
     upscale_ids: [CachedRenderPipelineId; 2],
     atmosphere_sampler: Sampler,
@@ -285,6 +288,8 @@ fn init_pipelines(
     let sample = TextureSampleType::Float { filterable: true };
     let filtering = sampler(SamplerBindingType::Filtering);
     let image = || texture_2d(TextureSampleType::Float { filterable: false });
+    let dna = std::env::var("IGOR_CLOUD_DNA").is_ok_and(|v| v == "1");
+    info!("Colibri cloud renderer: {}", if dna { "experimental analytic DNA" } else { "legacy volume march" });
     let march = layout(
         "cloud density and atmosphere",
         &BindGroupLayoutEntries::sequential(
@@ -296,6 +301,7 @@ fn init_pipelines(
                 filtering,
                 texture_2d(sample),
                 filtering,
+                uniform_buffer::<dna::DnaUniform>(false),
             ),
         ),
     );
@@ -348,7 +354,7 @@ fn init_pipelines(
     let march_ids = [0, 1].map(|msaa| {
         pipeline(
             "march_clouds",
-            "shaders/volumetric_clouds.wesl",
+            if dna { "shaders/cloud_dna.wesl" } else { "shaders/volumetric_clouds.wesl" },
             msaa,
             &common[msaa],
             &march,
@@ -383,6 +389,7 @@ fn init_pipelines(
         temporal,
         upscale,
         march_ids,
+        dna,
         temporal_id,
         upscale_ids,
         atmosphere_sampler: device.create_sampler(&SamplerDescriptor {
@@ -403,6 +410,7 @@ fn render_clouds(
         &Msaa,
     )>,
     mut history: Local<Option<History>>,
+    mut dna_cache: Local<Option<dna::DnaCache>>,
     mut ctx: RenderContext,
     gpu: Res<RenderDevice>,
     queue: Res<RenderQueue>,
@@ -438,6 +446,11 @@ fn render_clouds(
     }
     let history = history.as_mut().unwrap();
     history.update(camera, frame.0, &gpu, &queue);
+    let dna_cache = dna_cache.get_or_insert_with(|| dna::DnaCache::new(
+        pipelines.dna, camera.eye.as_vec3(), camera.rotation,
+        (WIND.as_dvec3()*camera.elapsed).as_vec3(),
+    ));
+    dna_cache.update(camera.sun, &gpu, &queue);
 
     let make_group = |layout: &BindGroupLayoutDescriptor, entries: &[BindGroupEntry]| {
         gpu.create_bind_group(
@@ -465,6 +478,7 @@ fn render_clouds(
             &weather.sampler,
             &atmosphere.transmittance_lut.default_view,
             &pipelines.atmosphere_sampler,
+            dna_cache.binding(),
         )),
     );
     let current = &history.frames[history.write];
@@ -485,7 +499,7 @@ fn render_clouds(
 
     draw(
         &mut ctx,
-        "cloud_ray_march",
+        if pipelines.dna { "cloud_dna_integrate" } else { "cloud_ray_march" },
         march,
         &common,
         &density,
