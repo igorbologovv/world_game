@@ -483,16 +483,7 @@ impl PointRenderer{
   let wind_dir=Vec3::new(0.9,0.0,0.35).normalize();
   let sun=cam.sun_direction.normalize_or(Vec3::Y);
   let lighting=env("IGOR_LIGHTING",1u32)!=0;
-  // sun.y is the sine of the local solar elevation. Preserve the moving
-  // shadow map through sunset and fade its contribution, not its geometry.
-  // Full strength above +3 degrees, zero below -0.6 degrees.
-  let horizon_low=(-0.6f32).to_radians().sin();
-  let horizon_high=3.0f32.to_radians().sin();
-  let sunset=((sun.y-horizon_low)/(horizon_high-horizon_low)).clamp(0.0,1.0);
-  let shadow_strength=if lighting&&env("IGOR_SHADOWS",1u32)!=0&&sun.y.abs()<0.99999{
-   sunset*sunset*(3.0-2.0*sunset)
-  }else{0.0};
-  let shadow_on=shadow_strength>0.0;
+  let shadow_on=lighting&&env("IGOR_SHADOWS",1u32)!=0&&sun.y>0.03&&sun.y.abs()<0.99999;
   let ao=env("IGOR_AO",1u32)!=0;
   let spans=[96.0f32,384.0];
   let sun_r=Vec3::Y.cross(sun).normalize_or(Vec3::X);let sun_u=sun.cross(sun_r);
@@ -838,7 +829,7 @@ impl PointRenderer{
    screen:[w as f32,h as f32,focal,env("IGOR_SMOOTH_STRENGTH",0.85f32).clamp(0.0,1.0)],
    flags:[0,0,self.radius,env("IGOR_SHELL_REACH",0u32).min(16)],
    wind:[wind_dir.x,wind_dir.z,if native_view(){ref_anchor.length() as f32}else{0.0},env("IGOR_FOG_DENSITY",0.0018f32).clamp(0.0,0.03)],
-   sun:map_sun.extend(shadow_strength).to_array(),shadow0:map_centers[0].extend(spans[0]).to_array(),shadow1:map_centers[1].extend(spans[1]).to_array(),
+   sun:map_sun.extend(shadow_on as u32 as f32).to_array(),shadow0:map_centers[0].extend(spans[0]).to_array(),shadow1:map_centers[1].extend(spans[1]).to_array(),
    lighting:[lighting as u32 as f32,ao as u32 as f32,mark_owner as u32 as f32,if self.procedural{4.0}else{0.0}],
    atmosphere:[cam.exposure_scale,(u32::from(hierarchy)| (u32::from(shared)<<1) | (near_density<<2) | (far_smooth<<6) | (small_headers<<7) | (live_z<<8) | (shadow_basis<<9) | (u32::from(self.stable_normals)<<10) | (u32::from(self.mixed)<<11) | (u32::from(self.resolve_palette.is_some())<<12) | (env("IGOR_SCAN_RAW_RGB",0u32).min(1)<<13)) as f32,pixel_offset[0],pixel_offset[1]],
    viewport:[view.viewport_origin[0] as f32,view.viewport_origin[1] as f32,env("IGOR_FOREST_HIZ_REFINE",1u32).min(1) as f32,env("IGOR_FOREST_EARLY_Z",1u32).min(1) as f32],

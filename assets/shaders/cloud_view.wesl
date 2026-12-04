@@ -25,12 +25,6 @@ struct CloudView {
 
 const NO_OCCLUDER: f32 = 1e9;
 
-// At planetary distances the analytic spherical shell is authoritative.
-// Fade out local terrain-depth dependencies well above the flight scene.
-fn orbital_cloud_weight() -> f32 {
-    return smoothstep(80000.0, 200000.0, cloud.eye.w - cloud.radii.x);
-}
-
 fn view_ray(uv: vec2<f32>) -> vec3<f32> {
     let ndc = uv * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0);
     return normalize((cloud.view_from_clip * vec4<f32>(ndc, 0.0, 1.0)).xyz);

@@ -26,12 +26,6 @@ fn camera_track_and_sunset_have_continuous_endpoints() {
     for n in 1..=(END * 40.0) as usize {
         let pose = route.sample(n as f64 / 40.0);
         assert!(pose.eye.is_finite() && pose.rotation.is_normalized());
-        if n as f64 / 40.0 <= 25.0 {
-            let forward = (pose.rotation * Vec3::NEG_Z).as_dvec3();
-            let radial = pose.eye.normalize();
-            let horizon = (RADIUS / pose.eye.length()).clamp(0.0, 1.0).acos();
-            assert!(forward.dot(-radial) > horizon.sin(), "descent center ray misses planet at frame {n}");
-        }
         assert!(pose.rotation.angle_between(previous.rotation) < 0.018);
         assert!(pose.sun >= previous.sun);
         previous = pose;

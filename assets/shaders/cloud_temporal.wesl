@@ -1,5 +1,5 @@
 import bevy_core_pipeline::fullscreen_vertex_shader::FullscreenVertexOutput;
-import super::cloud_view::{cloud, view_ray, orbital_cloud_weight};
+import super::cloud_view::{cloud, view_ray};
 
 @group(1) @binding(0) var current_radiance: texture_2d<f32>;
 @group(1) @binding(1) var current_distances: texture_2d<f32>;
@@ -11,8 +11,7 @@ fn resolve_clouds(input: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     let pixel = vec2<i32>(input.position.xy);
     let color = textureLoad(current_radiance, pixel, 0);
     let sample = textureLoad(current_distances, pixel, 0).xy;
-    let orbital = orbital_cloud_weight();
-    if orbital >= 1.0 || cloud.frame.y == 0u || sample.x <= 0.0 {
+    if cloud.frame.y == 0u || sample.x <= 0.0 {
         return color;
     }
 
@@ -69,5 +68,5 @@ fn resolve_clouds(input: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     let previous = clamp(reprojected / total, low, high);
     let alpha_change = 1.0 - smoothstep(0.10, 0.48, abs(previous.a - color.a));
     let history_weight = mix(0.79, 0.93, smoothstep(600.0, 16000.0, clip.w));
-    return mix(color, previous, history_weight * alpha_change * saturate(total * 1.4) * (1.0 - orbital));
+    return mix(color, previous, history_weight * alpha_change * saturate(total * 1.4));
 }

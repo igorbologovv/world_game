@@ -17,7 +17,7 @@ use bevy::{
     prelude::*,
     render::{
         Render, RenderApp, RenderSystems,
-        render_resource::PipelineCache,
+        render_resource::{PipelineCache, TextureFormat},
         view::screenshot::{Screenshot, save_to_disk},
     },
     tasks::{AsyncComputeTaskPool, Task, block_on, poll_once},
@@ -35,7 +35,7 @@ use world_core::{
     },
 };
 use world_terrain::{PresentationSun, TerrainResidency};
-use world_vegetation::PresentationForest;
+use world_vegetation::{ForestRenderStats, PresentationForest};
 
 use route::{CHAPTERS, Coast, END, Pose, Route};
 
@@ -127,10 +127,13 @@ fn pace(view: Res<PresentationView>, mut limit: ResMut<FrameLimit>) {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage {
-    Warmup,
+    WarmForest,
+    WarmCoast,
+    WarmOrbit,
     Ready,
     Playing,
     Hold,
+    Failed,
 }
 
 struct ExplorerView {
@@ -153,7 +156,6 @@ struct Director {
     queued: bool,
     enter_on_launch: bool,
     stable_frames: u32,
-    stage_started: Instant,
     elapsed: f64,
     chapter: usize,
     frame_times: Vec<f64>,
@@ -168,9 +170,10 @@ struct Director {
 
 struct GameplayView {
     camera: Entity,
-    pose: (WorldCamera, GridCell, Transform, Projection),
+    pose: (WorldCamera, GridCell, Transform, Projection, RenderTarget),
     explorer: Option<ExplorerView>,
     window: Option<(Entity, WindowMode, PresentMode, CursorOptions)>,
+    warm_target: Option<RenderTarget>,
 }
 
 impl Director {
@@ -184,11 +187,10 @@ impl Director {
             ground_ready: false,
             survey: None,
             route_error: None,
-            stage: Stage::Warmup,
+            stage: Stage::WarmForest,
             queued: false,
             enter_on_launch: true,
             stable_frames: 0,
-            stage_started: Instant::now(),
             elapsed: 0.0,
             chapter: 0,
             frame_times: Vec::with_capacity(1500),
@@ -205,7 +207,6 @@ impl Director {
     fn set_stage(&mut self, stage: Stage) {
         self.stage = stage;
         self.stable_frames = 0;
-        self.stage_started = Instant::now();
     }
 
     fn stable(&mut self, ready: bool, frames: u32) -> bool {
@@ -249,7 +250,7 @@ impl Director {
 
 fn plan(mut director: ResMut<Director>, forest: PresentationForest, heights: Res<SurfaceHeights>) {
     if director.gameplay.is_none()
-        || director.stage != Stage::Warmup
+        || director.stage != Stage::WarmForest
         || director.route_error.is_some()
     {
         return;
@@ -265,7 +266,6 @@ fn plan(mut director: ResMut<Director>, forest: PresentationForest, heights: Res
                 Ok(route) => {
                     director.route = route;
                     director.prepared = true;
-                    director.stage_started = Instant::now();
                 }
                 Err(error) => {
                     error!("Cinematic route could not be cleared: {error}");
@@ -315,31 +315,51 @@ fn update(world: &mut World) {
             }
         }
 
+        let terrain = world.resource::<TerrainResidency>();
+        let gpu = world.resource::<Pipelines>().0.load(Ordering::Relaxed);
+        let mesh_ready = terrain.tiles >= 24 && terrain.pending == 0;
+        let forest_ready = world
+            .resource::<ForestRenderStats>()
+            .levels()
+            .into_iter()
+            .any(|count| count > 0);
+        let canopy_ready = world
+            .get_resource::<ForestCanopy>()
+            .is_some_and(|canopy| canopy.layout.fade.w >= 1.0);
+
         let walking = director.stage == Stage::Playing && director.route.is_walking(director.elapsed);
         let mut pose = match director.stage {
-            Stage::Warmup => {
-                if director.route_error.take().is_some() {
-                    leave(world, &mut director);
+            Stage::WarmForest => {
+                if director.route_error.is_some() {
+                    director.set_stage(Stage::Failed);
+                    reveal_window(world, &director);
                     return;
                 }
-                let waited = director.stage_started.elapsed() >= Duration::from_secs(15);
-                let terrain = world.resource::<TerrainResidency>();
-                let gpu = world.resource::<Pipelines>().0.load(Ordering::Relaxed);
-                let canopy_ready = world
-                    .get_resource::<ForestCanopy>()
-                    .is_some_and(|canopy| canopy.layout.fade.w >= 1.0);
-                let ready = director.prepared
-                    && terrain.tiles >= 24
-                    && ((terrain.pending == 0 && gpu && canopy_ready && director.ground_ready)
-                        || waited);
-                if director.stable(ready, 24) {
+                let ready =
+                    director.prepared && mesh_ready && gpu && forest_ready && director.ground_ready;
+                if director.stable(ready, 16) {
+                    director.set_stage(Stage::WarmCoast);
+                    info!("Cinematic forest and nearby terrain ready");
+                }
+                director.route.sample(76.0)
+            }
+            Stage::WarmCoast => {
+                if director.stable(mesh_ready && gpu, 24) {
+                    director.set_stage(Stage::WarmOrbit);
+                    reveal_window(world, &director);
+                    director.route.sample(0.0)
+                } else {
+                    director.route.sample(114.0)
+                }
+            }
+            Stage::WarmOrbit => {
+                if director.stable(mesh_ready && gpu && canopy_ready, 24) {
                     director.set_stage(Stage::Ready);
                     info!("Cinematic ready. Press F10 to begin.");
                     if director.queued {
                         director.restart();
                     }
                 }
-                // Preload the ground locations independently of the visible opening shot.
                 director.route.sample(0.0)
             }
             Stage::Ready => director.route.sample(0.0),
@@ -358,6 +378,7 @@ fn update(world: &mut World) {
                 pose
             }
             Stage::Hold => return,
+            Stage::Failed => return,
         };
         let walking = if walking {
             if let Some((eye, rotation)) = director.walker.follow(world, pose.eye, pose.rotation) {
@@ -381,13 +402,20 @@ fn update(world: &mut World) {
 }
 
 fn enter(world: &mut World, director: &mut Director) -> bool {
-    let Ok((camera, mode, cell, transform, projection)) = world
-        .query::<(Entity, &WorldCamera, &GridCell, &Transform, &Projection)>()
+    let Ok((camera, mode, cell, transform, projection, target)) = world
+        .query::<(
+            Entity,
+            &WorldCamera,
+            &GridCell,
+            &Transform,
+            &Projection,
+            &RenderTarget,
+        )>()
         .single(world)
     else {
         return false;
     };
-    let pose = (*mode, *cell, *transform, projection.clone());
+    let pose = (*mode, *cell, *transform, projection.clone(), target.clone());
     // Resolve the authored bookmark before the director moves either camera or explorer.
     if let Some(spawn) = director.saved_spawn {
         let heights = world.resource::<SurfaceHeights>();
@@ -423,13 +451,28 @@ fn enter(world: &mut World, director: &mut Director) -> bool {
         .single(world)
         .ok()
         .map(|(entity, window, cursor)| (entity, window.mode, window.present_mode, cursor.clone()));
+    let mut warm_target = None;
     if let Some((entity, _, _, _)) = window {
         let mut window = world.get_mut::<Window>(entity).unwrap();
         window.mode = WindowMode::BorderlessFullscreen(MonitorSelection::Current);
         window.present_mode = PresentMode::AutoNoVsync;
+        let size = window.physical_size().max(UVec2::new(1, 1));
         let mut cursor = world.get_mut::<CursorOptions>(entity).unwrap();
         cursor.visible = false;
         cursor.grab_mode = CursorGrabMode::None;
+        if matches!(pose.4, RenderTarget::Window(_)) {
+            let image = world
+                .resource_mut::<Assets<Image>>()
+                .add(Image::new_target_texture(
+                    size.x,
+                    size.y,
+                    TextureFormat::Bgra8UnormSrgb,
+                    None,
+                ));
+            let target = RenderTarget::Image(image.into());
+            world.entity_mut(camera).insert(target.clone());
+            warm_target = Some(target);
+        }
     }
     if let Some(explorer) = &explorer {
         world.entity_mut(explorer.entity).insert(Visibility::Hidden);
@@ -441,12 +484,22 @@ fn enter(world: &mut World, director: &mut Director) -> bool {
         pose,
         explorer,
         window,
+        warm_target,
     });
     director.enter_on_launch = false;
     director.queued = false;
-    director.set_stage(Stage::Warmup);
+    director.set_stage(Stage::WarmForest);
     info!("Cinematic warming renderer and preloading route at {:?}", director.coast.up);
     true
+}
+
+fn reveal_window(world: &mut World, director: &Director) {
+    let gameplay = director.gameplay.as_ref().unwrap();
+    if gameplay.warm_target.is_some() {
+        world
+            .entity_mut(gameplay.camera)
+            .insert(gameplay.pose.4.clone());
+    }
 }
 
 fn apply_pose(world: &mut World, gameplay: &GameplayView, pose: Pose, walking: bool) {

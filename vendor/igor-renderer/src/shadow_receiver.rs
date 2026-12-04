@@ -35,7 +35,7 @@ impl Receiver {
  pub fn set_frame(&mut self,inverse_clip:Mat4,sun:[f32;4],near:[f32;4],far:[f32;4],size:[f32;2]){
   if !inverse_clip.is_finite(){return;}
   self.frame=Some(Params{inverse_clip:inverse_clip.to_cols_array_2d(),sun,near,far,
-   viewport:[0.,0.,size[0],size[1]],settings:[crate::env("IGOR_GROUND_SHADOW_STRENGTH",0.65f32).clamp(0.,1.)*sun[3].clamp(0.,1.),0.,0.,0.]});
+   viewport:[0.,0.,size[0],size[1]],settings:[crate::env("IGOR_GROUND_SHADOW_STRENGTH",0.65f32).clamp(0.,1.),0.,0.,0.]});
  }
  pub fn prepare(&mut self,d:&wgpu::Device,q:&wgpu::Queue,key:PipelineKey,depth:&wgpu::Texture,shadow:&wgpu::Buffer,offset:[f32;2],depth_range:[f32;2])->bool{
   self.bind=None;
