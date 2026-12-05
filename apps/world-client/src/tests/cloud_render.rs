@@ -31,6 +31,7 @@ use bevy::{
 use super::*;
 
 mod reference_volume;
+mod sky;
 
 #[test]
 #[ignore = "requires a Vulkan adapter and writes screenshots"]
@@ -133,6 +134,10 @@ fn cloud_altitude_sweep() {
     }
     if case.as_deref() == Some("sunset") {
         capture_sunset(&mut app, &target, &output);
+        return;
+    }
+    if case.as_deref() == Some("sky") {
+        sky::capture_sky(&mut app, &target, &output);
         return;
     }
     // The shoreline is about 9.2 km from the Palm Coast spawn toward its look target.

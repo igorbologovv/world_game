@@ -1,6 +1,7 @@
 # Colibri sky plan — weather-driven clouds across the planet
 
-Status: plan, not started. Owner of the decisions: the project owner. Read this
+Status: Stage 0 baseline recorded (references pending); Stage 1 onward not
+started. Owner of the decisions: the project owner. Read this
 file before starting any stage, keep it current, and mark a stage done only
 when its acceptance criteria hold on the owner's machine.
 
@@ -154,6 +155,169 @@ remaining issues.
   `target/sky-references/` (not committed unless the license allows it).
 - Done when: captures are reproducible with one command and the baseline
   numbers are recorded here.
+
+#### Stage 0 result (2026-12-05, branch `experiment/sky-0-baseline`)
+
+Captures and baseline numbers are recorded below. The reference photographs
+in `target/sky-references/` are still to be added by the owner.
+
+**One command** (from the repository root, about 2 minutes on the owner's
+machine):
+
+```sh
+tools/capture_sky_baseline.sh                       # target/sky-captures/baseline/seed-19/{atmospheric,cumulus}/
+tools/capture_sky_baseline.sh high-layer IGOR_SKY_HIGH_LAYER=1   # Stage 1 A/B, same poses
+IGOR_ATMOS_SEED=7 tools/capture_sky_baseline.sh     # another weather seed → seed-7/
+```
+
+The script runs `cloud_altitude_sweep` with `CLOUD_CASE=sky` once per cloud
+mode. It forwards the caller's environment plus any `KEY=VALUE` arguments,
+and the first argument (if it is not an assignment) names the output folder.
+`SKY_CLOUD_MODES` selects the modes (default `atmospheric cumulus`), and
+`CLOUD_SKY_CASE=zenith,horizon-sea-noon` limits the run to some captures.
+Each mode folder holds `POSE-TIME.png` and the matching `POSE-TIME-clear.png`
+(F6 clear sky, same frame), `poses.txt` (headings, terrain profile, solar
+times), `coverage.tsv`, `timings.tsv`, `environment.txt` and `run.log`. The
+code is in `apps/world-client/src/tests/cloud_render/sky.rs`. All other
+sweep cases and cloud modes are unchanged.
+
+**Poses.** All are planet-fixed and derived from the Palm Coast spawn. Headings
+are chosen once from the ocean mask: sea is the spawn's look direction
+(ocean along the whole 30 km probe), land is 170° from it (no ocean in
+30 km).
+
+| Pose | Position | View |
+| --- | --- | --- |
+| `horizon-land` | spawn, 2 m above ground (12.5 m) | land heading, 2° up |
+| `horizon-sea` | beach 2 km seaward, 2 m above ground (4.8 m) | sea heading, 2° up |
+| `up-45` | spawn, 2 m above ground | sea heading, 45° up |
+| `zenith` | spawn, 2 m above ground | straight up |
+| `altitude-2km` | above the spawn, 2,000 m above the reference sphere | sea heading, 5° down |
+
+The sea view is taken from the beach because a 17 m dune 1 km in front of the
+spawn hides the sea horizon.
+
+**Times** use the `PresentationSun` override at fixed solar elevations at the
+spawn: morning 06:44 local solar time (rising through 15°), noon 12:00
+(78.8°), afternoon 15:27 (falling through 40°) and evening 17:47 (falling
+through 8°). The sweep holds the weather clock still, so the four times
+change only the lighting. The cloud field is the same startup weather in
+every capture. Rule 5 therefore cannot be judged from these captures.
+
+**Reproducibility.** Two consecutive runs of the cumulus mode gave identical
+`coverage.tsv` values, and every sky-only capture (`up-45`, `zenith`,
+`altitude-2km`) was byte-identical. Ground pixels in the two horizon views
+differ slightly (up to 5 % of pixels in one palm view) because vegetation
+streams asynchronously. The test spends 8 s at both ground positions before
+the first capture to keep this small.
+
+**How much cloud.** `coverage.tsv` gives the fraction of all pixels whose
+luma changes by more than 0.03 between the cloudy and the clear capture.
+The fraction includes ground in the horizon views and thin cloud and
+in-cloud fog everywhere. It is a rough upper bound on sky cover, not a cloud
+mask. Seed 19 is far from clear, so a second seed was not needed for the
+assessment.
+
+| Pose | Atmospheric Field, range over 4 times | Cumulus, range over 4 times |
+| --- | ---: | ---: |
+| `horizon-land` (about half of the frame is ground) | 22–30 % | 28–32 % |
+| `horizon-sea` (about half of the frame is ground) | 39–47 % | 44–50 % |
+| `up-45` (sky only) | 81–89 % | 80–82 % |
+| `zenith` (sky only) | 61–82 % | 57–60 % |
+| `altitude-2km` | 48–55 % | 90–94 % (camera inside the cloud layer) |
+
+**Baseline cost: normal game run.** These are the plan's numbers.
+`./run.sh --spawn palm-coast` was run with no other `world-client` running.
+The default spawn view was left untouched for 60 s after the first
+frame-time report, and the values are medians of the last 30 one-second log
+samples (the first value on each line, as in "How to measure"). The setup was
+an AMD Radeon RX 6750 XT with RADV, the default Bevy window (1280×720
+logical; the log does not record the physical size), the full `run.sh`
+profile including the 60M-point forest and the V4 ocean, the cloud buffer at
+half width and height, and the weather clock running at the default
+`IGOR_ATMOS_TIME_SCALE=8`. The celestial clock started at about 12:51 local
+solar time.
+
+| Mode | Cloud passes total | `cloud_ray_march` | Weather cache reconstruction | Frame time | FPS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Atmospheric Field (default) | 0.528 ms | 0.437 ms | 0.017 ms | 14.16 ms | 70.6 |
+| `IGOR_CLOUD_TYPE=cumulus` (V2) | 2.697 ms | 2.599 ms | 0.017 ms | 16.22 ms | 61.6 |
+
+"Cloud passes total" is `render/atmospheric_cloud_rendering/elapsed_gpu` or
+`render/cumulus_cloud_rendering/elapsed_gpu`. It includes the march,
+temporal resolve and depth-aware composite. In the same runs the forest
+passes `igor_depth_3` (3.7 ms) and `igor_shadows` (2.8 ms) were the most
+expensive passes. The cumulus field alone uses almost the whole 3 ms cloud
+budget at this view. The about 2 ms increase in frame time matches its extra
+GPU cost.
+
+**Capture-test timings (separate, not the baseline).** `timings.tsv` reports
+per-pose medians over 24 frames. These differ from the game run in four
+ways. The target is a 1024×576 offscreen image with a 512×288 cloud buffer.
+The test has no window, no pipelined rendering and no frame pacing, and it
+waits for the GPU after every frame. It uses the default camera tonemapping
+and bloom, without `run.sh`'s environment (forest, plant and water switches
+at their code defaults). The weather and celestial clocks are frozen. Use
+them to compare poses and modes, not as frame cost.
+
+| Pose, cloud passes total: median of the 4 times (range) | Atmospheric Field | Cumulus |
+| --- | ---: | ---: |
+| `horizon-land` | 0.37 ms (0.33–0.43) | 2.06 ms (1.93–2.52) |
+| `horizon-sea` | 1.23 ms (0.89–1.50) | 5.34 ms (4.95–6.75) |
+| `up-45` | 0.68 ms (0.43–1.06) | 3.19 ms (2.29–4.13) |
+| `zenith` | 0.63 ms (0.41–0.98) | 2.40 ms (1.51–3.37) |
+| `altitude-2km` | 2.36 ms (1.72–2.43) | 4.47 ms (3.28–5.53) |
+
+The sea horizon and the in-layer flight view are the expensive cases for
+cumulus. Both exceed the 2.5 ms Stage 2 budget.
+
+**Assessment against the realism rules.** This is judged from the seed 19
+captures, and both modes break most rules.
+
+1. *Populations* — broken, worst for the Atmospheric Field. The default
+   field shows a few large, soft, out-of-focus masses and a gray sheet.
+   There are no individual clouds, no flat shared bases and no small
+   clouds. Cumulus does read as a field with cauliflower tops and some
+   horizontal bases toward the horizon. However, the clouds are similar in
+   size, there are no many-small/few-large populations, and cover is far
+   above 10–30 %: about 80 % of pixels change at 45° and about 60 % at the
+   zenith. The sea horizon is a continuous wall of overlapping cloud.
+2. *Type follows weather* — broken. There are no weather states. The default
+   field is a single generic density that matches no row of the table. It
+   sits between broken stratocumulus and an overcast deck. Cumulus renders
+   one family everywhere.
+3. *Three levels* — broken. Both modes have only one low shell. There is no
+   mid or high cloud, and the clear sky between clouds is a plain gradient.
+   The 2 km pose is inside the cumulus layer (whiteout) and just below the
+   default field's gray layer, so the "low" level reaches above 2 km.
+4. *Haze* — mostly broken. The clear-sky captures show a pale but sharp
+   horizon line, and distant terrain keeps its full contrast. Cloud bases
+   near the horizon are slightly softened by the atmosphere, but nothing
+   depends on humidity. In the 2 km view, the distant cloud band at the
+   horizon breaks into a noisy, stippled line instead of fading into haze.
+5. *Diurnal cycle* — not testable from Stage 0 captures, because the weather
+   is frozen. Only lighting changes with the time of day. Nothing in the
+   cumulus field depends on local solar time (its cover is the same at
+   06:44 and 17:47).
+6. *Land and sea* — not visible. Cloud cover is similar over the land and
+   sea headings, and from 2 km the same layer spans the coast and the water.
+   No sea-breeze contrast was observed.
+7. *Transitions* — not tested. The captures are static.
+
+Rendering problems seen along the way:
+
+- Looking toward the low morning sun, cumulus shows bright, stringy
+  filaments instead of a silver lining.
+- The default field's evening sky has a teal tint in the cloud gaps near the
+  horizon.
+- In the capture test the ocean surface is not drawn near the shore at
+  ground level, so the sea views show dry seabed with a thin strip of water
+  at the horizon. From 2 km the water renders. This belongs to the water
+  owner and does not affect the sky judgement.
+
+The rules broken worst are 1 (too much cover and no population), 3 (a single
+level) and 4 (crisp horizon). Stage 1 (high layer and haze) and Stage 2
+(cumulus field) address them directly.
 
 ### Stage 1 — High layer and haze
 
