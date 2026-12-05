@@ -1,6 +1,7 @@
 //! The transparent planet-centered cloud volume.
 
 mod atmosphere;
+mod fair_cumulus;
 mod fields;
 mod parametric;
 mod reference_volume;
@@ -38,6 +39,7 @@ pub(super) fn install(app: &mut App) {
     if CloudSource::selected().uses_atmosphere() {
         atmosphere::install(app);
     }
+    fair_cumulus::install(app);
     volumetric::install(app);
 }
 

@@ -66,9 +66,7 @@ impl Column {
             // environmental column below cloud base. The undiluted core is
             // represented independently by the condensate.
             let humidity = self.relative_humidity(base * 0.55);
-            let uplift = ((self.lift + 0.12) / 0.55).clamp(0.0, 1.0);
-            let ventilation = (self.wind.length() / MAX_WIND).clamp(0.0, 1.0);
-            let activity = (0.38 * uplift + 0.42 * humidity + 0.20 * ventilation).clamp(0.0, 1.0);
+            let activity = self.activity(humidity);
             weather.y = liquid * (activity * 256.0).round() / 256.0;
             let drift = (self.drift * 2.0).round() * (0.0005 * liquid);
             return [
@@ -78,6 +76,40 @@ impl Column {
         }
         let drift = (self.drift * 2.0).round() * (0.0005 * (liquid + ice));
         [weather, drift.extend(0.0)]
+    }
+
+    /// Convective activity from uplift, entrainment humidity and ventilation.
+    fn activity(self, humidity: f32) -> f32 {
+        let uplift = ((self.lift + 0.12) / 0.55).clamp(0.0, 1.0);
+        let ventilation = (self.wind.length() / MAX_WIND).clamp(0.0, 1.0);
+        (0.38 * uplift + 0.42 * humidity + 0.20 * ventilation).clamp(0.0, 1.0)
+    }
+
+    /// Fair-weather cumulus parameters of this column (sky plan, Stage 2).
+    ///
+    /// The cloud base is the lifting condensation level of surface air,
+    /// 125 m per kelvin of dew-point depression above the local ground. Cover
+    /// grows with column liquid water up to the fair-weather maximum, and the
+    /// largest cloud grows with convective activity.
+    pub(in crate::clouds) fn fair(self, ground: f32) -> FairColumn {
+        let ground = ground.max(0.0);
+        let temperature = self.thermo.x - LAPSE * ground;
+        let pressure = self.thermo.y * (-ground / 8_350.0).exp();
+        let vapor = (self.thermo.z * (-ground / 6_200.0).exp()).max(0.01);
+        let dew_point = dew_point(vapor, pressure).min(temperature);
+        let lcl = (125.0 * (temperature - dew_point)).clamp(FAIR_MIN_LCL, FAIR_MAX_LCL);
+        let base = ground + lcl;
+        let activity = self.activity(self.relative_humidity(base * 0.55));
+        let liquid = self.thermo.w;
+        let ramp = ((liquid - FAIR_LIQUID.0) / (FAIR_LIQUID.1 - FAIR_LIQUID.0)).clamp(0.0, 1.0);
+        FairColumn {
+            base,
+            cover: FAIR_MAX_COVER * ramp * ramp * (3.0 - 2.0 * ramp),
+            largest: 500.0 + 1_100.0 * activity,
+            wind: self.wind,
+            liquid,
+            overcast: liquid > FAIR_OVERCAST_LIQUID,
+        }
     }
 
     pub(super) fn relative_humidity(self, height: f32) -> f32 {
@@ -105,6 +137,58 @@ impl Column {
             + up * self.lift * profile(h);
         (thermal, flow)
     }
+}
+
+/// Highest cumulus cover of the fair-weather state (sky plan rule 1).
+pub(in crate::clouds) const FAIR_MAX_COVER: f32 = 0.30;
+/// Column liquid (g/kg) where fair-weather cover starts and reaches its maximum.
+pub(in crate::clouds) const FAIR_LIQUID: (f32, f32) = (0.02, 0.45);
+/// Column liquid (g/kg) above which the weather state is overcast (Stage 4).
+const FAIR_OVERCAST_LIQUID: f32 = 0.9;
+// Rule 3 of the sky plan places low cloud bases at 0.5-2 km. The field's
+// near-saturated surface air would otherwise put some bases at a few hundred
+// meters; see the Stage 2 notes.
+const FAIR_MIN_LCL: f32 = 500.0;
+const FAIR_MAX_LCL: f32 = 2_200.0;
+
+/// Fair-weather cumulus parameters of one column, from [`Column::fair`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(in crate::clouds) struct FairColumn {
+    /// Lifting condensation level above the reference sphere (m).
+    pub base: f32,
+    /// Fraction of the sky covered by cumulus, 0 to [`FAIR_MAX_COVER`].
+    pub cover: f32,
+    /// Equivalent diameter of the largest clouds (m).
+    pub largest: f32,
+    /// Tangential wind at cloud level (m per weather second).
+    pub wind: Vec3,
+    /// Column liquid water (g/kg).
+    pub liquid: f32,
+    /// The column is wetter than fair weather; a deck renderer would apply.
+    pub overcast: bool,
+}
+
+impl FairColumn {
+    /// Linear blend of two columns. The overcast flag follows the liquid.
+    pub fn lerp(self, other: Self, t: f32) -> Self {
+        let liquid = self.liquid + (other.liquid - self.liquid) * t;
+        Self {
+            base: self.base + (other.base - self.base) * t,
+            cover: self.cover + (other.cover - self.cover) * t,
+            largest: self.largest + (other.largest - self.largest) * t,
+            wind: self.wind.lerp(other.wind, t),
+            liquid,
+            overcast: liquid > FAIR_OVERCAST_LIQUID,
+        }
+    }
+}
+
+/// Dew point (K) of a vapor mixing ratio (g/kg) at a pressure (hPa).
+/// Inverts the Magnus form used by [`saturation`].
+fn dew_point(vapor: f32, pressure: f32) -> f32 {
+    let vapor_pressure = vapor * pressure / (622.0 + vapor);
+    let gamma = (vapor_pressure / 6.112).ln();
+    273.15 + 243.5 * gamma / (17.67 - gamma)
 }
 
 #[derive(Clone, Copy)]
@@ -526,6 +610,37 @@ mod tests {
         assert_eq!(column.render(0.0, true), [Vec4::ZERO; 2]);
         assert_eq!(column.render(0.0, false)[0].y, column.ice);
     }
+    #[test]
+    fn fair_column_base_is_the_condensation_level() {
+        // Saturated surface air condenses at the lowest allowed base.
+        let temp = 298.0;
+        let saturated = saturation(temp, 1013.0);
+        let mut column = Column {
+            thermo: Vec4::new(temp, 1013.0, saturated, 0.0),
+            ..default()
+        };
+        assert!((dew_point(saturated, 1013.0) - temp).abs() < 0.01);
+        assert_eq!(column.fair(0.0).base, FAIR_MIN_LCL);
+        // About 70 % relative humidity: dew-point depression near 5.7 K.
+        column.thermo.z = 0.70 * saturated;
+        let fair = column.fair(0.0);
+        assert!((600.0..800.0).contains(&fair.base), "{}", fair.base);
+        // The base follows raised ground. Cooler, drier air aloft lowers
+        // the condensation level above that ground a little.
+        let raised = column.fair(300.0).base;
+        assert!(
+            raised > fair.base + 100.0 && raised < fair.base + 300.0,
+            "{raised}"
+        );
+        // Dry column: no cover. Wet column: maximum fair-weather cover.
+        assert_eq!(fair.cover, 0.0);
+        column.thermo.w = FAIR_LIQUID.1;
+        assert!((column.fair(0.0).cover - FAIR_MAX_COVER).abs() < 1e-6);
+        assert!(!column.fair(0.0).overcast);
+        column.thermo.w = 2.0;
+        assert!(column.fair(0.0).overcast);
+    }
+
     #[test]
     fn moisture_flux_crosses_faces_and_preserves_every_phase() {
         let pool = TaskPoolBuilder::new().num_threads(2).build();

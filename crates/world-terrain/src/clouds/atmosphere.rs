@@ -30,6 +30,7 @@ use crate::celestial::{Clock, DAY, PresentationSun, sun_direction_at};
 use model::Model;
 
 pub(super) use cache::{FieldCache, FieldPipelines};
+pub(super) use model::{FAIR_LIQUID, FAIR_MAX_COVER, FairColumn};
 
 const GLOBAL_CPU: DiagnosticPath = DiagnosticPath::const_new("atmosphere/global_cpu_ms");
 const REGIONAL_CPU: DiagnosticPath = DiagnosticPath::const_new("atmosphere/regional_cpu_ms");
@@ -114,9 +115,22 @@ pub(super) struct Atmosphere {
     regional_phase: f64,
     cache_phase: f64,
     revision: u64,
+    weather_seconds: f64,
 }
 
 impl Atmosphere {
+    /// Fair-weather cumulus parameters of the column above a unit direction.
+    pub fn fair_column(&self, up: Vec3) -> FairColumn {
+        let alpha = (self.regional_phase * self.settings.regional_hz as f64) as f32;
+        let (column, ground) = self.model.sampled_column(up, alpha);
+        column.fair(ground)
+    }
+
+    /// Weather time since startup: elapsed seconds times the weather clock scale.
+    pub fn weather_seconds(&self) -> f64 {
+        self.weather_seconds
+    }
+
     pub fn detail_wind(&self, up: Vec3) -> Vec3 {
         if up == Vec3::ZERO {
             return Vec3::ZERO;
@@ -267,6 +281,7 @@ fn initialize(
         regional_phase: 0.0,
         cache_phase: 0.0,
         revision: 0,
+        weather_seconds: 0.0,
     });
 }
 
@@ -287,7 +302,9 @@ fn tick(
         regional_phase,
         cache_phase,
         revision,
+        weather_seconds,
     } = &mut *atmosphere;
+    *weather_seconds += elapsed * f64::from(settings.scale);
     let global_period = hz_period(settings.global_hz);
     let regional_period = hz_period(settings.regional_hz);
     let cache_period = hz_period(settings.cache_hz);

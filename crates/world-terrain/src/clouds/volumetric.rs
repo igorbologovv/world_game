@@ -35,6 +35,7 @@ use world_core::{
 use super::{
     BASE, CloudFields, CloudMode, CloudSource, CloudVisibility, TOP,
     atmosphere::{self, Atmosphere, FieldCache, FieldPipelines, Snapshot},
+    fair_cumulus::{self, FairField},
     parametric, reference_volume,
 };
 
@@ -341,6 +342,7 @@ struct CloudPipelines {
     upscale_ids: [CachedRenderPipelineId; 2],
     atmosphere_sampler: Sampler,
     cumulus: Option<UniformBuffer<morphology::CumulusParameters>>,
+    fair: Option<fair_cumulus::gpu::Pipelines>,
     quality: Quality,
 }
 
@@ -380,10 +382,19 @@ fn init_pipelines(
     let source = CloudSource::selected();
     let high_layer = source == CloudSource::Atmosphere
         && std::env::var("IGOR_SKY_HIGH_LAYER").as_deref() == Ok("1");
+    let fair = fair_cumulus::enabled();
     let quality = Quality::from_env(source);
     let use_light_prefix = source == CloudSource::Parametric
         && quality.integration == Integration::V2 && light_cache::enabled();
     let (path, label) = match source {
+        CloudSource::Atmosphere if fair && high_layer => (
+            "shaders/cloud_fair_cumulus.wesl",
+            "Colibri fair-weather cumulus field with high ice sheet",
+        ),
+        CloudSource::Atmosphere if fair => (
+            "shaders/cloud_fair_cumulus.wesl",
+            "Colibri fair-weather cumulus field",
+        ),
         CloudSource::Atmosphere if high_layer => (
             "shaders/volumetric_clouds.wesl",
             "Colibri Atmospheric Field with high ice sheet",
@@ -457,6 +468,9 @@ fn init_pipelines(
                 .iter()
                 .cloned(),
             );
+            if fair {
+                fair_cumulus::gpu::Pipelines::append_render_bindings(&mut density_bindings, stages);
+            }
             if source == CloudSource::Cumulus {
                 density_bindings.extend([
                     texture_3d(sample).build(9, stages),
@@ -606,6 +620,7 @@ fn init_pipelines(
             uniform.write_buffer(&device, &queue);
             uniform
         }),
+        fair: fair.then(|| fair_cumulus::gpu::Pipelines::new(&assets, &cache)),
         quality,
     });
 }
@@ -625,6 +640,10 @@ fn render_clouds(
     mut atmospheric_cache: Local<Option<FieldCache>>,
     mut parametric_buffer: Local<Option<StorageBuffer<Arc<parametric::Layout>>>>,
     mut light_prefix: Local<Option<light_cache::Cache>>,
+    (mut fair_resources, fair_field): (
+        Local<Option<fair_cumulus::gpu::Resources>>,
+        Option<Res<FairField>>,
+    ),
     snapshot: Option<Res<Snapshot>>,
     mut ctx: RenderContext,
     gpu: Res<RenderDevice>,
@@ -697,6 +716,24 @@ fn render_clouds(
     } else {
         None
     };
+    if let Some(fair_pipelines) = &pipelines.fair {
+        let Some(field) = fair_field.as_deref() else {
+            return;
+        };
+        let resources = fair_resources
+            .get_or_insert_with(|| fair_cumulus::gpu::Resources::new(&gpu, &queue, &field.library));
+        if !resources.update(
+            field,
+            camera.sun,
+            &mut ctx,
+            &gpu,
+            &queue,
+            &cache,
+            fair_pipelines,
+        ) {
+            return;
+        }
+    }
     let marching = history.needs_march(camera, frame.0, pipelines.hz);
     history.update(
         camera,
@@ -795,6 +832,10 @@ fn render_clouds(
                         resource: uniform.binding().unwrap(),
                     },
                 ]);
+                make_group(&pipelines.march, &entries)
+            } else if let Some(resources) = fair_resources.as_ref() {
+                let mut entries = entries.to_vec();
+                resources.append_render_entries(&mut entries);
                 make_group(&pipelines.march, &entries)
             } else {
                 make_group(&pipelines.march, &entries)
