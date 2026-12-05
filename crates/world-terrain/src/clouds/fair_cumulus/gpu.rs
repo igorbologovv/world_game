@@ -113,7 +113,7 @@ impl Pipelines {
         Self { layout, id }
     }
 
-    /// Bindings 9 to 14 of the march's density group.
+    /// Bindings 9 to 15 of the march's density group.
     pub fn append_render_bindings(entries: &mut Vec<BindGroupLayoutEntry>, stage: ShaderStages) {
         let sample = TextureSampleType::Float { filterable: true };
         entries.extend([
@@ -123,6 +123,7 @@ impl Pipelines {
             storage_buffer_read_only::<Vec<Instance>>(false).build(12, stage),
             storage_buffer_read_only::<Vec<u32>>(false).build(13, stage),
             uniform_buffer::<FairView>(false).build(14, stage),
+            storage_buffer_read_only::<Vec<Vec4>>(false).build(15, stage),
         ]);
     }
 }
@@ -135,6 +136,7 @@ pub(in crate::clouds) struct Resources {
     owners: StorageBuffer<Vec<u32>>,
     instances: StorageBuffer<Vec<Instance>>,
     bins: StorageBuffer<Vec<u32>>,
+    spheres: StorageBuffer<Vec<Vec4>>,
     view: UniformBuffer<FairView>,
     params: LightParams,
     layers: u32,
@@ -238,6 +240,7 @@ impl Resources {
             owners,
             instances: StorageBuffer::from(vec![Instance::default()]),
             bins: StorageBuffer::from(vec![0u32]),
+            spheres: StorageBuffer::from(vec![Vec4::ZERO]),
             view: UniformBuffer::default(),
             params,
             layers: library.atlas.z,
@@ -271,6 +274,12 @@ impl Resources {
             self.instances.write_buffer(device, queue);
             *self.bins.get_mut() = population.bins.clone();
             self.bins.write_buffer(device, queue);
+            let mut spheres = population.spheres.clone();
+            if spheres.is_empty() {
+                spheres.push(Vec4::ZERO);
+            }
+            *self.spheres.get_mut() = spheres;
+            self.spheres.write_buffer(device, queue);
             self.revision = Some(field.revision);
         }
         let column = population.column;
@@ -404,6 +413,10 @@ impl Resources {
             BindGroupEntry {
                 binding: 14,
                 resource: self.view.binding().unwrap(),
+            },
+            BindGroupEntry {
+                binding: 15,
+                resource: self.spheres.binding().unwrap(),
             },
         ]);
     }

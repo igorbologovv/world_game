@@ -30,7 +30,7 @@ pub(in crate::clouds) const LEVELS: usize = 4;
 const CELL: [f64; LEVELS] = [520.0, 735.0, 1_040.0, 1_470.0];
 /// Instances of each level exist up to this distance (m). Farther clouds of
 /// the level belong to the statistical horizon band.
-pub(in crate::clouds) const REACH: [f32; LEVELS] = [12_000.0, 25_000.0, 40_000.0, 40_000.0];
+pub(in crate::clouds) const REACH: [f32; LEVELS] = [8_000.0, 16_000.0, 28_000.0, 36_000.0];
 /// Cloud lifetime per level (weather seconds).
 const LIFETIME: [f64; LEVELS] = [900.0, 1_200.0, 1_800.0, 2_400.0];
 /// Number density per unit diameter falls as D^-SLOPE.
@@ -40,7 +40,7 @@ const SOFT: f64 = 0.1;
 /// Bins per side of the camera-centered culling grid.
 pub(in crate::clouds) const BINS: u32 = 64;
 /// Half width of the culling grid (m).
-pub(in crate::clouds) const BIN_EXTENT: f32 = 42_000.0;
+pub(in crate::clouds) const BIN_EXTENT: f32 = 37_000.0;
 /// Remnants that float above the condensation level are kept up to this height (m).
 const MAX_BASE_OFFSET: f32 = 250.0;
 
@@ -128,7 +128,7 @@ pub(in crate::clouds) struct Instance {
     pub center: Vec4,
     /// Wind (m per weather second); w: age at generation (weather s).
     pub motion: Vec4,
-    /// Shape index, lifetime (weather s), opacity, level.
+    /// Shape index, lifetime (weather s), opacity, bounding sphere radius (m).
     pub meta: Vec4,
 }
 
@@ -143,6 +143,8 @@ pub(in crate::clouds) struct Population {
     pub instances: Vec<Instance>,
     /// BINS² + 1 offsets into the index list that follows them.
     pub bins: Vec<u32>,
+    /// Bounding sphere of each instance, as from `bounding_sphere`.
+    pub spheres: Vec<Vec4>,
     /// Lowest base and highest top of all instances above the sphere (m).
     pub slab: (f32, f32),
     /// Fair-weather column above the camera.
@@ -363,7 +365,7 @@ pub(in crate::clouds) fn populate(
                         shape_index as f32,
                         lifetime as f32,
                         (weight * fade) as f32,
-                        level as f32,
+                        bounding_radius(&shape, library.voxel, scale as f32),
                     ),
                 });
                 per_level[level] += 1;
@@ -377,6 +379,7 @@ pub(in crate::clouds) fn populate(
         weather_seconds,
         instances,
         bins: Vec::new(),
+        spheres: Vec::new(),
         slab: (column_here.base, column_here.base + column_here.largest),
         column: column_here,
         per_level,
@@ -390,12 +393,25 @@ fn smoothstep(a: f64, b: f64, x: f64) -> f64 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// Horizontal half size (m) of an instance box at its mature scale, plus
-/// motion until the next regeneration and the tilt of distant verticals.
-fn footprint(instance: &Instance, library: &Library) -> f32 {
+/// Radius (m) of a sphere around the mature box, centered half the box
+/// height above its lowest texel plane. A growing cloud scales about its base
+/// center, which lies inside the box, so the sphere also bounds it.
+fn bounding_radius(shape: &super::library::Shape, voxel: f32, scale: f32) -> f32 {
+    0.5 * shape.size.as_vec3().length() * voxel * scale + 20.0
+}
+
+/// Wind drift (m) allowed between two regenerations before a cloud may leave
+/// its bounding sphere and bins.
+pub(in crate::clouds) const DRIFT_MARGIN: f32 = 60.0;
+
+/// Bounding sphere of an instance relative to the population origin: center
+/// half a mature box above the lowest texel plane, radius with drift margin.
+fn bounding_sphere(population: &Population, instance: &Instance, library: &Library) -> Vec4 {
     let shape = library.shapes[instance.meta.x as usize];
-    let half = 0.5 * shape.size.x.max(shape.size.y) as f32 * library.voxel * instance.center.w;
-    half * std::f32::consts::SQRT_2 + 150.0
+    let c = instance.center.truncate();
+    let up = (population.origin + c.as_dvec3()).normalize().as_vec3();
+    let rise = (0.5 * shape.size.z as f32 - 1.0) * library.voxel * instance.center.w;
+    (c + up * rise).extend(instance.meta.w + DRIFT_MARGIN)
 }
 
 /// Sorts instance indices into the camera-tangent bins they overlap and
@@ -407,6 +423,7 @@ fn bin(population: &mut Population, library: &Library) {
     let north = population.north.as_vec3();
     let mut lists = vec![Vec::new(); side * side];
     let (mut low, mut high) = (f32::INFINITY, f32::NEG_INFINITY);
+    let mut spheres = Vec::with_capacity(population.instances.len());
     let origin_radius = RADIUS as f32;
     for (index, instance) in population.instances.iter().enumerate() {
         let c = instance.center.truncate();
@@ -414,8 +431,10 @@ fn bin(population: &mut Population, library: &Library) {
         let base = (population.origin + c.as_dvec3()).length() as f32 - origin_radius;
         low = low.min(base);
         high = high.max(base + shape.size.z as f32 * library.voxel * instance.center.w);
-        let h = Vec2::new(c.dot(east), c.dot(north));
-        let r = footprint(instance, library);
+        let sphere = bounding_sphere(population, instance, library);
+        spheres.push(sphere);
+        let h = Vec2::new(sphere.truncate().dot(east), sphere.truncate().dot(north));
+        let r = sphere.w;
         let a = ((h - r + BIN_EXTENT) / size).floor().max(Vec2::ZERO);
         let b = ((h + r + BIN_EXTENT) / size)
             .floor()
@@ -440,6 +459,7 @@ fn bin(population: &mut Population, library: &Library) {
         bins.extend(list);
     }
     population.bins = bins;
+    population.spheres = spheres;
     if low.is_finite() {
         population.slab = (low - 50.0, high + 50.0);
     }
@@ -560,6 +580,24 @@ mod tests {
             }
         }
         assert!(seen.iter().all(|&s| s));
+        // Each bounding sphere contains its mature box.
+        for (i, sphere) in p.instances.iter().zip(&p.spheres) {
+            let shape = library.shapes[i.meta.x as usize];
+            let unit = library.voxel * i.center.w;
+            let up = (p.origin + i.center.truncate().as_dvec3()).normalize().as_vec3();
+            let x = p.east.as_vec3().reject_from_normalized(up).normalize();
+            let y = up.cross(x);
+            for corner in 0..8 {
+                let pick = |bit: u32, n: u32| if corner & bit != 0 { n as f32 } else { 0.0 };
+                let q = Vec3::new(
+                    pick(1, shape.size.x) - 0.5 * shape.size.x as f32,
+                    pick(2, shape.size.y) - 0.5 * shape.size.y as f32,
+                    pick(4, shape.size.z) - 1.0,
+                ) * unit;
+                let world = i.center.truncate() + x * q.x + y * q.y + up * q.z;
+                assert!(world.distance(sphere.truncate()) <= sphere.w - DRIFT_MARGIN + 1.0);
+            }
+        }
         // A shared flat base: every instance sits at the column's base,
         // plus the bounded remnant offset.
         for i in &p.instances {

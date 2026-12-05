@@ -93,6 +93,8 @@ fn load(mut commands: Commands, assets: Res<WorldAssets>) {
 #[derive(Default)]
 struct State {
     eye: Option<DVec3>,
+    /// Fastest cloud-level wind of the population (m per weather second).
+    wind: f32,
     weather: f64,
     real: f64,
     last_log: f64,
@@ -120,8 +122,13 @@ fn update(
     let eye = frame.grid_position_double(cell, transform);
     let weather = atmosphere.weather_seconds();
     let now = time.elapsed_secs_f64();
+    // Instances extrapolate their drift between regenerations. Regenerate
+    // before that drift can leave the bounding spheres and bins.
+    let drift = (weather - state.weather).abs() * f64::from(state.wind);
     let stale = state.eye.is_none_or(|last| {
-        last.distance(eye) > MOVE || (weather != state.weather && now - state.real >= REFRESH)
+        last.distance(eye) > MOVE
+            || (weather != state.weather && now - state.real >= REFRESH)
+            || drift > f64::from(placement::DRIFT_MARGIN) * 0.6
     });
     if !stale && field.is_some() {
         if let Some(mut field) = field {
@@ -156,6 +163,11 @@ fn update(
         state.last_log = now;
     }
     *state = State {
+        wind: population
+            .instances
+            .iter()
+            .map(|i| i.motion.truncate().length())
+            .fold(0.0, f32::max),
         eye: Some(eye),
         weather,
         real: now,

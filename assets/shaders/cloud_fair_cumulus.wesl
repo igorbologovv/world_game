@@ -44,6 +44,8 @@ struct FairView {
 @group(1) @binding(12) var<storage, read> fair_instances: array<FairInstance>;
 @group(1) @binding(13) var<storage, read> fair_bins: array<u32>;
 @group(1) @binding(14) var<uniform> fair: FairView;
+// Bounding sphere of each instance at generation, with a drift margin.
+@group(1) @binding(15) var<storage, read> fair_spheres: array<vec4<f32>>;
 
 const CUTOFF: f32 = 0.01;
 const MAX_SAMPLES: u32 = 320u;
@@ -99,28 +101,42 @@ fn texel(placed: Placed, shape: FairShape, d: vec3<f32>) -> vec3<f32> {
         + vec3<f32>(0.5 * shape.size.x, 0.5 * shape.size.y, 1.0);
 }
 
-// Lighting of liquid cloud from optical depths toward the sun and zenith.
-// The same orders-of-scattering model as cloud_lighting.wesl for fields.
-fn shade_cumulus(radius: f32, up: vec3<f32>, cosine: f32, sun_depth: f32, sky_depth: f32, h: f32) -> vec3<f32> {
+// Lighting of liquid cloud from optical depths toward the sun and zenith,
+// with the orders-of-scattering model of cloud_lighting.wesl for fields.
+// Everything except the optical depths is constant along one view ray
+// within the thin cumulus layer, so it is evaluated once per ray.
+struct Illumination {
+    irradiance: vec3<f32>,
+    skylight: vec3<f32>,
+    // Phase weights of the single, second and higher orders; bounce weight.
+    phase: vec4<f32>,
+}
+
+fn illumination(radius: f32, up: vec3<f32>, cosine: f32) -> Illumination {
     let zenith = dot(up, cloud.sun.xyz);
     let ground = cloud.radii.x;
     let horizon = -sqrt(max((radius - ground) * (radius + ground), 0.0)) / radius;
     let daylight = smoothstep(horizon - 0.0047, horizon + 0.0047, zenith);
     let sky_daylight = smoothstep(horizon - 0.15, 0.30, zenith);
     let irradiance = cloud.sunlight.rgb * air_transmission(radius, max(zenith, horizon)) * daylight;
+    let skylight = mix(vec3<f32>(0.0020, 0.0032, 0.0060), vec3<f32>(0.043, 0.051, 0.061), sky_daylight);
+    return Illumination(irradiance, cloud.sunlight.rgb * skylight, vec4<f32>(
+        0.58 * hg(cosine, 0.75) + 0.27 * hg(cosine, 0.88) + 0.15 * hg(cosine, -0.32),
+        0.84 * hg(cosine, 0.47), 0.69 * hg(cosine, 0.19),
+        0.007 * smoothstep(0.0, 0.55, zenith)));
+}
+
+fn shade_cumulus(light: Illumination, sun_depth: f32, sky_depth: f32, h: f32) -> vec3<f32> {
     let beam = exp(-sun_depth);
     let second = exp(-0.56 * sun_depth);
     let higher = exp(-0.28 * sun_depth);
-    let phase = 0.58 * hg(cosine, 0.75) + 0.27 * hg(cosine, 0.88) + 0.15 * hg(cosine, -0.32);
-    let direct = irradiance * phase * beam;
     let sky_visibility = exp(-0.43 * sky_depth);
     let escape = mix(0.63, 1.0, sky_visibility);
-    let multiple = irradiance * escape
-        * (0.84 * (second - beam) * hg(cosine, 0.47) + 0.69 * (higher - second) * hg(cosine, 0.19));
-    let skylight = mix(vec3<f32>(0.0020, 0.0032, 0.0060), vec3<f32>(0.043, 0.051, 0.061), sky_daylight);
-    let sky_fill = skylight * mix(0.22, 1.0, sky_visibility);
-    let bounce = 0.007 * smoothstep(0.0, 0.55, zenith) * (1.0 - h) * exp(-0.28 * sky_depth);
-    return direct + multiple + cloud.sunlight.rgb * (sky_fill + bounce);
+    let orders = light.phase.x * beam
+        + escape * (light.phase.y * (second - beam) + light.phase.z * (higher - second));
+    let fill = light.skylight * mix(0.22, 1.0, sky_visibility)
+        + cloud.sunlight.rgb * (light.phase.w * (1.0 - h) * exp(-0.28 * sky_depth));
+    return light.irradiance * orders + fill;
 }
 
 fn box_hit(eye: vec3<f32>, direction: vec3<f32>, index: u32) -> vec2<f32> {
@@ -142,7 +158,7 @@ fn box_hit(eye: vec3<f32>, direction: vec3<f32>, index: u32) -> vec2<f32> {
 
 fn march_instance(
     ray: Ray, line: SphereLine, eye: vec3<f32>, index: u32, span: vec2<f32>,
-    field: ptr<function, Field>,
+    light: Illumination, field: ptr<function, Field>,
 ) {
     let placed = place(index);
     let shape = fair_shapes[placed.shape];
@@ -151,40 +167,55 @@ fn march_instance(
     let o = texel(placed, shape, eye - placed.center);
     let d = vec3<f32>(dot(ray.direction, placed.x), dot(ray.direction, placed.y),
         dot(ray.direction, placed.up)) / unit;
-    let cosine = dot(ray.direction, cloud.sun.xyz);
     let peak = shape.origin.w * placed.opacity;
     let light_scale = placed.scale * placed.opacity;
     var radiance = vec3<f32>(0.0);
     var weight = 0.0;
     var weighted_t = 0.0;
     var t = span.x;
+    var stride = 1.0;
     loop {
         if t >= span.y || (*field).transmission < CUTOFF || (*field).samples >= MAX_SAMPLES {
             break;
         }
         let width = t * ray.footprint;
-        let step = min(max(0.8 * unit, 0.55 * width), span.y - t);
+        let step = min(stride * max(unit, 0.7 * width), span.y - t);
         let at = t + step * ray.jitter;
         var q = o + d * at;
-        // The 25 m LES grid needs a little sub-voxel detail near the camera.
-        if width < 40.0 {
-            let detail = noise(eye + ray.direction * at + fair.origin.xyz, 900.0, width);
-            q += (detail.rgb - 0.5) * 1.4;
+        // The 25 m LES grid needs a little sub-voxel detail near the camera:
+        // a small warp of the lookup breaks the trilinear blobs into
+        // irregular lobes. (A density threshold here turned the jittered
+        // samples at soft edges into visible speckle.)
+        if width < 60.0 {
+            let detail = noise(eye + ray.direction * at + fair.origin.xyz, 1400.0, width);
+            q += (detail.rgb - 0.5) * 1.6;
         }
         let uvw = (shape.origin.xyz + q) / dims;
-        let extinction = textureSampleLevel(fair_atlas, air_sampler, uvw, 0.0).r * peak;
+        let value = textureSampleLevel(fair_atlas, air_sampler, uvw, 0.0).r;
         (*field).samples += 1u;
-        if extinction > 1e-5 {
+        // Empty and faint fringe texels fill much of each box. They are crossed
+        // with longer steps; the step returns to the voxel scale where the
+        // cloud becomes optically relevant, resampling a step that overshot it.
+        let thin = value < 0.02;
+        if !thin && stride > 1.0 {
+            stride = 1.0;
+            continue;
+        }
+        // A smooth, deterministic fringe cut gives cumulus their sharp
+        // silhouettes; the LES field carries a faint liquid halo.
+        let density = value * smoothstep(0.02, 0.10, value);
+        if density > 1e-4 {
+            let extinction = density * peak;
             let depths = textureSampleLevel(fair_light, air_sampler, uvw, 0.0).xy * light_scale;
-            let h = saturate(q.z / shape.size.z);
-            let light = shade_cumulus(placed.radius + q.z * unit, placed.up, cosine, depths.x, depths.y, h);
+            let color = shade_cumulus(light, depths.x, depths.y, saturate(q.z / shape.size.z));
             let alpha = 1.0 - exp(-extinction * step);
             let w = (*field).transmission * alpha;
-            radiance += w * light;
+            radiance += w * color;
             weight += w;
             weighted_t += w * at;
             (*field).transmission *= 1.0 - alpha;
         }
+        stride = select(1.0, min(stride * 1.6, 3.0), thin);
         t += step;
     }
     if weight > 1e-5 {
@@ -198,7 +229,7 @@ fn march_instance(
 // marched front to back.
 fn visit_bin(
     ray: Ray, line: SphereLine, eye: vec3<f32>, bin: u32, t0: f32, t1: f32,
-    field: ptr<function, Field>,
+    light: Illumination, field: ptr<function, Field>,
 ) {
     let first = fair_bins[bin];
     let last = fair_bins[bin + 1u];
@@ -210,6 +241,20 @@ fn visit_bin(
         }
         (*field).tests += 1u;
         let index = fair_bins[k];
+        // Cheap bounding-sphere test before the exact box.
+        let sphere = fair_spheres[index];
+        let middle = sphere.xyz;
+        let oc = eye - middle;
+        let b = dot(oc, ray.direction);
+        let c = dot(oc, oc) - sphere.w * sphere.w;
+        let discriminant = b * b - c;
+        if discriminant <= 0.0 {
+            continue;
+        }
+        let root = sqrt(discriminant);
+        if -b + root <= t0 || -b - root >= t1 {
+            continue;
+        }
         let span = box_hit(eye, ray.direction, index);
         let near = max(span.x, t0);
         let far = min(span.y, t1);
@@ -218,7 +263,7 @@ fn visit_bin(
         }
         if count == SORTED {
             // Rare overflow: march the extra box immediately.
-            march_instance(ray, line, eye, index, vec2<f32>(near, far), field);
+            march_instance(ray, line, eye, index, vec2<f32>(near, far), light, field);
             continue;
         }
         var slot = count;
@@ -233,12 +278,15 @@ fn visit_bin(
         if (*field).transmission < CUTOFF {
             break;
         }
-        march_instance(ray, line, eye, hits[i].index, vec2<f32>(hits[i].near, hits[i].far), field);
+        march_instance(ray, line, eye, hits[i].index, vec2<f32>(hits[i].near, hits[i].far), light, field);
     }
 }
 
 // 2D DDA through the camera-tangent bin grid over the ray interval [t0, t1].
-fn traverse(ray: Ray, line: SphereLine, eye: vec3<f32>, span: vec2<f32>, field: ptr<function, Field>) {
+fn traverse(
+    ray: Ray, line: SphereLine, eye: vec3<f32>, span: vec2<f32>, light: Illumination,
+    field: ptr<function, Field>,
+) {
     let extent = fair.up.w;
     let size = fair.east.w;
     let side = u32(fair.north.w);
@@ -269,7 +317,7 @@ fn traverse(ray: Ray, line: SphereLine, eye: vec3<f32>, span: vec2<f32>, field: 
     for (var i = 0u; i < MAX_BINS; i += 1u) {
         let end = min(min(next.x, next.y), exit);
         let bin = u32(cell.y) * side + u32(cell.x);
-        visit_bin(ray, line, eye, bin, t, end, field);
+        visit_bin(ray, line, eye, bin, t, end, light, field);
         if end >= exit || (*field).transmission < CUTOFF {
             break;
         }
@@ -311,14 +359,16 @@ fn reach_parameter(eye: vec3<f32>, direction: vec3<f32>, distance: f32) -> f32 {
 // mean extinction of the library's clouds times the local cover from the
 // Atmospheric Field, thinning with height, with kilometer-scale lumps so that
 // its top reads as distant cloud tops rather than a flat sheet.
-fn horizon_band(ray: Ray, line: SphereLine, eye: vec3<f32>, limit: f32, field: ptr<function, Field>) {
+fn horizon_band(
+    ray: Ray, line: SphereLine, eye: vec3<f32>, limit: f32, light: Illumination,
+    field: ptr<function, Field>,
+) {
     let spans = shell_spans(sphere_span(line, fair.slab.w), sphere_span(line, fair.slab.z), limit);
     let start = reach_parameter(eye, ray.direction, 0.8 * fair.reach.x);
     if start < 0.0 {
         return;
     }
     let depth = fair.slab.w - fair.slab.z;
-    let cosine = dot(ray.direction, cloud.sun.xyz);
     for (var s = 0u; s < 2u; s += 1u) {
         let span = select(spans.xy, spans.zw, s == 1u);
         let t0 = max(span.x, start);
@@ -353,11 +403,10 @@ fn horizon_band(ray: Ray, line: SphereLine, eye: vec3<f32>, limit: f32, field: p
                 let extinction = fair.band.x * share * cover * profile * mix(0.45, 1.55, lumps.g);
                 let optical = extinction * (b - a);
                 let alpha = 1.0 - exp(-optical);
-                let up = planet / radius;
                 let sun_depth = 1.2 + 6.0 * (1.0 - height);
-                let light = shade_cumulus(radius, up, cosine, sun_depth, 3.0 * (1.0 - height), height);
+                let color = shade_cumulus(light, sun_depth, 3.0 * (1.0 - height), height);
                 let contribution = (*field).transmission * alpha;
-                radiance += contribution * light;
+                radiance += contribution * color;
                 weight += contribution;
                 weighted_t += contribution * t;
                 (*field).transmission *= 1.0 - alpha;
@@ -380,12 +429,14 @@ fn horizon_band(ray: Ray, line: SphereLine, eye: vec3<f32>, limit: f32, field: p
 fn cumulus_field(ray: Ray, line: SphereLine, limit: f32) -> array<vec4<f32>, 2> {
     var field = Field(vec3<f32>(0.0), 1.0, 0.0, 0u, 0u);
     let eye = cloud.eye.xyz - fair.origin.xyz;
+    let light = illumination(0.5 * (fair.slab.z + fair.slab.w), fair.up.xyz,
+        dot(ray.direction, cloud.sun.xyz));
     if fair.misc.y > 0.0 {
         let spans = shell_spans(sphere_span(line, fair.slab.y), sphere_span(line, fair.slab.x), limit);
-        traverse(ray, line, eye, spans.xy, &field);
-        traverse(ray, line, eye, spans.zw, &field);
+        traverse(ray, line, eye, spans.xy, light, &field);
+        traverse(ray, line, eye, spans.zw, light, &field);
     }
-    horizon_band(ray, line, eye, limit, &field);
+    horizon_band(ray, line, eye, limit, light, &field);
     let alpha = 1.0 - field.transmission;
     return array<vec4<f32>, 2>(vec4<f32>(field.radiance, alpha), vec4<f32>(field.hit / max(alpha, 1e-4)));
 }
