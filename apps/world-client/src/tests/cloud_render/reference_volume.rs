@@ -2,45 +2,92 @@ use std::io::Read;
 
 use super::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Source {
+    Les,
+    Disney,
+    Parametric,
+}
+
 pub(super) fn capture_cloud(
     app: &mut App,
     target: &Handle<Image>,
     output: &Path,
     case: Option<&str>,
-    disney: bool,
+    source: Source,
 ) {
-    let path = if disney {
-        let directory = std::env::var_os("IGOR_CLOUD_DISNEY_DIR").map_or_else(
-            || PathBuf::from("target/colibri-disney/volumes"),
-            PathBuf::from,
-        );
-        let lod = std::env::var("IGOR_CLOUD_DISNEY_LOD").unwrap_or_else(|_| "quarter".into());
-        directory.join(format!("{lod}.volume"))
+    let disney = source == Source::Disney;
+    let parametric = source == Source::Parametric;
+    let comparison = (disney || parametric) && std::env::var("CLOUD_COMPARE").as_deref() == Ok("1");
+    let (size, altitude, peak, path) = if parametric {
+        // These are photographic framing defaults. Runtime generation has
+        // its own conservative box and the camera never affects that box.
+        let (width, height) = match std::env::var("IGOR_CLOUD_STYLE").as_deref() {
+            Ok("humilis") => (2850.0, 870.0),
+            Ok("congestus") => (3750.0, 3200.0),
+            Ok("dissipating") => (3400.0, 1500.0),
+            _ => (3200.0, 1860.0),
+        };
+        let scalar = |name, default: f64, min, max| {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.parse::<f64>().ok())
+                .filter(|v| v.is_finite())
+                .unwrap_or(default)
+                .clamp(min, max)
+        };
+        let width = scalar("IGOR_CLOUD_PARAM_WIDTH", width, 500.0, 9000.0);
+        let height = scalar("IGOR_CLOUD_PARAM_HEIGHT", height, 200.0, 7500.0);
+        let base = scalar("IGOR_CLOUD_PARAM_BASE", 1250.0, 200.0, 8000.0);
+        let size = DVec3::new(1.05 * width, 1.05 * width, 0.94 * height);
+        (size, base, size * 0.5, None)
     } else {
-        std::env::var_os("IGOR_CLOUD_LES_PATH").map_or_else(
-            || PathBuf::from("target/colibri-les/cloud.les"),
-            PathBuf::from,
+        let path = if disney {
+            let directory = std::env::var_os("IGOR_CLOUD_DISNEY_DIR").map_or_else(
+                || PathBuf::from("target/colibri-disney/volumes"),
+                PathBuf::from,
+            );
+            let lod = std::env::var("IGOR_CLOUD_DISNEY_LOD").unwrap_or_else(|_| "quarter".into());
+            directory.join(format!("{lod}.volume"))
+        } else {
+            std::env::var_os("IGOR_CLOUD_LES_PATH").map_or_else(
+                || PathBuf::from("target/colibri-les/cloud.les"),
+                PathBuf::from,
+            )
+        };
+        let mut header = [0; 48];
+        fs::File::open(&path)
+            .unwrap()
+            .read_exact(&mut header)
+            .unwrap();
+        assert_eq!(&header[..8], if disney { b"COLDIS01" } else { b"COLLES01" });
+        let read = |offset| {
+            f64::from(f32::from_le_bytes(
+                header[offset..offset + 4].try_into().unwrap(),
+            ))
+        };
+        (
+            DVec3::new(read(20), read(24), read(28)),
+            read(32),
+            DVec3::new(read(36), read(40), read(44)),
+            Some(path),
         )
     };
-    let mut header = [0; 48];
-    fs::File::open(&path)
-        .unwrap()
-        .read_exact(&mut header)
-        .unwrap();
-    assert_eq!(&header[..8], if disney { b"COLDIS01" } else { b"COLLES01" });
-    let read = |offset| {
-        f64::from(f32::from_le_bytes(
-            header[offset..offset + 4].try_into().unwrap(),
-        ))
+    let (size, altitude) = if comparison {
+        // Common camera rig for both modes, in meters.
+        (DVec3::new(3333.0, 4100.0, 2267.0), 1100.0)
+    } else {
+        (size, altitude)
     };
-    let size = DVec3::new(read(20), read(24), read(28));
-    let altitude = read(32);
-    let peak = DVec3::new(read(36), read(40), read(44));
 
     let spawn = terrain_aligned_direction(PALM_COAST_REGION.spawn.direction);
     let target_direction = terrain_aligned_direction(PALM_COAST_REGION.spawn.look_at);
     let forward = (target_direction - spawn * target_direction.dot(spawn)).normalize();
-    let distance = if disney { 3_300.0 } else { 1_400.0 };
+    let distance = if disney || parametric {
+        3_300.0
+    } else {
+        1_400.0
+    };
     let up = (spawn + forward * (distance / RADIUS)).normalize();
     let forward = (forward - up * forward.dot(up)).normalize();
     let right = forward.cross(up);
@@ -58,7 +105,9 @@ pub(super) fn capture_cloud(
     let backlight = sunset_angle_at(up, 14.0);
     let sunset = sunset_angle_at(up, 3.0);
     let sun = world_terrain::sun_direction_at(daylight);
-    let flyby = if disney {
+    let flyby = if parametric && !comparison {
+        size.x * 0.67
+    } else if disney || comparison {
         size.x * 0.53
     } else {
         diameter * 0.65
@@ -72,12 +121,26 @@ pub(super) fn capture_cloud(
         ),
         (
             "03-above",
-            center + (up * 1.20 + forward * 0.25) * diameter,
+            center
+                + (up
+                    * (if parametric && !comparison {
+                        1.42
+                    } else {
+                        1.20
+                    })
+                    + forward * 0.25)
+                    * diameter,
             daylight,
         ),
         (
             "04-flyby",
-            center + right * flyby + up * (0.08 * diameter),
+            center
+                + right * flyby
+                + up * (if parametric && !comparison {
+                    0.24
+                } else {
+                    0.08
+                } * diameter),
             daylight,
         ),
         ("05-inside", origin + basis * peak, daylight),
@@ -97,7 +160,11 @@ pub(super) fn capture_cloud(
             sunset,
         ),
     ];
-    let matched = disney.then(|| reference_pose(&path, origin, basis));
+    let matched =
+        (disney && !comparison).then(|| reference_pose(path.as_deref().unwrap(), origin, basis));
+    if parametric || comparison {
+        eyes.retain(|(name, _, _)| *name != "05-inside");
+    }
     if let Some(pose) = &matched {
         eyes.push(("09-orbit", up * (RADIUS + 200_000.0), daylight));
         let elevation = pose.sun.dot(up).asin().to_degrees();
@@ -179,7 +246,7 @@ pub(super) fn capture_cloud(
         }
         assert!(
             !frames.is_empty(),
-            "Reference cloud GPU march timestamp missing"
+            "Isolated cloud GPU march timestamp missing"
         );
         frames.sort_by(f64::total_cmp);
         println!(

@@ -4,6 +4,8 @@ mod dna;
 mod morphology;
 mod quality;
 
+use std::sync::Arc;
+
 use quality::{Integration, Quality};
 
 use bevy::{
@@ -32,7 +34,7 @@ use world_core::{
 use super::{
     BASE, CloudFields, CloudMode, CloudSource, CloudVisibility, TOP,
     atmosphere::{self, Atmosphere, FieldCache, FieldPipelines, Snapshot},
-    reference_volume,
+    parametric, reference_volume,
 };
 
 const LOWER_TOP: f32 = 4_650.0;
@@ -76,6 +78,7 @@ struct CloudCamera {
     shape: Handle<Image>,
     curl: Option<Handle<Image>>,
     volume: Option<reference_volume::Placement>,
+    parametric: Option<Arc<parametric::Layout>>,
 }
 
 fn extract_camera(
@@ -124,6 +127,7 @@ fn extract_camera(
             shape: fields.shape.clone(),
             curl: fields.curl.clone(),
             volume: fields.volume,
+            parametric: fields.parametric.clone(),
         });
     }
 }
@@ -389,11 +393,22 @@ fn init_pipelines(
                 "Colibri Cloud Rendering V2 reference",
             ),
         },
-        CloudSource::Les | CloudSource::Disney => match quality.integration {
-            Integration::V1 => ("shaders/volumetric_clouds.wesl", "Colibri reference-volume V1"),
-            Integration::V2 => ("shaders/cloud_integration.wesl", "Colibri reference-volume V2"),
-            Integration::Reference => ("shaders/cloud_integration.wesl", "Colibri reference-volume Reference"),
-        },
+        CloudSource::Les | CloudSource::Disney | CloudSource::Parametric => {
+            match quality.integration {
+                Integration::V1 => (
+                    "shaders/volumetric_clouds.wesl",
+                    "Colibri reference-volume V1",
+                ),
+                Integration::V2 => (
+                    "shaders/cloud_integration.wesl",
+                    "Colibri reference-volume V2",
+                ),
+                Integration::Reference => (
+                    "shaders/cloud_integration.wesl",
+                    "Colibri reference-volume Reference",
+                ),
+            }
+        }
         CloudSource::Procedural => ("shaders/volumetric_clouds.wesl", "procedural volume march"),
         CloudSource::DnaBank => ("shaders/cloud_dna.wesl", "V6 analytic cloud bank"),
         CloudSource::DnaHumilis => ("shaders/cloud_dna_cumulus.wesl", "eight-cloud humilis DNA"),
@@ -441,7 +456,13 @@ fn init_pipelines(
         CloudSource::DnaBank | CloudSource::DnaHumilis => {
             density_bindings.push(uniform_buffer::<dna::DnaUniform>(false).build(6, stages))
         }
-        CloudSource::Les | CloudSource::Disney => density_bindings.retain(|entry| !matches!(entry.binding, 2 | 3)),
+        CloudSource::Les | CloudSource::Disney | CloudSource::Parametric => {
+            density_bindings.retain(|entry| !matches!(entry.binding, 2 | 3));
+            if source == CloudSource::Parametric {
+                density_bindings
+                    .push(storage_buffer_read_only::<parametric::Layout>(false).build(6, stages));
+            }
+        }
         CloudSource::Procedural => {}
     }
     let march = layout("cloud density and atmosphere", &density_bindings);
@@ -474,10 +495,13 @@ fn init_pipelines(
                 constants: vec![],
                 shader_defs: [
                     (variant == 1).then(|| "CLOUD_MSAA".into()),
-                    (entry == "march_clouds" && source.uses_reference_volume())
+                    (entry == "march_clouds" && source.uses_isolated_volume())
                         .then(|| "CLOUD_REFERENCE_VOLUME".into()),
-                    (entry == "march_clouds" && source == CloudSource::Disney)
-                        .then(|| "CLOUD_DISNEY".into()),
+                    (entry == "march_clouds"
+                        && matches!(source, CloudSource::Disney | CloudSource::Parametric))
+                    .then(|| "CLOUD_ISOLATED_SCATTER".into()),
+                    (entry == "march_clouds" && source == CloudSource::Parametric)
+                        .then(|| "CLOUD_PARAMETRIC".into()),
                     (entry == "march_clouds" && source.uses_atmosphere())
                         .then(|| "COLIBRI_ATMOSPHERE".into()),
                     (entry == "march_clouds" && source == CloudSource::Cumulus)
@@ -577,6 +601,7 @@ fn render_clouds(
     mut dna_cache: Local<Option<dna::DnaCache>>,
     mut field_cache: Local<Option<dna::field::FieldCache>>,
     mut atmospheric_cache: Local<Option<FieldCache>>,
+    mut parametric_buffer: Local<Option<StorageBuffer<Arc<parametric::Layout>>>>,
     snapshot: Option<Res<Snapshot>>,
     mut ctx: RenderContext,
     gpu: Res<RenderDevice>,
@@ -689,15 +714,26 @@ fn render_clouds(
 
     if marching {
         let density = if camera.volume.is_some() {
-            make_group(
-                &pipelines.march,
-                &BindGroupEntries::with_indices((
-                    (0, &shape.texture_view),
-                    (1, &shape.sampler),
-                    (4, &atmosphere.transmittance_lut.default_view),
-                    (5, &pipelines.atmosphere_sampler),
-                )),
-            )
+            let mut entries = BindGroupEntries::with_indices((
+                (0, &shape.texture_view),
+                (1, &shape.sampler),
+                (4, &atmosphere.transmittance_lut.default_view),
+                (5, &pipelines.atmosphere_sampler),
+            ))
+            .to_vec();
+            if let Some(layout) = &camera.parametric {
+                let buffer = parametric_buffer.get_or_insert_with(|| {
+                    let mut buffer = StorageBuffer::from(Arc::clone(layout));
+                    buffer.set_label(Some("Colibri parametric kernels and grid"));
+                    buffer.write_buffer(&gpu, &queue);
+                    buffer
+                });
+                entries.push(BindGroupEntry {
+                    binding: 6,
+                    resource: buffer.binding().unwrap(),
+                });
+            }
+            make_group(&pipelines.march, &entries)
         } else if let Some(([previous, current, previous_flow, current_flow], _)) =
             atmospheric_views
         {
@@ -792,6 +828,7 @@ fn render_clouds(
                     | CloudSource::Cumulus
                     | CloudSource::Les
                     | CloudSource::Disney
+                    | CloudSource::Parametric
                     | CloudSource::Procedural
             ) {
                 "cloud_ray_march"

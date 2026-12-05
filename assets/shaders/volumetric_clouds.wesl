@@ -458,9 +458,9 @@ fn scattered_light(
 fn march(ray: Ray, interval: vec2<f32>, ice: bool, result: ptr<function, Integral>) {
     let span = interval.y - interval.x;
     var cutoff = WEIGHT_CUTOFF;
-    @if(!CLOUD_DISNEY)
+    @if(!CLOUD_ISOLATED_SCATTER)
     var budget = MAX_MARCH_STEPS;
-    @if(CLOUD_DISNEY)
+    @if(CLOUD_ISOLATED_SCATTER)
     var budget = 144u;
     @if(CLOUD_DIAGNOSTICS && !CLOUD_INTEGRATION_V2) {
         if (cloud.frame.w & 64u) != 0u { cutoff = 0.0001; }

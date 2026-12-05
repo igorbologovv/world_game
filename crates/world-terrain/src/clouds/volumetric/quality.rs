@@ -19,7 +19,7 @@ pub(super) struct Quality {
 
 impl Quality {
     pub fn from_env(source: CloudSource) -> Self {
-        if source != CloudSource::Cumulus && !source.uses_reference_volume() {
+        if source != CloudSource::Cumulus && !source.uses_isolated_volume() {
             return Self {
                 integration: Integration::V1,
                 debug: 0,

@@ -84,10 +84,11 @@ fn cloud_altitude_sweep() {
     let camera_target = target.clone();
     let source = std::env::var("IGOR_CLOUD_TYPE");
     let disney = source.as_deref() == Ok("disney");
-    let reference = disney || source.as_deref() == Ok("les");
+    let parametric = source.as_deref() == Ok("parametric");
+    let isolated = disney || parametric || source.as_deref() == Ok("les");
     let debug = std::env::var("IGOR_CLOUD_DEBUG");
     let diagnostic = debug.as_deref() == Ok("samples")
-        || (reference
+        || (isolated
             && matches!(
                 debug.as_deref(),
                 Ok("density" | "direct" | "optical-depth" | "transmittance")
@@ -115,8 +116,15 @@ fn cloud_altitude_sweep() {
     println!("Cloud sweep target: {width}x{height}");
     render_frame(&mut app);
     let case = std::env::var("CLOUD_CASE").ok();
-    if reference {
-        reference_volume::capture_cloud(&mut app, &target, &output, case.as_deref(), disney);
+    if isolated {
+        let source = if disney {
+            reference_volume::Source::Disney
+        } else if parametric {
+            reference_volume::Source::Parametric
+        } else {
+            reference_volume::Source::Les
+        };
+        reference_volume::capture_cloud(&mut app, &target, &output, case.as_deref(), source);
         return;
     }
     if case.as_deref() == Some("celestial") {
@@ -486,7 +494,10 @@ fn capture_celestial_cycle(app: &mut App, target: &Handle<Image>, output: &Path)
 fn atmospheric_field_enabled() -> bool {
     std::env::var("IGOR_CLOUD_DNA").as_deref() != Ok("1")
         && std::env::var("IGOR_CLOUD_SOURCE").as_deref() != Ok("procedural")
-        && !matches!(std::env::var("IGOR_CLOUD_TYPE").as_deref(), Ok("les" | "disney"))
+        && !matches!(
+            std::env::var("IGOR_CLOUD_TYPE").as_deref(),
+            Ok("les" | "disney" | "parametric")
+        )
 }
 
 fn wait_for_cloud_pipelines(app: &mut App) {

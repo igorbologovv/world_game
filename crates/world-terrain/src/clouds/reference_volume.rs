@@ -101,7 +101,7 @@ pub(super) struct Placement {
 }
 
 impl Placement {
-    fn palm_coast(size: Vec3, altitude: f64, distance: f64) -> Self {
+    pub(super) fn palm_coast(size: Vec3, altitude: f64, distance: f64) -> Self {
         // Palm Coast spawn and heading in authored terrain coordinates.
         let spawn = terrain_aligned_direction(DVec3::new(
             -0.97684968336687,

@@ -171,12 +171,12 @@ fn light_depth(p: vec3<f32>, local: vec3<f32>) -> LightDepth {
     let up = normalize(p);
     let solar = volume_optical_depth(local, volume_direction(cloud.sun.xyz), spacing, false);
     let sky = volume_optical_depth(local, volume_direction(up), spacing, false);
-    @if(CLOUD_DISNEY) {
+    @if(CLOUD_ISOLATED_SCATTER) {
         let upper_sun = normalize(cloud.sun.xyz + 0.75 * up);
         let diffuse = volume_optical_depth(local, volume_direction(upper_sun), spacing, true);
         return LightDepth(solar.x, sky.x, diffuse.x, solar.y + sky.y + diffuse.y);
     }
-    @if(!CLOUD_DISNEY)
+    @if(!CLOUD_ISOLATED_SCATTER)
     return LightDepth(solar.x, sky.x, solar.x, solar.y + sky.y);
 }
 
@@ -190,7 +190,7 @@ fn scatter_cloud_light(p: vec3<f32>, h: f32, cosine: f32, optical: vec3<f32>) ->
     let atmosphere = air_transmission(radius, max(zenith, horizon));
     let irradiance = cloud.sunlight.rgb * atmosphere * daylight;
 
-    @if(CLOUD_DISNEY) {
+    @if(CLOUD_ISOLATED_SCATTER) {
         let beam = exp(-optical.x);
         let direct = irradiance * hg(cosine, 0.877) * beam;
 
@@ -213,7 +213,7 @@ fn scatter_cloud_light(p: vec3<f32>, h: f32, cosine: f32, optical: vec3<f32>) ->
             * exp(-0.12 * optical.y);
         return CloudLight(direct + multiple + cloud.sunlight.rgb * (fill + bounce), direct);
     }
-    @if(!CLOUD_DISNEY) {
+    @if(!CLOUD_ISOLATED_SCATTER) {
         let beam = exp(-optical.x);
         let second = exp(-0.56 * optical.x);
         let higher = exp(-0.28 * optical.x);

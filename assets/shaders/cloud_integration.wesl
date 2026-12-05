@@ -5,7 +5,7 @@ import super::volumetric_clouds::{Fragment, SphereLine, aerial_perspective, sphe
 import super::volumetric_clouds::{density, liquid_profile, shell_spans, weather};
 @if(CLOUD_REFERENCE_VOLUME)
 import super::cloud_volume::{volume_direction, volume_eye, volume_sample, volume_span, volume_voxel_step};
-@if(CLOUD_DISNEY)
+@if(CLOUD_ISOLATED_SCATTER)
 import super::volumetric_clouds::march_jitter;
 import super::cloud_lighting::{light_depth, scatter_cloud_light};
 import super::cloud_diagnostics::{CloudDebug, diagnostic_color, diagnostic_overlay};
@@ -98,9 +98,9 @@ fn light_on_segment(
     @if(CLOUD_REFERENCE)
     return sample_light(ray, t, result);
     @if(!CLOUD_REFERENCE) {
-        @if(CLOUD_REFERENCE_VOLUME && !CLOUD_DISNEY)
+        @if(CLOUD_REFERENCE_VOLUME && !CLOUD_ISOLATED_SCATTER)
         let spacing = 1.5 * volume_voxel_step(ray.local);
-        @if(CLOUD_DISNEY)
+        @if(CLOUD_ISOLATED_SCATTER)
         let spacing = max(24.0, 1.5 * volume_voxel_step(ray.local));
         @if(!CLOUD_REFERENCE_VOLUME)
         let spacing = clamp(177.0 + 1.12 * pixel_width(ray, t), 180.0, 800.0);
@@ -162,9 +162,9 @@ fn integrate_cloud(ray: CameraRay, span: vec2<f32>, orbital: f32, result: ptr<fu
     }
     @if(CLOUD_REFERENCE)
     let budget = cloud.frame.w & 65535u;
-    @if(!CLOUD_REFERENCE && !CLOUD_DISNEY)
+    @if(!CLOUD_REFERENCE && !CLOUD_ISOLATED_SCATTER)
     let budget = 144u;
-    @if(!CLOUD_REFERENCE && CLOUD_DISNEY)
+    @if(!CLOUD_REFERENCE && CLOUD_ISOLATED_SCATTER)
     let budget = 256u;
     @if(!CLOUD_REFERENCE_VOLUME)
     let ratio = exp(3.9 / f32(budget)) - 1.0;
@@ -317,9 +317,9 @@ fn march_clouds(input: FullscreenVertexOutput) -> Fragment {
         let limit = select(scene_limit, min(scene_limit, ground), ground > 0.0);
         let span = volume_span(volume_eye(), local, limit);
         if span.y <= span.x { return clear; }
-        @if(CLOUD_DISNEY && !CLOUD_DIAGNOSTICS)
+        @if(CLOUD_ISOLATED_SCATTER && !CLOUD_DIAGNOSTICS)
         let phase = march_jitter(vec2<u32>(input.position.xy), 0.0);
-        @if(!CLOUD_DISNEY || CLOUD_DIAGNOSTICS)
+        @if(!CLOUD_ISOLATED_SCATTER || CLOUD_DIAGNOSTICS)
         let phase = 1.0;
         let ray = CameraRay(direction, angular_width, dot(direction, cloud.sun.xyz), local, phase);
         integrate_cloud(ray, span, orbital, &result);

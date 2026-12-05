@@ -2,8 +2,11 @@
 
 mod atmosphere;
 mod fields;
+mod parametric;
 mod reference_volume;
 mod volumetric;
+
+use std::{sync::Arc, time::Instant};
 
 use bevy::{
     light::NotShadowCaster,
@@ -44,6 +47,7 @@ enum CloudSource {
     Cumulus,
     Les,
     Disney,
+    Parametric,
     Procedural,
     DnaBank,
     DnaHumilis,
@@ -57,6 +61,8 @@ impl CloudSource {
             Self::Les
         } else if cloud_type.as_deref() == Ok("disney") {
             Self::Disney
+        } else if cloud_type.as_deref() == Ok("parametric") {
+            Self::Parametric
         } else if std::env::var("IGOR_CLOUD_DNA").as_deref() == Ok("1") {
             match std::env::var("IGOR_CLOUD_PROFILE").as_deref() {
                 Ok("bank") => Self::DnaBank,
@@ -72,8 +78,8 @@ impl CloudSource {
         }
     }
 
-    fn uses_reference_volume(self) -> bool {
-        matches!(self, Self::Les | Self::Disney)
+    fn uses_isolated_volume(self) -> bool {
+        matches!(self, Self::Les | Self::Disney | Self::Parametric)
     }
 
     fn uses_atmosphere(self) -> bool {
@@ -101,6 +107,7 @@ struct CloudFields {
     weather: Option<Handle<Image>>,
     curl: Option<Handle<Image>>,
     volume: Option<reference_volume::Placement>,
+    parametric: Option<Arc<parametric::Layout>>,
 }
 
 fn select_renderer(
@@ -110,7 +117,7 @@ fn select_renderer(
 ) {
     if keyboard.is_some_and(|keys| keys.just_pressed(KeyCode::F6)) {
         *mode = match *mode {
-            CloudMode::Volumetric if CloudSource::selected().uses_reference_volume() => {
+            CloudMode::Volumetric if CloudSource::selected().uses_isolated_volume() => {
                 CloudMode::Clear
             }
             CloudMode::Volumetric => CloudMode::Legacy,
@@ -189,17 +196,32 @@ fn spawn(
     adapter: Option<Res<RenderAdapterInfo>>,
 ) {
     let source = CloudSource::selected();
-    if source.uses_reference_volume() {
-        let (image, placement) = reference_volume::load(source, device.as_deref(), adapter.as_deref());
+    if source.uses_isolated_volume() {
+        let (image, placement, parametric) = if source == CloudSource::Parametric {
+            let (layout, placement) = parametric::generate();
+            let start = Instant::now();
+            let turbulence = fields::shape();
+            let bytes = turbulence.data.as_ref().map_or(0, Vec::len);
+            info!(
+                "Colibri shared turbulence: {bytes} texture bytes, {:.3} ms",
+                start.elapsed().as_secs_f64() * 1e3
+            );
+            (turbulence, placement, Some(layout))
+        } else {
+            let (image, placement) =
+                reference_volume::load(source, device.as_deref(), adapter.as_deref());
+            (image, placement, None)
+        };
         commands.insert_resource(CloudFields {
             shape: images.add(image),
             weather: None,
             curl: None,
             volume: Some(placement),
+            parametric,
         });
         root.spawn(
             &mut commands,
-            (Name::new("Palm Coast reference cloud"), CloudVisibility),
+            (Name::new("Palm Coast isolated cloud"), CloudVisibility),
         );
         return;
     }
@@ -208,7 +230,7 @@ fn spawn(
     let proxy = Sphere::new(radius + TOP + 500.0).mesh().ico(24).unwrap();
     let weather = images.add(fields::weather());
     let (shape, curl) = if source == CloudSource::Cumulus {
-        let start = std::time::Instant::now();
+        let start = Instant::now();
         let (shape, curl) = fields::cumulus();
         let bytes =
             shape.data.as_ref().map_or(0, Vec::len) + curl.data.as_ref().map_or(0, Vec::len);
@@ -225,6 +247,7 @@ fn spawn(
         weather: Some(weather.clone()),
         curl,
         volume: None,
+        parametric: None,
     });
     root.spawn(
         &mut commands,
