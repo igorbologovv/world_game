@@ -215,6 +215,8 @@ struct Member {
     light_scale: f32,
     near: f32,
     far: f32,
+    // Offset (m) of this instance in the erosion noise.
+    seed: vec3<f32>,
 }
 
 fn member(ray: Ray, eye: vec3<f32>, hit: Hit) -> Member {
@@ -225,7 +227,29 @@ fn member(ray: Ray, eye: vec3<f32>, hit: Hit) -> Member {
     let d = vec3<f32>(dot(ray.direction, placed.x), dot(ray.direction, placed.y),
         dot(ray.direction, placed.up)) / unit;
     return Member(o, unit, d, shape.size.z, shape.origin.xyz, shape.origin.w * placed.opacity,
-        placed.scale * placed.opacity, hit.near, hit.far);
+        placed.scale * placed.opacity, hit.near, hit.far,
+        fract(vec3<f32>(0.1031, 0.1030, 0.0973) * f32(hit.index + 1u) * 7.31) * 4000.0);
+}
+
+// Edge detail of the 25 m LES shapes. Real cumulus have a sharp interface:
+// liquid jumps from zero to a substantial value within meters, which the
+// 25 m LES grid smooths into a soft ramp tens of meters wide. The march
+// restores it with an iso-surface (ISO) and a density floor behind it
+// (SURFACE), so optical depth reaches 1 within 5–10 m of the outline.
+// Worley crevices fixed to the cloud (features of about 80 and 40 m) move
+// that surface in and out, around zero on average so the cover is kept.
+// Their strength fades where a pixel covers more than the finest feature.
+const ISO: f32 = 0.08;
+const SURFACE: f32 = 0.3;
+const EROSION: f32 = 0.16;
+
+fn erode(value: f32, local: vec3<f32>, width: f32) -> f32 {
+    let fade = 1.0 - smoothstep(4.0, 20.0, width);
+    if value >= 0.5 || fade <= 0.0 {
+        return value;
+    }
+    let crevice = noise(local, 320.0, width).b;
+    return value - EROSION * fade * (crevice - 0.45) * (1.0 - smoothstep(0.2, 0.5, value));
 }
 
 // Marches a group of instances whose boxes overlap along the ray as one
@@ -265,6 +289,7 @@ fn march_group(
         var extinction = 0.0;
         var color = vec3<f32>(0.0);
         var strongest = 0.0;
+        var edge = false;
         for (var i = 0u; i < count; i += 1u) {
             let m = (*members)[i];
             if at < m.near || at > m.far {
@@ -272,12 +297,12 @@ fn march_group(
             }
             let q = m.o + m.d * at + warp;
             let uvw = (m.atlas + q) / dims;
-            let value = textureSampleLevel(fair_atlas, air_sampler, uvw, 0.0).r;
+            let raw = textureSampleLevel(fair_atlas, air_sampler, uvw, 0.0).r;
             (*field).samples += 1u;
-            strongest = max(strongest, value);
-            // A smooth, deterministic fringe cut gives cumulus their sharp
-            // silhouettes; the LES field carries a faint liquid halo.
-            let density = value * smoothstep(0.02, 0.10, value);
+            strongest = max(strongest, raw);
+            let value = select(raw, erode(raw, q * m.unit + m.seed, width), raw > 0.02);
+            edge = edge || (value > 0.02 && value < 0.3);
+            let density = smoothstep(ISO - 0.015, ISO + 0.015, value) * max(value, SURFACE);
             if density > 1e-4 {
                 let e = density * m.peak;
                 let depths = textureSampleLevel(fair_light, air_sampler, uvw, 0.0).xy * m.light_scale;
@@ -301,7 +326,8 @@ fn march_group(
             weighted_t += w * at;
             (*field).transmission *= 1.0 - alpha;
         }
-        stride = select(1.0, min(stride * 1.6, 3.0), thin);
+        // Half-voxel steps through the eroded rim resolve its sharper edge.
+        stride = select(select(1.0, 0.5, edge), min(stride * 1.6, 3.0), thin);
         t += step;
     }
     if weight > 1e-5 {
