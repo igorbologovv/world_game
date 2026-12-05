@@ -397,6 +397,199 @@ photographs for judging the clear-low-level case from all ground poses.
 - Done when: from the spawn the sky shows a plausible cumulus field, no single
   dominant cloud, shared bases, cover within the state's range; clouds ≤ 2.5 ms.
 
+**Decision.** `IGOR_CLOUD_TYPE=cumulus` was not improved. The Stage 0
+captures show it breaks rules 1–3. Its clouds are similar in size, cover is far
+above the fair-weather range, the sea horizon is a continuous wall, and it has
+one low shell and no weather input. It also cost 5.3 ms at the sea horizon in
+the capture test, more than twice the budget. Stage 2 therefore builds the
+field from a library of LES cloud shapes. The cumulus mode stays selectable
+and unchanged.
+
+**Flag.** `IGOR_SKY_CUMULUS=1` works with the default Atmospheric Field
+source. It replaces the field's liquid layer with the instanced cumulus
+field and its horizon band. `IGOR_SKY_HIGH_LAYER` and `IGOR_SKY_HAZE` keep
+their own switches. With the flag unset, every existing mode renders as
+before.
+
+**Shape library and attribution.** `assets/clouds/les_cumulus_library.bin`
+(3.0 MB) holds 191 cloud shapes. They are six-connected liquid-water
+components of four snapshots of the UCLA-LES shallow cumulus dataset by
+Fabian Jakub and Philipp Gregor (2022), LMU Munich,
+[DOI 10.57970/5d0k9-q2n86](https://doi.org/10.57970/5d0k9-q2n86). The dataset
+is licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+Shapes that cross the periodic boundary are reassembled. Liquid water is
+converted to visible extinction (effective radius 10 µm), and each shape is
+quantized to an R8 volume of 25 m voxels. The full source, license and list
+of changes are in the sidecar `assets/clouds/les_cumulus_library.json`. The
+game logs the attribution when it loads the library. To regenerate the
+library (it downloads only the needed byte ranges of the 3D archive):
+
+```sh
+target/colibri-les/venv/bin/python -I tools/prepare_colibri_les_library.py
+# defaults: --indices 480,560,640,720 --per-octave 48 --budget-mib 200 --max-bytes 8 MiB
+```
+
+The early snapshots (11–25 % cover) are used because later ones become
+stratocumulus-like. Shapes per diameter octave: 30 (50–100 m), 48, 48, 48,
+and 17 (800–1600 m).
+
+**Design.**
+
+- *Weather input.* `Column::fair` reads the Atmospheric Field at the ground.
+  - Cloud base is the lifting condensation level, 125 m/K × (T − Td) above
+    the ground, clamped to 500–2200 m.
+  - Cover is 0.30 × smoothstep of column liquid between 0.02 and 0.45 g/kg.
+  - The largest cloud is 500 m + 1100 m × the field's convective activity.
+  - Columns with liquid above 0.9 g/kg are flagged "overcast". No deck
+    renderer exists for them yet, so they render at the 30 % cap.
+- *Population.* Four size levels (100–200, 200–400, 400–800 and 800–1600 m)
+  follow a power law n(D) ∝ D⁻² up to the largest cloud.
+  - Per-level densities are solved so that 1 − exp(−Σ n·a·G) equals the
+    cover, where G is the mean lifetime cover factor.
+  - Instances sit on planet-fixed jittered lattices on the cube face, so
+    the field does not move with the camera.
+  - Every base snaps to the shared condensation level, with up to 250 m of
+    variation from the LES shape's own base.
+  - Each cloud has a 15–40 min lifetime (growth, maturity, decay) and drifts
+    with the field's cloud-level wind. Edge fades prevent popping.
+  - Reach is 12, 25, 40 and 40 km per level. Regeneration runs when the
+    camera moves 250 m, or every 0.25 s of real time while the weather clock
+    runs.
+- *Rendering.* `assets/shaders/cloud_fair_cumulus.wesl` replaces the liquid
+  march in the existing half-resolution cloud pass. Temporal resolve and
+  composite are unchanged.
+  - A 64 × 64 camera-tangent bin grid is walked with a 2D DDA. Each bin's
+    instances are culled by a bounding sphere, then by an exact box, sorted
+    front to back and marched in the shape volume.
+  - The march takes longer steps through empty and faint fringe voxels.
+    A smooth fringe cut gives sharp silhouettes. Near the camera a small
+    noise warp breaks up the trilinear blobs.
+- *Lighting.* This applies the light prefix cache idea. A compute pass
+  (`cloud_fair_light.wesl`) stores sun and zenith optical depth for every
+  atlas voxel. The march shades direct sun with three
+  scattering orders (each with a damped optical depth and its own phase
+  lobe). It adds sky light attenuated by the zenith depth, a weak ground
+  bounce under the cloud, and per-instance aerial perspective. The table is rebuilt when the sun turns 0.4°, 8 of 46 layers
+  per frame, or in one pass after a jump of more than 3°.
+- *Horizon band.* Beyond each level's reach, a statistical band carries the
+  same share of the cover. Instances fade out over the last 20 % of the
+  reach, and the band fades in over the same range. Its extinction is the
+  library mean times the local cover from the weather cache. It has
+  kilometer-scale lumps and thins with height. It is lit and hazed like the
+  instances. The band is always on with the flag, and it is included in
+  every capture and cost below.
+
+**Cost: normal game run.** `./run.sh --spawn palm-coast` was run with
+`IGOR_SKY_HIGH_LAYER=1 IGOR_SKY_HAZE=1`, with and without
+`IGOR_SKY_CUMULUS=1`. No other `world-client` was running. The default spawn
+view was held for 100 s after the first frame-time report. Values are the
+medians of the last 30 one-second samples. The setup is the same as the
+Stage 0 baseline: RX 6750 XT, RADV, 1280×720, and the weather clock running.
+
+| | Before (high layer + haze) | Fair cumulus field |
+| --- | ---: | ---: |
+| Cloud passes total | 0.408 ms | 0.732 ms |
+| `cloud_ray_march` | 0.316 ms | 0.638 ms |
+| Frame time | 14.03 ms | 14.36 ms |
+| FPS | 71.3 | 69.6 |
+
+The sun did not turn 0.4° during either run, so `fair_cumulus_light_build`
+did not run. Forcing a full rebuild every frame in the capture test measured
+0.443 ms. That is the cost of one frame after a sun jump. A normal
+incremental rebuild covers 8 of the 46 layers. The CPU regeneration of the
+population took 3.7 ms per run in the game log, on the main thread, every
+0.25 s while the weather clock runs.
+
+**Cost: capture test.** These are cloud passes total per pose: the median of
+the 4 times, with the range. The setup is the same as the Stage 0 capture
+timings (1024×576, 512×288 cloud buffer), with
+`SKY_CLOUD_MODES=atmospheric`, high layer and haze on in both columns.
+
+| Pose | Before (`stage2-before`) | Fair cumulus (`stage2-fair`) |
+| --- | ---: | ---: |
+| `horizon-land` | 0.28 ms (0.26–0.35) | 0.44 ms (0.38–0.51) |
+| `horizon-sea` | 0.95 ms (0.74–1.32) | 2.12 ms (1.57–2.74) |
+| `up-45` | 0.58 ms (0.35–0.97) | 0.71 ms (0.39–1.04) |
+| `zenith` | 0.55 ms (0.34–0.97) | 0.35 ms (0.20–0.52) |
+| `altitude-2km` | 1.92 ms (1.64–2.11) | 2.60 ms (2.09–2.83) |
+
+Four of the 20 capture poses are over the 2.5 ms budget: `horizon-sea` at
+noon and in the afternoon (2.67 and 2.74 ms), and `altitude-2km` in the
+morning and afternoon (2.72 and 2.83 ms). The game spawn view is well
+inside it.
+
+In single-pose reruns, the same shader at `horizon-sea-noon` varied between
+about 2.3 and 2.9 ms. Experiments at that pose and `altitude-2km-afternoon`
+gave this breakdown:
+
+- With the instance traversal removed, the pass costs 0.29–0.41 ms.
+- Removing the horizon band saves 0.1–0.3 ms.
+- Removing per-instance aerial perspective saves nothing measurable.
+- Capping the march at 96 samples per ray saves only about 0.3 ms.
+- Shortening the instance reach to 8/14/22/30 km saves nothing measurable.
+
+The remaining cost is bin traversal and box culling for grazing rays that
+cross 30–60 bins.
+
+**Captures.**
+
+- `target/sky-captures/stage2-before/seed-19/atmospheric`: high layer and
+  haze, no cumulus.
+- `target/sky-captures/stage2-fair/seed-19/atmospheric`: the same with
+  `IGOR_SKY_CUMULUS=1`. Same poses and times.
+
+The Stage 0 cumulus baseline is in `target/sky-captures/baseline`. Game logs
+are `target/sky-2-logs/before.log` and `target/sky-2-logs/fair.log`.
+
+**Assessment against rules 1–3 (seed 19).**
+
+1. *Populations* — largely met at the horizon and from 2 km. Clouds are
+   individual and separated by blue sky. Many small clouds surround a few
+   large ones, and no single cloud dominates. Bases are flat and shared, and
+   the field continues to the sea horizon without a wall. From 2 km the
+   layer sits below the camera and reads as a cumulus field over the coast.
+   Weaknesses:
+   - At `up-45` and `zenith`, the nearest clouds are 500 m away. There the
+     25 m voxels are magnified into soft, blurry masses, with slight
+     speckle on some edges.
+   - Undersides are darker and bluer than in photographs.
+   - The far band reads as a dense lumpy carpet rather than as receding
+     rows.
+   - `coverage.tsv` (79–85 % at `up-45`, 74–85 % at `zenith`) includes the
+     high layer and haze, so it does not measure cumulus cover.
+2. *Type follows weather* — partly met. Base, cover, largest size and drift
+   come from the Atmospheric Field. However, the seed 19 spawn column holds
+   2.7–2.9 g/kg of liquid, well above the 0.9 g/kg overcast threshold. The
+   field's state is therefore overcast, and the renderer shows fair cumulus
+   at its 30 % cap. A stratocumulus or overcast deck is Stage 4 work. The
+   field's moist surface air gives a raw LCL of about 270 m. It is clamped
+   to 500 m, so the logged base is 523 m.
+3. *Three levels* — partly met. Low cumulus and the Stage 1 high layer are
+   visible together. Mid-level cloud does not exist yet (Stage 4).
+
+**Remaining issues and next-stage candidates.**
+
+- *Cloud shadows on the ground.* Not implemented, and a next-stage
+  candidate. The population and light table make a ground shadow map
+  straightforward, and it is needed for realism under fair cumulus.
+- The 2.5 ms budget is exceeded at 4 of 20 capture poses (sea horizon and
+  2 km, up to 2.83 ms). The next step is cheaper traversal, for example a
+  coarse occupancy level over the bins or one test per instance per ray.
+- The CPU regeneration (3.7 ms) runs on the main thread. It should move to
+  an async task.
+- The weather input is uncalibrated. The field's surface air is too moist
+  (LCL clamped from about 270 m to 500 m), and seed 19 is in the overcast
+  state. The fair-weather thresholds `FAIR_LIQUID` (0.02–0.45 g/kg),
+  `FAIR_MAX_COVER` (0.30) and `FAIR_MIN_LCL` / `FAIR_MAX_LCL` (500 / 2200 m)
+  need checking against the field once Stage 3 drives it diurnally.
+- No cloud-to-cloud shadowing. The light table covers each shape on its own.
+- Near clouds are blurry at 25 m voxels. Overhead views need a detail
+  octave or higher-resolution shapes for the largest clouds.
+- Lattices are per cube face, so clouds may pop at face boundaries. This was
+  not observed at Palm Coast.
+- Without `IGOR_SKY_HIGH_LAYER`, the old volumetric ice deck still renders.
+  It is shadowed by the liquid layer that the cumulus field replaced.
+
 ### Stage 3 — Diurnal cycle, land and sea
 
 - Coverage and cloud depth follow local solar time and surface type, driven by

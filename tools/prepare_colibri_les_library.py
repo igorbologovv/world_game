@@ -132,14 +132,14 @@ def pack(shapes):
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--indices", default="900,1300,1700,2100",
+    parser.add_argument("--indices", default="480,560,640,720",
                         help="Comma-separated ten-second snapshot indices")
     parser.add_argument("--cache", type=Path, default=Path("target/colibri-les/library-raw"))
     parser.add_argument("--output", type=Path, default=Path("assets/clouds/les_cumulus_library.bin"))
     parser.add_argument("--per-octave", type=int, default=48,
                         help="Maximum shapes kept per diameter octave (largest first)")
     parser.add_argument("--radius-um", type=float, default=10.0)
-    parser.add_argument("--budget-mib", type=int, default=160)
+    parser.add_argument("--budget-mib", type=int, default=200)
     parser.add_argument("--max-bytes", type=int, default=8 * MIB)
     args = parser.parse_args()
     indices = [int(v) for v in args.indices.split(",")]
