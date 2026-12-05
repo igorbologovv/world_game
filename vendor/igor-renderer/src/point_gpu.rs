@@ -138,6 +138,8 @@ fn mixed_forest_shaders_validate_with_packed_gpu_layouts() {
     }
 }
 struct ShadowCache{eye:DVec3,rotation:DQuat,centers:[Vec3;2],sun:Vec3,scene:u64,time:f32,age:u32}
+/// Far (384 m) cascade kept from an earlier frame by IGOR_FOREST_SHADOW_FAR_EVERY.
+struct FarShadow{eye:DVec3,rotation:DQuat,center:Vec3,sun:Vec3,age:u32}
 struct Targets{width:u32,height:u32,radius:u32,job_capacity:u64,uniform_capacity:u64,mark_capacity:u64,pixels:wgpu::Buffer,jobs:wgpu::Buffer,uniform:wgpu::Buffer,binds:Vec<wgpu::BindGroup>,fused_keys:Option<wgpu::Buffer>,fused_binds:Vec<wgpu::BindGroup>,resolve_bind:Option<wgpu::BindGroup>,present:wgpu::BindGroup}
 // Match the lookup in point_forest.wgsl. The fixed prefix holds one palette
 // per model; a frame table maps owner IDs to palette offsets and color types.
@@ -164,6 +166,7 @@ pub struct PointRenderer{
  dirs:Vec<Vec3>,index_mode:u32,adaptive:bool,work:PointWork,
  receiver:crate::shadow_receiver::Receiver,
  shadow_cache:Option<ShadowCache>,
+ far_shadow:Option<FarShadow>,
  fused:bool,
  packed_jobs:bool,
  stable_normals:bool,
@@ -399,7 +402,7 @@ impl PointRenderer{
   let composite_shader=d.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("Igor point depth composite"),source:wgpu::ShaderSource::Wgsl(COMPOSITE.into())});
   let stride=(size_of::<Params>() as u64).div_ceil(u64::from(limits.min_uniform_buffer_offset_alignment).max(1))*u64::from(limits.min_uniform_buffer_offset_alignment).max(1);
   let radius=env("IGOR_SPLAT_RADIUS",2u32).min(12);
-  Ok(Self{pages,templates,palettes,sun_depth,materials,atlas,atlas_sampler,alpha_masks,procedural,submitted:[0;128],dirs,index_mode,adaptive:false,work:PointWork::default(),receiver:crate::shadow_receiver::Receiver::new(d),shadow_cache:None,fused,packed_jobs,stable_normals,mixed,resolve_palette,layout,composite_layout,composite_pl,composite_shader,pipelines:HashMap::new(),compute,targets:None,stride,static_bytes,budget,radius})
+  Ok(Self{pages,templates,palettes,sun_depth,materials,atlas,atlas_sampler,alpha_masks,procedural,submitted:[0;128],dirs,index_mode,adaptive:false,work:PointWork::default(),receiver:crate::shadow_receiver::Receiver::new(d),shadow_cache:None,far_shadow:None,fused,packed_jobs,stable_normals,mixed,resolve_palette,layout,composite_layout,composite_pl,composite_shader,pipelines:HashMap::new(),compute,targets:None,stride,static_bytes,budget,radius})
  }
  fn ensure_targets(&mut self,d:&wgpu::Device,w:u32,h:u32,jobs:u64,uniforms:u64,mark_bytes:u64)->Result<(),Error>{
   let r=self.radius;
@@ -832,6 +835,27 @@ impl PointRenderer{
     Some(ShadowCache{eye,rotation:ref_from_world,centers,sun,scene,time,age:0})
    }else{None};
   }
+  // Staggered far cascade: redraw the 384 m map only every N frames and keep
+  // it fixed in the world in between. The near map is redrawn every frame
+  // with the same sun so both cascades stay consistent. The far half of the
+  // buffer is then neither cleared nor painted. Disabled together with the
+  // whole-map cache above, which already owns both halves.
+  let far_every=env("IGOR_FOREST_SHADOW_FAR_EVERY",1u32).clamp(1,8);
+  let far_shift=env("IGOR_FOREST_SHADOW_FAR_SHIFT",16.0f32).clamp(0.0,96.0);
+  let mut far_reused=false;
+  if far_every>1&&cache_frames==0&&shadow_on&&work.shadow_kept>0{
+   if let Some(old)=self.far_shadow.as_mut(){
+    let delta=(ref_from_world*(old.eye-eye)).as_vec3();
+    let rebased=old.center+delta;
+    // A reference-frame change, more than ~0.5 degrees of sun motion, or a
+    // large shift of the wanted region forces a redraw before N frames.
+    if old.rotation==ref_from_world&&old.age+1<far_every&&old.sun.dot(sun)>0.99996
+     &&rebased.distance(centers[1])<=far_shift{
+      map_centers[1]=rebased;map_sun=old.sun;old.age+=1;far_reused=true;
+    }
+   }
+   if !far_reused{self.far_shadow=Some(FarShadow{eye,rotation:ref_from_world,center:centers[1],sun,age:0});}
+  }else{self.far_shadow=None;}
   let p=Params{
    eye_near:eye_in_chunk.extend(near_plane).to_array(),
    forward:cam.forward.extend(0.0).to_array(),right:cam.right.extend(focal_x).to_array(),up:cam.up.extend(1.0).to_array(),
@@ -893,9 +917,21 @@ impl PointRenderer{
    encoder.clear_buffer(&target.pixels,pixel_bytes(w,h,self.radius)+normal_bytes,Some(mark_bytes));
   }
   if shadow_on&&!reused{
-   stage(encoder,"igor_shadow_clear",&[(10,0,0,SHADOW_RES.div_ceil(8),SHADOW_RES.div_ceil(8))]);
-   let commands:Vec<_>=shadow_batches.iter().enumerate().map(|(i,b)|(11,b.page,batches.len()+i+1,b.width,b.len)).collect();
-   stage(encoder,"igor_shadows",&commands);
+   // Rows [0, RES) clear the near cascade and [RES, 2 RES) the far one.
+   let clear_rows=if far_reused{SHADOW_RES}else{2*SHADOW_RES};
+   stage(encoder,"igor_shadow_clear",&[(10,0,0,SHADOW_RES.div_ceil(8),clear_rows.div_ceil(8))]);
+   let commands:Vec<_>=shadow_batches.iter().enumerate()
+    .filter(|(_,b)|!(far_reused&&b.band==1))
+    .map(|(i,b)|(11,b.page,batches.len()+i+1,b.width,b.len)).collect();
+   if env("IGOR_FOREST_SHADOW_SPLIT",0u32)!=0{
+    // Profiling only: time the 96 m and 384 m cascades separately. Casters
+    // write disjoint halves of the buffer with order-independent atomicMin.
+    let cascade=|c:&(usize,usize,usize,u32,u32)|shadow_batches[c.2-batches.len()-1].band;
+    for (k,name) in [(0u32,"igor_shadows_near"),(1,"igor_shadows_far")]{
+     let part:Vec<_>=commands.iter().copied().filter(|c|cascade(c)==k).collect();
+     if !part.is_empty(){stage(encoder,name,&part);}
+    }
+   }else{stage(encoder,"igor_shadows",&commands);}
   }
   let pw=w+2*self.radius;let ph=h+2*self.radius;
   stage(encoder,"igor_clear",&[(0,0,0,pw.div_ceil(8),ph.div_ceil(8))]);

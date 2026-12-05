@@ -360,9 +360,10 @@ fn sun_projection(world:vec3<f32>,cascade:u32)->vec3<f32>{
 }
 @compute @workgroup_size(8,8)
 fn shadow_clear(@builtin(global_invocation_id) id:vec3<u32>){
- if any(id.xy>=vec2<u32>(SHADOW_RES)){return;}
- let i=id.x+id.y*SHADOW_RES;
- atomicStore(&sun_depth[i],EMPTY);atomicStore(&sun_depth[i+SHADOW_AREA],EMPTY);
+ // y in [0, RES) is the near cascade, [RES, 2 RES) the far one. A near-only
+ // dispatch keeps a far map retained from an earlier frame.
+ if id.x>=SHADOW_RES||id.y>=2u*SHADOW_RES{return;}
+ atomicStore(&sun_depth[id.x+id.y*SHADOW_RES],EMPTY);
 }
 var<workgroup> shadow_r:vec3<f32>;
 var<workgroup> shadow_u:vec3<f32>;
