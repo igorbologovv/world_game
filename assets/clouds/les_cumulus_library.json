@@ -1,0 +1,61 @@
+{
+  "title": "Colibri LES cumulus shape library",
+  "source": "Fabian Jakub and Philipp Gregor (2022), UCLA-LES shallow cumulus dataset with 3D cloud output data, LMU Munich, Faculty of Physics",
+  "doi": "10.57970/5d0k9-q2n86",
+  "license": "CC BY 4.0",
+  "license_url": "https://creativecommons.org/licenses/by/4.0/",
+  "archive": "https://opendata.physik.lmu.de/dE1Eu0csvrgMT7s/shallow_convection_25m_10s_3d.nc",
+  "changes": "Six-connected liquid-water components of the listed snapshots, reassembled across the periodic domain, converted to visible extinction (3 Qext LWC / 4 rho_w r_e, Qext = 2, r_e = 10 um, LWC = dn0 l), conservatively remapped to uniform 25 m layers and quantized to 8 bits per shape.",
+  "snapshots": [
+    {
+      "index": 480,
+      "seconds": 4800.0,
+      "cloud_cover": 0.111328125,
+      "components": 47
+    },
+    {
+      "index": 560,
+      "seconds": 5600.0,
+      "cloud_cover": 0.1305389404296875,
+      "components": 59
+    },
+    {
+      "index": 640,
+      "seconds": 6400.0,
+      "cloud_cover": 0.2150421142578125,
+      "components": 45
+    },
+    {
+      "index": 720,
+      "seconds": 7200.0,
+      "cloud_cover": 0.2466278076171875,
+      "components": 56
+    }
+  ],
+  "reference_base_m": 878.2268676757812,
+  "components_per_octave_m": {
+    "50-100": 30,
+    "100-200": 50,
+    "200-400": 51,
+    "400-800": 59,
+    "800-1600": 17,
+    "1600-6400": 0
+  },
+  "shapes_per_octave_m": {
+    "50-100": 30,
+    "100-200": 48,
+    "200-400": 48,
+    "400-800": 48,
+    "800-1600": 17,
+    "1600-6400": 0
+  },
+  "shape_count": 191,
+  "atlas_xyz": [
+    256,
+    256,
+    46
+  ],
+  "file_bytes": 3023860,
+  "tool": "tools/prepare_colibri_les_library.py",
+  "command": "--indices 480,560,640,720 --budget-mib 200"
+}
