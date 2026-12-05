@@ -178,3 +178,45 @@ integrations rather than point samples. CPU tests cover full and partial chords,
 tangency, misses, interval splitting and dense midpoint comparison. GPU
 compilation, validation, captures and timings of the new modes must be
 verified on the target device before drawing performance conclusions.
+
+## Experimental directional light prefix cache (SuperSorted prototype)
+
+```sh
+IGOR_CLOUD_TYPE=parametric IGOR_CLOUD_LIGHT_CACHE=1 ./run.sh --spawn palm-coast
+```
+
+This opt-in V2 path retains the complete authored field, including wind shear,
+threshold, condensation ramp and the shared turbulence tile. It does not use
+the simplified additive analytic modes (nonzero IGOR_CLOUD_PARAM_ANALYTIC
+disables this cache).
+
+Three light-aligned orthogonal lattices enclose the tangent box: sun, local
+up, and normalized sun + 0.75 * local up. One GPU invocation owns one column
+and computes a reverse trapezoidal prefix sum over its nodes. Each node stores
+the accumulated optical thickness to the light-facing boundary. The original
+V2 lighting code reads the three prefix volumes with hardware trilinear
+interpolation instead of launching three numerical light-ray marches.
+The existing camera marcher and transmission cutoff remain unchanged.
+The optical-depth cache is a sampled approximation, not the exact polynomial
+integral of the previous experiment. The analytic kernel code is retained.
+
+- IGOR_CLOUD_LIGHT_CACHE_SIDE=64 (32–128): nodes per side, 3 * side^3 * 8
+  bytes in one RGBA16Float 3D texture. 64 = 6 MiB, 96 = 20.25 MiB,
+  128 = 48 MiB. Only R is used; RGBA16Float is a portable storage texture.
+- IGOR_CLOUD_LIGHT_CACHE_ANGLE=1 (0.25–10 degrees): rebuild when the local
+  sun moves by this angle, or on first use / box-size change.
+- Camera movement does not invalidate this cache. This isolated authored
+  cloud has immutable density; a future evolving population needs explicit
+  morphology revisions in the cache key.
+- Sky and broadened paths use the tangent up direction rather than per-point
+  spherical up. The angular threshold and lattice spacing introduce additional
+  error. A small lattice can miss fine shadow details.
+- Cache build is one compute dispatch recorded before the cloud draw; it may
+  cause a frame spike on rebuild. GPU diagnostics label it
+  `cloud_light_prefix_build`; compare with `cloud_ray_march`. Diagnostic light
+  taps now count three cached reads. V1, Reference and ordinary V2 remain
+  available for comparison.
+
+Validation requires target-device WESL compilation, Vulkan runs and matched
+captures at several grid sizes. No measured speedup or visual equivalence
+is claimed yet. The unit test covers oriented lattice containment.

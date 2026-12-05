@@ -1,6 +1,7 @@
 //! Reduced-resolution cloud march, temporal resolve, and HDR composition.
 
 mod dna;
+mod light_cache;
 mod morphology;
 mod quality;
 
@@ -331,6 +332,7 @@ struct CloudPipelines {
     march_ids: [CachedRenderPipelineId; 2],
     source: CloudSource,
     atmospheric: Option<FieldPipelines>,
+    light_prefix: Option<light_cache::Pipelines>,
     hz: f64,
     temporal_id: CachedRenderPipelineId,
     upscale_ids: [CachedRenderPipelineId; 2],
@@ -374,6 +376,8 @@ fn init_pipelines(
     let image = || texture_2d(TextureSampleType::Float { filterable: false });
     let source = CloudSource::selected();
     let quality = Quality::from_env(source);
+    let use_light_prefix = source == CloudSource::Parametric
+        && quality.integration == Integration::V2 && light_cache::enabled();
     let (path, label) = match source {
         CloudSource::Atmosphere => (
             "shaders/volumetric_clouds.wesl",
@@ -465,6 +469,9 @@ fn init_pipelines(
         }
         CloudSource::Procedural => {}
     }
+    if use_light_prefix {
+        light_cache::Pipelines::append_render_bindings(&mut density_bindings, stages);
+    }
     let march = layout("cloud density and atmosphere", &density_bindings);
     let temporal = layout(
         "cloud temporal inputs",
@@ -502,6 +509,8 @@ fn init_pipelines(
                     .then(|| "CLOUD_ISOLATED_SCATTER".into()),
                     (entry == "march_clouds" && source == CloudSource::Parametric)
                         .then(|| "CLOUD_PARAMETRIC".into()),
+                    (entry == "march_clouds" && use_light_prefix)
+                        .then(|| "CLOUD_LIGHT_CACHE".into()),
                     (entry == "march_clouds" && source.uses_atmosphere())
                         .then(|| "COLIBRI_ATMOSPHERE".into()),
                     (entry == "march_clouds" && source == CloudSource::Cumulus)
@@ -571,6 +580,7 @@ fn init_pipelines(
         atmospheric: source
             .uses_atmosphere()
             .then(|| FieldPipelines::new(&assets, &cache, &device)),
+        light_prefix: use_light_prefix.then(|| light_cache::Pipelines::new(&assets, &cache)),
         hz: atmosphere::render_hz(),
         temporal_id,
         upscale_ids,
@@ -602,6 +612,7 @@ fn render_clouds(
     mut field_cache: Local<Option<dna::field::FieldCache>>,
     mut atmospheric_cache: Local<Option<FieldCache>>,
     mut parametric_buffer: Local<Option<StorageBuffer<Arc<parametric::Layout>>>>,
+    mut light_prefix: Local<Option<light_cache::Cache>>,
     snapshot: Option<Res<Snapshot>>,
     mut ctx: RenderContext,
     gpu: Res<RenderDevice>,
@@ -732,6 +743,16 @@ fn render_clouds(
                     binding: 6,
                     resource: buffer.binding().unwrap(),
                 });
+                if let Some(prefix_pipelines) = &pipelines.light_prefix {
+                    let placement = camera.volume.unwrap();
+                    let local_sun = placement.from_camera(camera.eye).transform_vector3(camera.sun);
+                    let prefix = light_prefix.get_or_insert_with(|| light_cache::Cache::new(&gpu, prefix_pipelines));
+                    if !prefix.update(placement.size, local_sun, shape, buffer.binding().unwrap(),
+                        &mut ctx, &gpu, &queue, &cache, prefix_pipelines) {
+                        return;
+                    }
+                    prefix.append_render_entries(&mut entries);
+                }
             }
             make_group(&pipelines.march, &entries)
         } else if let Some(([previous, current, previous_flow, current_flow], _)) =

@@ -8,6 +8,9 @@ import super::volumetric_clouds::{
 @if(CLOUD_REFERENCE_VOLUME)
 import super::cloud_volume::{volume_direction, volume_optical_depth};
 
+@if(CLOUD_LIGHT_CACHE)
+import super::cloud_light_cache_sample::cached_light_depth;
+
 struct LightDepth {
     sun: f32,
     sky: f32,
@@ -164,20 +167,26 @@ fn light_depth(p: vec3<f32>) -> LightDepth {
 
 @if(CLOUD_REFERENCE_VOLUME)
 fn light_depth(p: vec3<f32>, local: vec3<f32>) -> LightDepth {
-    @if(CLOUD_REFERENCE)
-    let spacing = 3.75 / f32(cloud.frame.w >> 16u);
-    @if(!CLOUD_REFERENCE)
-    let spacing = 1.10;
-    let up = normalize(p);
-    let solar = volume_optical_depth(local, volume_direction(cloud.sun.xyz), spacing, false);
-    let sky = volume_optical_depth(local, volume_direction(up), spacing, false);
-    @if(CLOUD_ISOLATED_SCATTER) {
-        let upper_sun = normalize(cloud.sun.xyz + 0.75 * up);
-        let diffuse = volume_optical_depth(local, volume_direction(upper_sun), spacing, true);
-        return LightDepth(solar.x, sky.x, diffuse.x, solar.y + sky.y + diffuse.y);
+    @if(CLOUD_LIGHT_CACHE) {
+        return LightDepth(cached_light_depth(local, 0u), cached_light_depth(local, 1u),
+            cached_light_depth(local, 2u), 3.0);
     }
-    @if(!CLOUD_ISOLATED_SCATTER)
-    return LightDepth(solar.x, sky.x, solar.x, solar.y + sky.y);
+    @if(!CLOUD_LIGHT_CACHE) {
+        @if(CLOUD_REFERENCE)
+        let spacing = 3.75 / f32(cloud.frame.w >> 16u);
+        @if(!CLOUD_REFERENCE)
+        let spacing = 1.10;
+        let up = normalize(p);
+        let solar = volume_optical_depth(local, volume_direction(cloud.sun.xyz), spacing, false);
+        let sky = volume_optical_depth(local, volume_direction(up), spacing, false);
+        @if(CLOUD_ISOLATED_SCATTER) {
+            let upper_sun = normalize(cloud.sun.xyz + 0.75 * up);
+            let diffuse = volume_optical_depth(local, volume_direction(upper_sun), spacing, true);
+            return LightDepth(solar.x, sky.x, diffuse.x, solar.y + sky.y + diffuse.y);
+        }
+        @if(!CLOUD_ISOLATED_SCATTER)
+        return LightDepth(solar.x, sky.x, solar.x, solar.y + sky.y);
+    }
 }
 
 fn scatter_cloud_light(p: vec3<f32>, h: f32, cosine: f32, optical: vec3<f32>) -> CloudLight {
