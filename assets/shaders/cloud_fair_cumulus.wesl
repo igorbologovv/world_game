@@ -101,16 +101,45 @@ fn texel(placed: Placed, shape: FairShape, d: vec3<f32>) -> vec3<f32> {
         + vec3<f32>(0.5 * shape.size.x, 0.5 * shape.size.y, 1.0);
 }
 
-// Lighting of liquid cloud from optical depths toward the sun and zenith,
-// with the orders-of-scattering model of cloud_lighting.wesl for fields.
+// Lighting of liquid cloud from optical depths toward the sun and zenith.
 // Everything except the optical depths is constant along one view ray
 // within the thin cumulus layer, so it is evaluated once per ray.
+//
+// Optically thick water cloud scatters nearly all light it receives
+// (single-scattering albedo ~1, asymmetry g ~0.85). Two-stream diffusion
+// gives the diffuse transmission through optical depth tau as about
+// 1 / (1 + 0.75 (1 - g) tau), so light deep inside a cumulus falls off
+// slowly: shaded sides and bases stay gray, not black. A sunlit face of a
+// thick cloud is close to a white diffuser, radiance ~ E / pi, about three
+// times the isotropic single-scattering phase 1 / (4 pi). The weights
+// below are set so that tops reach the display's white just below clipping
+// and bases sit at about half of the tops, as in photographs.
 struct Illumination {
+    // Direct sun at the cloud level.
     irradiance: vec3<f32>,
+    // Sky light onto the cloud's upper side, per unit irradiance factor.
     skylight: vec3<f32>,
-    // Phase weights of the single, second and higher orders; bounce weight.
-    phase: vec4<f32>,
+    // Sunlight reflected by the ground or sea onto the cloud base.
+    bounce: vec3<f32>,
+    // Single-scattering phase; multiple-scattering phase.
+    phase: vec2<f32>,
 }
+
+// Falloff of diffused light with optical depth. Two-stream theory gives
+// 1 / (1 + 0.75 (1 - g) tau) = 1 / (1 + 0.11 tau) for g = 0.85 in a plane
+// layer. A cumulus also loses diffused light through its sides, so the
+// squared form is used: the slow, non-exponential tail remains, and bases
+// (tau 5–30 from the sunlit top) get 10–40 % of the top's diffuse light.
+const DIFFUSION: f32 = 0.11;
+
+fn diffused(tau: f32) -> f32 {
+    let x = 1.0 / (1.0 + DIFFUSION * tau);
+    return x * x;
+}
+
+// Mean visible albedo below fair cumulus: sand, vegetation and shallow sea
+// (0.06 for deep sea, 0.3–0.4 for dry sand), slightly warm.
+const SURFACE_ALBEDO: vec3<f32> = vec3<f32>(0.17, 0.16, 0.14);
 
 fn illumination(radius: f32, up: vec3<f32>, cosine: f32) -> Illumination {
     let zenith = dot(up, cloud.sun.xyz);
@@ -119,24 +148,43 @@ fn illumination(radius: f32, up: vec3<f32>, cosine: f32) -> Illumination {
     let daylight = smoothstep(horizon - 0.0047, horizon + 0.0047, zenith);
     let sky_daylight = smoothstep(horizon - 0.15, 0.30, zenith);
     let irradiance = cloud.sunlight.rgb * air_transmission(radius, max(zenith, horizon)) * daylight;
-    let skylight = mix(vec3<f32>(0.0020, 0.0032, 0.0060), vec3<f32>(0.043, 0.051, 0.061), sky_daylight);
-    return Illumination(irradiance, cloud.sunlight.rgb * skylight, vec4<f32>(
-        0.58 * hg(cosine, 0.75) + 0.27 * hg(cosine, 0.88) + 0.15 * hg(cosine, -0.32),
-        0.84 * hg(cosine, 0.47), 0.69 * hg(cosine, 0.19),
-        0.007 * smoothstep(0.0, 0.55, zenith)));
+    // Diffuse sky irradiance on the cloud's upper hemisphere, as radiance of
+    // a white diffuser (/ pi); clear sky gives roughly 10–20 % of the direct
+    // beam by day, bluish but less so than the zenith sky colour. Clouds see
+    // only part of that hemisphere unobstructed, so it is scaled down.
+    let skylight = mix(vec3<f32>(0.0012, 0.0017, 0.0027), vec3<f32>(0.033, 0.037, 0.043), sky_daylight);
+    // Ground irradiance, reflected diffusely upward (/ pi) onto the base,
+    // which sends about half of it back down toward a ground observer.
+    let ground_sun = cloud.sunlight.rgb * air_transmission(ground + 1.0, max(zenith, 0.0))
+        * max(zenith, 0.0) * daylight;
+    let bounce = 0.5 * SURFACE_ALBEDO * (ground_sun + 3.14159 * cloud.sunlight.rgb * skylight) / 3.14159;
+    return Illumination(
+        irradiance,
+        cloud.sunlight.rgb * skylight,
+        bounce,
+        vec2<f32>(
+            // Silver lining: strongly forward single scattering.
+            0.6 * hg(cosine, 0.8) + 0.4 * hg(cosine, -0.2),
+            // Multiply scattered light: a white diffuser (1 / pi) with a mild
+            // forward bias for light diffusing through toward the viewer.
+            0.24 + 0.4 * hg(cosine, 0.5),
+        ),
+    );
 }
 
+// Radiance scattered toward the viewer at a point with optical depth
+// `sun_depth` toward the sun and `sky_depth` toward the zenith, at relative
+// height `h` within the cloud (0 at the base).
 fn shade_cumulus(light: Illumination, sun_depth: f32, sky_depth: f32, h: f32) -> vec3<f32> {
     let beam = exp(-sun_depth);
-    let second = exp(-0.56 * sun_depth);
-    let higher = exp(-0.28 * sun_depth);
-    let sky_visibility = exp(-0.43 * sky_depth);
-    let escape = mix(0.63, 1.0, sky_visibility);
-    let orders = light.phase.x * beam
-        + escape * (light.phase.y * (second - beam) + light.phase.z * (higher - second));
-    let fill = light.skylight * mix(0.22, 1.0, sky_visibility)
-        + cloud.sunlight.rgb * (light.phase.w * (1.0 - h) * exp(-0.28 * sky_depth));
-    return light.irradiance * orders + fill;
+    let diffuse = diffused(sun_depth);
+    let sun = light.phase.x * beam + light.phase.y * diffuse;
+    let sky = diffused(sky_depth);
+    // Light from below enters through the base and diffuses upward; the
+    // optical depth from the base is not stored, so the relative height
+    // stands in for it.
+    let below = 1.0 / (1.0 + 2.5 * h);
+    return light.irradiance * sun + light.skylight * sky + light.bounce * below;
 }
 
 fn box_hit(eye: vec3<f32>, direction: vec3<f32>, index: u32) -> vec2<f32> {

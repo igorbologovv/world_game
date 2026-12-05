@@ -28,6 +28,13 @@ const LIGHT_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 const REFRESH_COS: f32 = 0.999_975;
 /// Above this rotation (about 3°) the whole atlas is rebuilt in one frame.
 const JUMP_COS: f32 = 0.9986;
+/// Calibration of the LES liquid to observed fair-weather cumulus. The
+/// library's early snapshots carry little liquid: the median vertical optical
+/// depth of its 400–1600 m clouds is 1.5–2.5 (90th percentile 7–10), where
+/// observed fair-weather cumulus of that size have 10–30. Such thin clouds
+/// render translucent and gray with soft outlines. One factor scales the
+/// march, the light table and the horizon band alike.
+const EXTINCTION_SCALE: f32 = 4.0;
 /// Atlas layers rebuilt per frame during a gradual rebuild.
 const LAYERS_PER_FRAME: u32 = 8;
 
@@ -219,7 +226,7 @@ impl Resources {
             .shapes
             .iter()
             .map(|s| GpuShape {
-                origin: s.origin.as_vec3().extend(s.peak),
+                origin: s.origin.as_vec3().extend(s.peak * EXTINCTION_SCALE),
                 size: s.size.as_vec3().extend(s.depth),
             })
             .collect();
@@ -248,7 +255,7 @@ impl Resources {
             revision: None,
             built: None,
             building: None,
-            extinction: library.mean_extinction(),
+            extinction: library.mean_extinction() * EXTINCTION_SCALE,
         }
     }
 
