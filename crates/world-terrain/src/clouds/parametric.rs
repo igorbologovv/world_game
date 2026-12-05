@@ -25,6 +25,7 @@ struct Parameters {
     erosion: f32,
     stage: f32,
     micro: bool,
+    analytic: u32,
 }
 
 impl Parameters {
@@ -49,6 +50,13 @@ impl Parameters {
         p.erosion = scalar("EROSION", p.erosion, 0.0, 2.0);
         p.stage = scalar("STAGE", p.stage, 0.0, 1.0);
         p.micro = setting("IGOR_CLOUD_PARAM_MICRO", u32::from(p.micro)) != 0;
+        // 1: exact additive light integrals; 2: same additive field with
+        // ordinary light quadrature. Zero leaves the authored field intact.
+        p.analytic = setting("IGOR_CLOUD_PARAM_ANALYTIC", 0u32).min(2);
+        if p.analytic != 0 {
+            p.shear = 0.0;
+            p.micro = false;
+        }
         info!("Colibri parametric {style}: {p:?}");
         p
     }
@@ -74,6 +82,7 @@ impl Parameters {
             erosion,
             stage,
             micro: true,
+            analytic: 0,
         }
     }
 }
@@ -382,7 +391,7 @@ fn compile(p: Parameters, billows: &[Billow], shear: Vec2, noise: Vec3) -> Layou
         dimensions: Vec4::new(p.width, p.height, BASE_MARGIN, p.extinction),
         weather: Vec4::new(shear.x, shear.y, p.erosion, smooth(0.69, 1.0, p.stage)),
         noise: noise.extend(if p.micro { 1.0 } else { 0.0 }),
-        grid_min: low.extend(0.0),
+        grid_min: low.extend(p.analytic as f32),
         grid_scale: grid_scale.extend(0.0),
         cells,
         records,
@@ -411,6 +420,64 @@ mod tests {
         );
         p.seed += 1;
         assert_ne!(skeleton(p).0, fading);
+    }
+
+    // CPU mirror of the shader's exact clipped quartic integral. This is
+    // deliberately independent of the existing point-sampling function.
+    fn kernel_integral(e: Vec3, v: Vec3, distance: f32, weight: f32) -> f32 {
+        let speed2 = v.length_squared();
+        if speed2 <= 0.0 {
+            return weight * (1.0 - e.length_squared()).max(0.0).powi(2) * distance;
+        }
+        let center_t = -e.dot(v) / speed2;
+        let h = 1.0 - (e + v * center_t).length_squared();
+        if h <= 0.0 {
+            return 0.0;
+        }
+        let half = (h / speed2).sqrt();
+        let lo = 0.0_f32.max(center_t - half);
+        let hi = distance.min(center_t + half);
+        if hi <= lo {
+            return 0.0;
+        }
+        let u = (((lo - center_t) + (hi - center_t)) / (2.0 * half)).clamp(-1.0, 1.0);
+        let d2 = ((hi - lo) / (2.0 * half)).powi(2);
+        let k = 1.0 - u * u - d2 / 3.0;
+        weight * h * h * (hi - lo)
+            * (k * k + (4.0 / 3.0) * u * u * d2 + (4.0 / 45.0) * d2 * d2)
+    }
+
+    #[test]
+    fn exact_kernel_chords_and_clipping() {
+        let integral = kernel_integral(-Vec3::X, Vec3::X, 2.0, 1.0);
+        assert!((integral - 16.0 / 15.0).abs() < 1e-6);
+        assert!((kernel_integral(Vec3::ZERO, Vec3::X, 1.0, 1.0) - 8.0 / 15.0).abs() < 1e-6);
+        assert_eq!(kernel_integral(Vec3::Y, Vec3::X, 2.0, 1.0), 0.0);
+        assert_eq!(kernel_integral(Vec3::X * 2.0, Vec3::X, 2.0, 1.0), 0.0);
+        assert_eq!(kernel_integral(Vec3::ZERO, Vec3::ZERO, 3.0, 2.0), 6.0);
+        let first = kernel_integral(-Vec3::X, Vec3::X, 0.7, 1.0);
+        let second = kernel_integral(-Vec3::X + Vec3::X * 0.7, Vec3::X, 1.3, 1.0);
+        assert!((first + second - integral).abs() < 1e-6);
+    }
+
+    #[test]
+    fn exact_kernel_matches_dense_midpoint_quadrature() {
+        let mut random = Random(231);
+        let steps = 8192;
+        for _ in 0..256 {
+            let e = Vec3::new(random.range(-1.5, 1.5), random.range(-1.5, 1.5), random.range(-1.5, 1.5));
+            let v = Vec3::new(random.range(-0.2, 0.2), random.range(-0.2, 0.2), random.range(-0.2, 0.2));
+            let distance = random.range(0.1, 12.0);
+            let weight = random.range(0.1, 2.0);
+            let dt = distance / steps as f32;
+            let numerical: f64 = (0..steps).map(|i| {
+                let q = e + v * ((i as f32 + 0.5) * dt);
+                f64::from(weight * (1.0 - q.length_squared()).max(0.0).powi(2) * dt)
+            }).sum();
+            let exact = f64::from(kernel_integral(e, v, distance, weight));
+            assert!((exact - numerical).abs() < 2e-5 * numerical.max(1.0),
+                "e={e:?} v={v:?} distance={distance} exact={exact} numerical={numerical}");
+        }
     }
 
     #[test]

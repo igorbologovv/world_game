@@ -139,3 +139,42 @@ capture meso IGOR_CLOUD_TYPE=parametric IGOR_CLOUD_PARAM_MICRO=0 CLOUD_CASE=side
 ```
 
 The standard `run.sh --spawn palm-coast` launch loaded and rendered the seed 42 field on Vulkan. Workspace all-target compilation and release regression tests passed, including the deterministic hierarchy and the indexed versus unindexed density tests. Vulkan captures also passed for parametric V1 and Reference, Disney quarter and half, LES, Atmospheric Field cumulus, and the legacy procedural density. The Khronos validation run completed and repeated the existing `VUID-StandaloneSpirv-None-10684` SPIR-V layout warning recorded in the Disney benchmark.
+
+## Experimental analytic polynomial light transport
+
+`IGOR_CLOUD_PARAM_ANALYTIC=0` (default) retains the original density, nonlinear shear, microstructure and sampled lighting without changes.
+
+Two deliberately simplified comparison modes use the same additive field
+`sigma = extinction * (1 - 0.50 * decay) * sum(k_i)` above the condensation
+plane. They force zero shear and disable microstructure, omit the nonlinear
+threshold and smooth base ramp, and therefore are **not** visually equivalent
+to the authored cloud:
+
+```sh
+# Exact integration of individual kernels on solar/sky light paths
+IGOR_CLOUD_TYPE=parametric IGOR_CLOUD_PARAM_ANALYTIC=1 ./run.sh --spawn palm-coast
+# Same additive density, original numerical light quadrature
+IGOR_CLOUD_TYPE=parametric IGOR_CLOUD_PARAM_ANALYTIC=2 ./run.sh --spawn palm-coast
+```
+
+The camera-ray marcher is unchanged in both modes. The analytic light path
+uses a conservative grid DDA, restricting each kernel integral to its current
+cell so overlapping index entries do not count twice. In transformed unit
+ellipsoid coordinates a ray is e+v*t, with t in meters. Let t_c be its closest
+approach, h=1-|e+v*t_c|², and H=sqrt(h/dot(v,v)). Within the chord the kernel is
+w*h²*(1-u²)², u=(t-t_c)/H. Its antiderivative in u is
+u - 2*u³/3 + u⁵/5. For numerical stability the shader evaluates the equivalent
+centered expression over the clipped interval with midpoint u and half-width
+d:
+
+```text
+I = w*h²*length * [(1-u²-d²/3)² + 4*u²*d²/3 + 4*d⁴/45]
+```
+
+The light depth is exact for this additive model up to floating-point rounding;
+the renderer still approximates in-scattering and the camera integral.
+In analytic mode the light diagnostic's tap count counts candidate kernel
+integrations rather than point samples. CPU tests cover full and partial chords,
+tangency, misses, interval splitting and dense midpoint comparison. GPU
+compilation, validation, captures and timings of the new modes must be
+verified on the target device before drawing performance conclusions.

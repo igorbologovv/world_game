@@ -2,7 +2,7 @@
 import super::cloud_view::cloud;
 
 @if(CLOUD_PARAMETRIC)
-import super::cloud_parametric::{parametric_sample, parametric_step};
+import super::cloud_parametric::{parametric_sample, parametric_step, parametric_analytic_enabled, parametric_integral};
 
 @if(!CLOUD_PARAMETRIC)
 @group(1) @binding(0) var volume_extinction: texture_3d<f32>;
@@ -65,6 +65,11 @@ fn volume_optical_depth(p: vec3<f32>, direction: vec3<f32>, spacing: f32, diffus
     let extent = span.y - span.x;
     if extent <= 0.0 {
         return vec2<f32>(0.0);
+    }
+    @if(CLOUD_PARAMETRIC) {
+        if parametric_analytic_enabled() {
+            return parametric_integral(p, direction, span);
+        }
     }
     let native_count = u32(ceil(extent / (spacing * volume_voxel_step(direction))));
     @if(CLOUD_ISOLATED_SCATTER && CLOUD_REFERENCE)
