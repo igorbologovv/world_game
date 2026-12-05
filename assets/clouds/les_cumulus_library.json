@@ -5,7 +5,7 @@
   "license": "CC BY 4.0",
   "license_url": "https://creativecommons.org/licenses/by/4.0/",
   "archive": "https://opendata.physik.lmu.de/dE1Eu0csvrgMT7s/shallow_convection_25m_10s_3d.nc",
-  "changes": "Six-connected liquid-water components of the listed snapshots, reassembled across the periodic domain, converted to visible extinction (3 Qext LWC / 4 rho_w r_e, Qext = 2, r_e = 10 um, LWC = dn0 l), conservatively remapped to uniform 25 m layers and quantized to 8 bits per shape.",
+  "changes": "Six-connected liquid-water components of the listed snapshots, reassembled across the periodic domain, converted to visible extinction (3 Qext LWC / 4 rho_w r_e, Qext = 2, r_e = 10 um, LWC = dn0 l), conservatively remapped to uniform 25 m layers, raised into domed, turreted tops (each column moved 0.75 of the way to a cap over the footprint's distance-to-edge, up to 1.25 x the highest column, lobes +-0.3; liquid profiles resampled to the new column height) and quantized to 8 bits per shape.",
   "snapshots": [
     {
       "index": 480,
@@ -53,9 +53,9 @@
   "atlas_xyz": [
     256,
     256,
-    46
+    57
   ],
-  "file_bytes": 3023620,
+  "file_bytes": 3744516,
   "tool": "tools/prepare_colibri_les_library.py",
   "command": ""
 }

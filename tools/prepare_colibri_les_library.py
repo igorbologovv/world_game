@@ -108,6 +108,55 @@ def extract(liquid, cells, z_edges, density, radius_um):
     return resampled, float(src[0])
 
 
+# Rounded tops: how far each column's top moves toward the dome profile, and
+# how much taller than the shape's highest column the dome may rise.
+DOME_BLEND = 0.75
+DOME_GROWTH = 1.25
+# Turret lobes: horizontal scale (voxels) and relative height variation.
+LOBE_SCALE = 2.0
+LOBE_AMPLITUDE = 0.3
+
+
+def round_top(texels, rng):
+    """Raise each cloud into a domed, turreted top.
+
+    The early LES snapshots hold shallow clouds whose tops are flat and
+    densest just below a sharp upper edge (adiabatic liquid). Each column is
+    moved toward a dome over the cloud's own footprint: the top height grows
+    with the column's distance from the footprint edge, as a circular cap
+    sqrt(2 d - d^2) of the normalised distance, modulated by smooth lobes so
+    that lobed footprints form several turrets. A column's liquid profile is
+    resampled from its lowest liquid to its new top, keeping the dense, sharp
+    upper edge. Bases are unchanged.
+    """
+    ny, nx, nz = texels.shape
+    present = texels > 0
+    foot = present.any(axis=2)
+    if foot.sum() < 4:
+        return texels
+    distance = ndimage.gaussian_filter(ndimage.distance_transform_edt(np.pad(foot, 1))[1:-1, 1:-1], 0.8)
+    distance = np.where(foot, distance, 0.0)
+    normal = np.clip(distance / max(distance.max(), 1e-6), 0.0, 1.0)
+    lobes = ndimage.gaussian_filter(rng.standard_normal((ny, nx)), LOBE_SCALE)
+    lobes /= max(np.abs(lobes).max(), 1e-6)
+    tops = np.where(present.any(axis=2), nz - np.argmax(present[:, :, ::-1], axis=2), 0)
+    lows = np.argmax(present, axis=2)
+    dome = tops.max() * DOME_GROWTH * np.sqrt(2.0 * normal - normal**2)
+    dome *= 1.0 + LOBE_AMPLITUDE * lobes
+    target = DOME_BLEND * dome + (1.0 - DOME_BLEND) * tops
+    height = int(math.ceil(max(target.max(), tops.max())))
+    out = np.zeros((ny, nx, height), texels.dtype)
+    for y, x in zip(*np.nonzero(foot)):
+        low, top = int(lows[y, x]), int(tops[y, x])
+        new_top = max(low + 1.0, float(target[y, x]))
+        cells = int(math.ceil(new_top - low))
+        # Centre of each new layer, mapped back into the original column.
+        centre = low + (np.arange(cells) + 0.5) * (top - low) / (new_top - low)
+        out[y, x, low:low + cells] = np.interp(centre, np.arange(nz) + 0.5, texels[y, x, :],
+                                               left=0.0, right=0.0)
+    return out
+
+
 def pack(shapes):
     """Pack padded boxes into z-bands of 256 x 256 shelves."""
     order = sorted(range(len(shapes)), key=lambda i: -shapes[i]["texels"].shape[2])
@@ -195,6 +244,7 @@ def main():
     reference = float(np.median([c["reference"] for c in candidates]))
 
     for shape in shapes:
+        shape["texels"] = round_top(shape["texels"], rng)
         peak = float(shape["texels"].max())
         padded = np.pad(shape["texels"], 1)
         shape["peak"] = peak
@@ -233,7 +283,11 @@ def main():
                     "across the periodic domain, converted to visible extinction "
                     "(3 Qext LWC / 4 rho_w r_e, Qext = 2, r_e = "
                     f"{args.radius_um:g} um, LWC = dn0 l), conservatively remapped to "
-                    "uniform 25 m layers and quantized to 8 bits per shape."),
+                    "uniform 25 m layers, raised into domed, turreted tops (each column moved "
+                    f"{DOME_BLEND:g} of the way to a cap over the footprint's distance-to-edge, "
+                    f"up to {DOME_GROWTH:g} x the highest column, lobes +-{LOBE_AMPLITUDE:g}; "
+                    "liquid profiles resampled to the new column height) and quantized to 8 "
+                    "bits per shape."),
         "snapshots": stats,
         "reference_base_m": reference,
         "components_per_octave_m": histogram,
