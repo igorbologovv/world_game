@@ -170,6 +170,11 @@ volumetric ice deck. The sheet uses filtered ice mixing ratio for coverage and
 optical depth, upper-level wind displacement for its texture, and the existing
 atmosphere for solar transmission and aerial perspective.
 
+`IGOR_SKY_HAZE=1` enables humidity-dependent Mie scattering for the default
+Atmospheric Field source. This flag is independent of the high layer. It uses
+relative humidity 250 m above the local mean surface and the existing Bevy
+aerosol falloff. The default atmosphere is used when the flag is unset.
+
 ### Stage 2 — Fair-weather cumulus field
 
 - Evaluate `IGOR_CLOUD_TYPE=cumulus` against rules 1–3. Decide: improve it, or
