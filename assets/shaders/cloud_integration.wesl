@@ -1,10 +1,12 @@
 import bevy_core_pipeline::fullscreen_vertex_shader::FullscreenVertexOutput;
 import super::cloud_view::{cloud, view_ray, scene_view_depth, orbital_cloud_weight, NO_OCCLUDER};
 import super::volumetric_clouds::{Fragment, SphereLine, aerial_perspective, sphere_line, sphere_span};
-@if(!CLOUD_LES)
+@if(!CLOUD_REFERENCE_VOLUME)
 import super::volumetric_clouds::{density, liquid_profile, shell_spans, weather};
-@if(CLOUD_LES)
-import super::cloud_les::{les_direction, les_eye, les_sample, les_span, les_voxel_step};
+@if(CLOUD_REFERENCE_VOLUME)
+import super::cloud_volume::{volume_direction, volume_eye, volume_sample, volume_span, volume_voxel_step};
+@if(CLOUD_DISNEY)
+import super::volumetric_clouds::march_jitter;
 import super::cloud_lighting::{light_depth, scatter_cloud_light};
 import super::cloud_diagnostics::{CloudDebug, diagnostic_color, diagnostic_overlay};
 
@@ -15,6 +17,7 @@ struct CameraRay {
     angular_width: f32,
     cosine: f32,
     local: vec3<f32>,
+    phase: f32,
 }
 
 struct FieldPoint {
@@ -34,8 +37,8 @@ struct RayIntegral {
 struct LightInterval {
     near_t: f32,
     far_t: f32,
-    near_depth: vec2<f32>,
-    far_depth: vec2<f32>,
+    near_depth: vec3<f32>,
+    far_depth: vec3<f32>,
 }
 
 fn pixel_width(ray: CameraRay, t: f32) -> f32 {
@@ -44,18 +47,18 @@ fn pixel_width(ray: CameraRay, t: f32) -> f32 {
     return max(12.0, 1.13 * ray.angular_width * t);
 }
 
-@if(CLOUD_LES)
+@if(CLOUD_REFERENCE_VOLUME)
 fn cloud_point(ray: CameraRay, t: f32, result: ptr<function, RayIntegral>) -> FieldPoint {
-    let local = les_eye() + t * ray.local;
-    let extinction = les_sample(local);
+    let local = volume_eye() + t * ray.local;
+    let extinction = volume_sample(local);
     @if(CLOUD_DIAGNOSTICS) {
         (*result).debug.view_samples += 1.0;
         (*result).debug.density = max((*result).debug.density, extinction);
     }
-    return FieldPoint(extinction, saturate(local.z / cloud.les_size.z), 0.0);
+    return FieldPoint(extinction, saturate(local.z / cloud.volume_size.z), 0.0);
 }
 
-@if(!CLOUD_LES)
+@if(!CLOUD_REFERENCE_VOLUME)
 fn cloud_point(ray: CameraRay, t: f32, result: ptr<function, RayIntegral>) -> FieldPoint {
     let p = cloud.eye.xyz + ray.direction * t;
     let radius = length(p);
@@ -77,27 +80,29 @@ fn cloud_point(ray: CameraRay, t: f32, result: ptr<function, RayIntegral>) -> Fi
     return FieldPoint(field.extinction, field.height, 0.0);
 }
 
-fn sample_light(ray: CameraRay, t: f32, result: ptr<function, RayIntegral>) -> vec2<f32> {
-    @if(CLOUD_LES)
-    let optical = light_depth(cloud.eye.xyz + ray.direction * t, les_eye() + t * ray.local);
-    @if(!CLOUD_LES)
+fn sample_light(ray: CameraRay, t: f32, result: ptr<function, RayIntegral>) -> vec3<f32> {
+    @if(CLOUD_REFERENCE_VOLUME)
+    let optical = light_depth(cloud.eye.xyz + ray.direction * t, volume_eye() + t * ray.local);
+    @if(!CLOUD_REFERENCE_VOLUME)
     let optical = light_depth(cloud.eye.xyz + ray.direction * t);
     @if(CLOUD_DIAGNOSTICS) {
         (*result).debug.sun_samples += optical.taps;
     }
-    return vec2<f32>(optical.sun, optical.sky);
+    return vec3<f32>(optical.sun, optical.sky, optical.diffuse);
 }
 
 fn light_on_segment(
     ray: CameraRay, t: f32, far_limit: f32, knots: ptr<function, LightInterval>,
     result: ptr<function, RayIntegral>,
-) -> vec2<f32> {
+) -> vec3<f32> {
     @if(CLOUD_REFERENCE)
     return sample_light(ray, t, result);
     @if(!CLOUD_REFERENCE) {
-        @if(CLOUD_LES)
-        let spacing = 1.5 * les_voxel_step(ray.local);
-        @if(!CLOUD_LES)
+        @if(CLOUD_REFERENCE_VOLUME && !CLOUD_DISNEY)
+        let spacing = 1.5 * volume_voxel_step(ray.local);
+        @if(CLOUD_DISNEY)
+        let spacing = max(24.0, 1.5 * volume_voxel_step(ray.local));
+        @if(!CLOUD_REFERENCE_VOLUME)
         let spacing = clamp(177.0 + 1.12 * pixel_width(ray, t), 180.0, 800.0);
         if t > (*knots).far_t {
             let reuse = t - (*knots).far_t <= spacing;
@@ -157,23 +162,28 @@ fn integrate_cloud(ray: CameraRay, span: vec2<f32>, orbital: f32, result: ptr<fu
     }
     @if(CLOUD_REFERENCE)
     let budget = cloud.frame.w & 65535u;
-    @if(!CLOUD_REFERENCE)
+    @if(!CLOUD_REFERENCE && !CLOUD_DISNEY)
     let budget = 144u;
-    @if(!CLOUD_LES)
+    @if(!CLOUD_REFERENCE && CLOUD_DISNEY)
+    let budget = 256u;
+    @if(!CLOUD_REFERENCE_VOLUME)
     let ratio = exp(3.9 / f32(budget)) - 1.0;
-    @if(!CLOUD_LES)
+    @if(!CLOUD_REFERENCE_VOLUME)
     let offset = span_length / (exp(3.9) - 1.0);
-    var knots = LightInterval(-1e9, -1e9, vec2<f32>(0.0), vec2<f32>(0.0));
+    var knots = LightInterval(-1e9, -1e9, vec3<f32>(0.0), vec3<f32>(0.0));
     var start = span.x;
     var a = cloud_point(ray, start, result);
-    @if(CLOUD_LES) {
+    @if(CLOUD_REFERENCE_VOLUME) {
         @if(CLOUD_REFERENCE)
         let spacing = 0.375;
         @if(!CLOUD_REFERENCE)
         let spacing = 0.75;
-        let step = max(span_length / f32(budget), spacing * les_voxel_step(ray.local));
-        for (var i = 0u; i < budget; i += 1u) {
-            let end = min(span.x + f32(i + 1u) * step, span.y);
+        let step = max(span_length / f32(budget), spacing * volume_voxel_step(ray.local));
+        // Shift the partition, retaining both physical endpoints. This
+        // decorrelates voxel crossings across pixels and temporal frames.
+        let segments = budget + select(0u, 1u, ray.phase < 1.0);
+        for (var i = 0u; i < segments; i += 1u) {
+            let end = min(span.x + (f32(i) + ray.phase) * step, span.y);
             let b = cloud_point(ray, end, result);
             @if(CLOUD_DIAGNOSTICS)
             let density_only = cloud.frame.z == 1u;
@@ -189,7 +199,7 @@ fn integrate_cloud(ray: CameraRay, span: vec2<f32>, orbital: f32, result: ptr<fu
             start = end;
         }
     }
-    @if(!CLOUD_LES) {
+    @if(!CLOUD_REFERENCE_VOLUME) {
         var previous_difference = 0.0;
         for (var i = 0u; i < budget; i += 1u) {
             let width = pixel_width(ray, start);
@@ -301,16 +311,20 @@ fn march_clouds(input: FullscreenVertexOutput) -> Fragment {
     let line = sphere_line(cloud.eye.xyz, cloud.eye.w, direction);
     let scene_limit = depth / -p_view.z;
     var result = RayIntegral(vec3<f32>(0.0), 1.0, 0.0, 0.0, no_values);
-    @if(CLOUD_LES) {
-        let local = les_direction(direction);
+    @if(CLOUD_REFERENCE_VOLUME) {
+        let local = volume_direction(direction);
         let ground = sphere_span(line, cloud.radii.y).x;
         let limit = select(scene_limit, min(scene_limit, ground), ground > 0.0);
-        let span = les_span(les_eye(), local, limit);
+        let span = volume_span(volume_eye(), local, limit);
         if span.y <= span.x { return clear; }
-        let ray = CameraRay(direction, angular_width, dot(direction, cloud.sun.xyz), local);
+        @if(CLOUD_DISNEY && !CLOUD_DIAGNOSTICS)
+        let phase = march_jitter(vec2<u32>(input.position.xy), 0.0);
+        @if(!CLOUD_DISNEY || CLOUD_DIAGNOSTICS)
+        let phase = 1.0;
+        let ray = CameraRay(direction, angular_width, dot(direction, cloud.sun.xyz), local, phase);
         integrate_cloud(ray, span, orbital, &result);
     }
-    @if(!CLOUD_LES) {
+    @if(!CLOUD_REFERENCE_VOLUME) {
         let outer = sphere_span(line, cloud.layers.y);
         if outer.y <= 0.0 || (orbital == 0.0 && outer.x > scene_limit) {
             return clear;
@@ -321,7 +335,7 @@ fn march_clouds(input: FullscreenVertexOutput) -> Fragment {
             limit = min(limit, ground.x);
         }
         let spans = shell_spans(outer, sphere_span(line, cloud.layers.x), limit);
-        let ray = CameraRay(direction, angular_width, dot(direction, cloud.sun.xyz), vec3<f32>(0.0));
+        let ray = CameraRay(direction, angular_width, dot(direction, cloud.sun.xyz), vec3<f32>(0.0), 1.0);
         for (var i = 0u; i < 2u; i += 1u) {
             integrate_cloud(ray, select(spans.xy, spans.zw, i != 0u), orbital, &result);
         }

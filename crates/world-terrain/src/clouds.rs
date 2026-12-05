@@ -2,7 +2,7 @@
 
 mod atmosphere;
 mod fields;
-mod les;
+mod reference_volume;
 mod volumetric;
 
 use bevy::{
@@ -15,6 +15,7 @@ use bevy::{
     render::render_resource::{
         AsBindGroup, Face, RenderPipelineDescriptor, SpecializedMeshPipelineError,
     },
+    render::renderer::{RenderAdapterInfo, RenderDevice},
     shader::ShaderRef,
 };
 use world_core::{
@@ -42,6 +43,7 @@ enum CloudSource {
     Atmosphere,
     Cumulus,
     Les,
+    Disney,
     Procedural,
     DnaBank,
     DnaHumilis,
@@ -50,8 +52,11 @@ enum CloudSource {
 
 impl CloudSource {
     fn selected() -> Self {
-        if std::env::var("IGOR_CLOUD_TYPE").as_deref() == Ok("les") {
+        let cloud_type = std::env::var("IGOR_CLOUD_TYPE");
+        if cloud_type.as_deref() == Ok("les") {
             Self::Les
+        } else if cloud_type.as_deref() == Ok("disney") {
+            Self::Disney
         } else if std::env::var("IGOR_CLOUD_DNA").as_deref() == Ok("1") {
             match std::env::var("IGOR_CLOUD_PROFILE").as_deref() {
                 Ok("bank") => Self::DnaBank,
@@ -60,11 +65,15 @@ impl CloudSource {
             }
         } else if std::env::var("IGOR_CLOUD_SOURCE").as_deref() == Ok("procedural") {
             Self::Procedural
-        } else if std::env::var("IGOR_CLOUD_TYPE").as_deref() == Ok("cumulus") {
+        } else if cloud_type.as_deref() == Ok("cumulus") {
             Self::Cumulus
         } else {
             Self::Atmosphere
         }
+    }
+
+    fn uses_reference_volume(self) -> bool {
+        matches!(self, Self::Les | Self::Disney)
     }
 
     fn uses_atmosphere(self) -> bool {
@@ -91,7 +100,7 @@ struct CloudFields {
     shape: Handle<Image>,
     weather: Option<Handle<Image>>,
     curl: Option<Handle<Image>>,
-    les: Option<les::Placement>,
+    volume: Option<reference_volume::Placement>,
 }
 
 fn select_renderer(
@@ -101,7 +110,7 @@ fn select_renderer(
 ) {
     if keyboard.is_some_and(|keys| keys.just_pressed(KeyCode::F6)) {
         *mode = match *mode {
-            CloudMode::Volumetric if CloudSource::selected() == CloudSource::Les => {
+            CloudMode::Volumetric if CloudSource::selected().uses_reference_volume() => {
                 CloudMode::Clear
             }
             CloudMode::Volumetric => CloudMode::Legacy,
@@ -176,18 +185,21 @@ fn spawn(
     mut meshes: ResMut<Assets<Mesh>>,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<CloudMaterial>>,
+    device: Option<Res<RenderDevice>>,
+    adapter: Option<Res<RenderAdapterInfo>>,
 ) {
-    if CloudSource::selected() == CloudSource::Les {
-        let (image, placement) = les::load();
+    let source = CloudSource::selected();
+    if source.uses_reference_volume() {
+        let (image, placement) = reference_volume::load(source, device.as_deref(), adapter.as_deref());
         commands.insert_resource(CloudFields {
             shape: images.add(image),
             weather: None,
             curl: None,
-            les: Some(placement),
+            volume: Some(placement),
         });
         root.spawn(
             &mut commands,
-            (Name::new("Palm Coast LES reference"), CloudVisibility),
+            (Name::new("Palm Coast reference cloud"), CloudVisibility),
         );
         return;
     }
@@ -195,7 +207,7 @@ fn spawn(
     // The margin encloses the analytic shell between the proxy's vertices.
     let proxy = Sphere::new(radius + TOP + 500.0).mesh().ico(24).unwrap();
     let weather = images.add(fields::weather());
-    let (shape, curl) = if CloudSource::selected() == CloudSource::Cumulus {
+    let (shape, curl) = if source == CloudSource::Cumulus {
         let start = std::time::Instant::now();
         let (shape, curl) = fields::cumulus();
         let bytes =
@@ -212,7 +224,7 @@ fn spawn(
         shape,
         weather: Some(weather.clone()),
         curl,
-        les: None,
+        volume: None,
     });
     root.spawn(
         &mut commands,

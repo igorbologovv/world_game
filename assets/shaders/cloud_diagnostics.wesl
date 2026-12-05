@@ -10,9 +10,11 @@ fn diagnostic_color(mode: u32, values: CloudDebug, transmission: f32) -> vec4<f3
     let opacity = max(1.0 - transmission, 0.0001);
     switch mode {
         case 1u: {
-            @if(CLOUD_LES)
+            @if(CLOUD_REFERENCE_VOLUME && !CLOUD_DISNEY)
             let scale = 10.0;
-            @if(!CLOUD_LES)
+            @if(CLOUD_DISNEY)
+            let scale = 2.0;
+            @if(!CLOUD_REFERENCE_VOLUME)
             let scale = 135.0;
             return vec4<f32>(vec3<f32>(saturate(values.density * scale)), 1.0);
         }

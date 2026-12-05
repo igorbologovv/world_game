@@ -30,7 +30,7 @@ use bevy::{
 
 use super::*;
 
-mod les;
+mod reference_volume;
 
 #[test]
 #[ignore = "requires a Vulkan adapter and writes screenshots"]
@@ -82,10 +82,12 @@ fn cloud_altitude_sweep() {
             None,
         ));
     let camera_target = target.clone();
-    let les_mode = std::env::var("IGOR_CLOUD_TYPE").as_deref() == Ok("les");
+    let source = std::env::var("IGOR_CLOUD_TYPE");
+    let disney = source.as_deref() == Ok("disney");
+    let reference = disney || source.as_deref() == Ok("les");
     let debug = std::env::var("IGOR_CLOUD_DEBUG");
     let diagnostic = debug.as_deref() == Ok("samples")
-        || (les_mode
+        || (reference
             && matches!(
                 debug.as_deref(),
                 Ok("density" | "direct" | "optical-depth" | "transmittance")
@@ -113,8 +115,8 @@ fn cloud_altitude_sweep() {
     println!("Cloud sweep target: {width}x{height}");
     render_frame(&mut app);
     let case = std::env::var("CLOUD_CASE").ok();
-    if les_mode {
-        les::capture_cloud(&mut app, &target, &output, case.as_deref());
+    if reference {
+        reference_volume::capture_cloud(&mut app, &target, &output, case.as_deref(), disney);
         return;
     }
     if case.as_deref() == Some("celestial") {
@@ -484,7 +486,7 @@ fn capture_celestial_cycle(app: &mut App, target: &Handle<Image>, output: &Path)
 fn atmospheric_field_enabled() -> bool {
     std::env::var("IGOR_CLOUD_DNA").as_deref() != Ok("1")
         && std::env::var("IGOR_CLOUD_SOURCE").as_deref() != Ok("procedural")
-        && std::env::var("IGOR_CLOUD_TYPE").as_deref() != Ok("les")
+        && !matches!(std::env::var("IGOR_CLOUD_TYPE").as_deref(), Ok("les" | "disney"))
 }
 
 fn wait_for_cloud_pipelines(app: &mut App) {

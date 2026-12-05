@@ -2,8 +2,8 @@ import bevy_core_pipeline::fullscreen_vertex_shader::FullscreenVertexOutput;
 import super::cloud_view::{cloud, view_ray, scene_view_depth, orbital_cloud_weight, NO_OCCLUDER};
 @if(COLIBRI_CUMULUS)
 import super::cloud_cumulus::cumulus_extinction;
-@if(CLOUD_LES)
-import super::cloud_les::{les_direction, les_eye, les_optical_depth, les_sample, les_span, les_voxel_step};
+@if(CLOUD_REFERENCE_VOLUME)
+import super::cloud_volume::{volume_direction, volume_eye, volume_optical_depth, volume_sample, volume_span, volume_voxel_step};
 import super::cloud_diagnostics::{CloudDebug, diagnostic_color, diagnostic_overlay};
 
 @group(1) @binding(0) var shape_field: texture_3d<f32>;
@@ -407,13 +407,13 @@ fn scattered_light(
     }
 
     var optical = vec2<f32>(0.0);
-    @if(CLOUD_LES) {
+    @if(CLOUD_REFERENCE_VOLUME) {
         var spacing = 1.65;
         @if(CLOUD_DIAGNOSTICS && !CLOUD_INTEGRATION_V2)
         if (cloud.frame.w & 2u) != 0u { spacing = 0.70; }
-        optical = les_optical_depth(local, les_direction(sun), spacing);
+        optical = volume_optical_depth(local, volume_direction(sun), spacing, false);
     }
-    @if(!CLOUD_LES) {
+    @if(!CLOUD_REFERENCE_VOLUME) {
         let sun_line = sphere_line(p, radius, sun);
         let local_top = cloud.layers.x + profile.y + 180.0;
         let liquid_top = select(cloud.layers.y, min(cloud.layers.y, local_top), zenith > 0.60);
@@ -458,7 +458,10 @@ fn scattered_light(
 fn march(ray: Ray, interval: vec2<f32>, ice: bool, result: ptr<function, Integral>) {
     let span = interval.y - interval.x;
     var cutoff = WEIGHT_CUTOFF;
+    @if(!CLOUD_DISNEY)
     var budget = MAX_MARCH_STEPS;
+    @if(CLOUD_DISNEY)
+    var budget = 144u;
     @if(CLOUD_DIAGNOSTICS && !CLOUD_INTEGRATION_V2) {
         if (cloud.frame.w & 64u) != 0u { cutoff = 0.0001; }
         if (cloud.frame.w & 1u) != 0u { budget *= 4u; }
@@ -483,13 +486,13 @@ fn march(ray: Ray, interval: vec2<f32>, ice: bool, result: ptr<function, Integra
         var step_size: f32;
         var sample_width = 0.0;
         var jitter = 0.5;
-        @if(CLOUD_LES) {
+        @if(CLOUD_REFERENCE_VOLUME) {
             var spacing = 1.20;
             @if(CLOUD_DIAGNOSTICS && !CLOUD_INTEGRATION_V2)
             if (cloud.frame.w & 1u) != 0u { spacing *= 0.25; }
-            step_size = min(max(spacing * les_voxel_step(ray.local), span / f32(budget)), interval.y - start);
+            step_size = min(max(spacing * volume_voxel_step(ray.local), span / f32(budget)), interval.y - start);
         }
-        @if(!CLOUD_LES) {
+        @if(!CLOUD_REFERENCE_VOLUME) {
             let footprint = start * ray.footprint;
             // A geometric floor on step size fits the remaining shell in the
             // march budget without taking kilometer-wide taps at the camera.
@@ -526,12 +529,12 @@ fn march(ray: Ray, interval: vec2<f32>, ice: bool, result: ptr<function, Integra
         var profile = vec2<f32>(0.0);
         var local = vec3<f32>(0.0);
         var sample: Sample;
-        @if(CLOUD_LES) {
+        @if(CLOUD_REFERENCE_VOLUME) {
             radius = length(p);
-            local = les_eye() + t * ray.local;
-            sample = Sample(les_sample(local), saturate(local.z / cloud.les_size.z), 0.0);
+            local = volume_eye() + t * ray.local;
+            sample = Sample(volume_sample(local), saturate(local.z / cloud.volume_size.z), 0.0);
         }
-        @if(!CLOUD_LES) {
+        @if(!CLOUD_REFERENCE_VOLUME) {
             w = weather(p, sample_width);
             if !active_weather(w, ice) {
                 // In clear weather, probe ahead before stepping across two more
@@ -569,7 +572,7 @@ fn march(ray: Ray, interval: vec2<f32>, ice: bool, result: ptr<function, Integra
             (*result).debug.view_samples += 1.0;
             (*result).debug.density = max((*result).debug.density, sample.extinction);
         }
-        @if(CLOUD_LES && CLOUD_DIAGNOSTICS) {
+        @if(CLOUD_REFERENCE_VOLUME && CLOUD_DIAGNOSTICS) {
             if cloud.frame.z == 1u {
                 start += step_size;
                 if start >= interval.y { break; }
@@ -675,15 +678,15 @@ fn march_clouds(input: FullscreenVertexOutput) -> Fragment {
     var liquid: vec4<f32>;
     var ice: vec4<f32>;
     var local = vec3<f32>(0.0);
-    @if(CLOUD_LES) {
-        local = les_direction(direction);
+    @if(CLOUD_REFERENCE_VOLUME) {
+        local = volume_direction(direction);
         let ground = sphere_span(line, cloud.radii.y).x;
         let limit = select(scene_limit, min(scene_limit, ground), ground > 0.0);
-        outer = les_span(les_eye(), local, limit);
+        outer = volume_span(volume_eye(), local, limit);
         if outer.y <= outer.x { return clear; }
         liquid = vec4<f32>(outer, vec2<f32>(0.0));
     }
-    @if(!CLOUD_LES) {
+    @if(!CLOUD_REFERENCE_VOLUME) {
         let gap = max(cloud.layers.x - cloud.eye.w, cloud.eye.w - cloud.layers.w);
         if orbital == 0.0 && scene_limit < gap {
             return clear;
@@ -728,11 +731,11 @@ fn march_clouds(input: FullscreenVertexOutput) -> Fragment {
     let jitter = march_jitter(vec2<u32>(input.position.xy), max(outer.x, 0.0) * footprint);
     let ray = Ray(direction, footprint, phase, jitter, local);
     var result = Integral(vec3<f32>(0.0), 1.0, 0.0, CloudDebug(0.0, 0.0, 0.0, 0.0, 0.0));
-    @if(!COLIBRI_CUMULUS && !CLOUD_LES)
+    @if(!COLIBRI_CUMULUS && !CLOUD_REFERENCE_VOLUME)
     march(ray, ice.xy, true, &result);
     march(ray, liquid.xy, false, &result);
     march(ray, liquid.zw, false, &result);
-    @if(!COLIBRI_CUMULUS && !CLOUD_LES)
+    @if(!COLIBRI_CUMULUS && !CLOUD_REFERENCE_VOLUME)
     march(ray, ice.zw, true, &result);
     let alpha = 1.0 - result.transmission;
     @if(CLOUD_DIAGNOSTICS && !CLOUD_INTEGRATION_V2)

@@ -1,16 +1,17 @@
 import super::cloud_view::cloud;
 import super::volumetric_clouds::{air_transmission, hg};
-@if(!CLOUD_LES)
+@if(!CLOUD_REFERENCE_VOLUME)
 import super::volumetric_clouds::{
     atmospheric_drift, cumulus_height, cumulus_sample, liquid_profile,
     shell_spans, sphere_line, sphere_span, weather,
 };
-@if(CLOUD_LES)
-import super::cloud_les::{les_direction, les_optical_depth};
+@if(CLOUD_REFERENCE_VOLUME)
+import super::cloud_volume::{volume_direction, volume_optical_depth};
 
 struct LightDepth {
     sun: f32,
     sky: f32,
+    diffuse: f32,
     taps: f32,
 }
 
@@ -19,7 +20,7 @@ struct CloudLight {
     direct: vec3<f32>,
 }
 
-@if(!CLOUD_LES)
+@if(!CLOUD_REFERENCE_VOLUME)
 struct ShadowColumn {
     weather: vec4<f32>,
     profile: vec2<f32>,
@@ -28,14 +29,14 @@ struct ShadowColumn {
 
 // Three-point Gauss–Legendre quadrature mapped toward the lit sample.
 // Each pair gives a distance fraction and a normalized integration weight.
-@if(!CLOUD_LES)
+@if(!CLOUD_REFERENCE_VOLUME)
 const NEAR_SUN: array<vec2<f32>, 3> = array<vec2<f32>, 3>(
     vec2<f32>(0.0705124, 0.1834701),
     vec2<f32>(0.3810243, 0.4274733),
     vec2<f32>(0.8331945, 0.3890566),
 );
 
-@if(!CLOUD_LES)
+@if(!CLOUD_REFERENCE_VOLUME)
 fn extinction_at(p: vec3<f32>, width: f32, detail: bool, column: ShadowColumn, distance: f32) -> f32 {
     @if(CLOUD_REFERENCE)
     let local = false;
@@ -59,7 +60,7 @@ fn extinction_at(p: vec3<f32>, width: f32, detail: bool, column: ShadowColumn, d
     return cumulus_sample(p, radius, w, h, flow, width, detail).extinction;
 }
 
-@if(!CLOUD_LES)
+@if(!CLOUD_REFERENCE_VOLUME)
 fn light_depth(p: vec3<f32>) -> LightDepth {
     let radius = length(p);
     let up = p / radius;
@@ -158,21 +159,28 @@ fn light_depth(p: vec3<f32>) -> LightDepth {
             }
         }
     }
-    return LightDepth(solar, sky, taps);
+    return LightDepth(solar, sky, solar, taps);
 }
 
-@if(CLOUD_LES)
+@if(CLOUD_REFERENCE_VOLUME)
 fn light_depth(p: vec3<f32>, local: vec3<f32>) -> LightDepth {
     @if(CLOUD_REFERENCE)
     let spacing = 3.75 / f32(cloud.frame.w >> 16u);
     @if(!CLOUD_REFERENCE)
     let spacing = 1.10;
-    let solar = les_optical_depth(local, les_direction(cloud.sun.xyz), spacing);
-    let sky = les_optical_depth(local, les_direction(normalize(p)), spacing);
-    return LightDepth(solar.x, sky.x, solar.y + sky.y);
+    let up = normalize(p);
+    let solar = volume_optical_depth(local, volume_direction(cloud.sun.xyz), spacing, false);
+    let sky = volume_optical_depth(local, volume_direction(up), spacing, false);
+    @if(CLOUD_DISNEY) {
+        let upper_sun = normalize(cloud.sun.xyz + 0.75 * up);
+        let diffuse = volume_optical_depth(local, volume_direction(upper_sun), spacing, true);
+        return LightDepth(solar.x, sky.x, diffuse.x, solar.y + sky.y + diffuse.y);
+    }
+    @if(!CLOUD_DISNEY)
+    return LightDepth(solar.x, sky.x, solar.x, solar.y + sky.y);
 }
 
-fn scatter_cloud_light(p: vec3<f32>, h: f32, cosine: f32, optical: vec2<f32>) -> CloudLight {
+fn scatter_cloud_light(p: vec3<f32>, h: f32, cosine: f32, optical: vec3<f32>) -> CloudLight {
     let radius = length(p);
     let zenith = dot(p / radius, cloud.sun.xyz);
     let ground = cloud.radii.x;
@@ -182,24 +190,49 @@ fn scatter_cloud_light(p: vec3<f32>, h: f32, cosine: f32, optical: vec2<f32>) ->
     let atmosphere = air_transmission(radius, max(zenith, horizon));
     let irradiance = cloud.sunlight.rgb * atmosphere * daylight;
 
-    let beam = exp(-optical.x);
-    let second = exp(-0.56 * optical.x);
-    let higher = exp(-0.28 * optical.x);
-    let phase = 0.58 * hg(cosine, 0.75) + 0.27 * hg(cosine, 0.88)
-        + 0.15 * hg(cosine, -0.32);
-    let direct = irradiance * phase * beam;
-    // Approximate successive scattering orders with broader phase functions
-    // and longer transport lengths. Subtract the preceding order so the
-    // diffuse terms vanish in free air. The local escape estimate keeps the
-    // diffuse contribution bounded under a deep overburden.
-    let sky_visibility = exp(-0.43 * optical.y);
-    let escape = mix(0.63, 1.0, sky_visibility);
-    let multiple = irradiance * escape
-        * (0.84 * (second - beam) * hg(cosine, 0.47)
-        + 0.69 * (higher - second) * hg(cosine, 0.19));
-    let skylight = mix(vec3<f32>(0.0020, 0.0032, 0.0060), vec3<f32>(0.043, 0.051, 0.061), sky_daylight);
-    let sky_fill = skylight * mix(0.22, 1.0, sky_visibility);
-    let bounce = 0.007 * smoothstep(0.0, 0.55, zenith) * (1.0 - h)
-        * exp(-0.28 * optical.y);
-    return CloudLight(direct + multiple + cloud.sunlight.rgb * (sky_fill + bounce), direct);
+    @if(CLOUD_DISNEY) {
+        let beam = exp(-optical.x);
+        let direct = irradiance * hg(cosine, 0.877) * beam;
+
+        // Forward scattering in the unit-albedo reference carries light
+        // much farther into the medium than a direct beam. Approximate
+        // successive orders with broader phase functions and a transport
+        // attenuation close to (1-g) times the raw optical depth.
+        let near = exp(-0.38 * optical.x);
+        // Use an upward-biased direction for part of the diffuse term so
+        // overlapping billows retain fill where their direct beam is blocked.
+        let diffuse = mix(exp(-0.11 * optical.x), exp(-0.11 * optical.z), 0.38);
+        let sky_visibility = exp(-0.16 * optical.y);
+        let broad_phase = 1.65 * (near - beam) * hg(cosine, 0.53)
+            + 2.7 * max(diffuse - near, 0.0) * hg(cosine, 0.17);
+        let diffuse_surface = 0.082 * diffuse * mix(0.30, 1.0, sky_visibility);
+        let multiple = irradiance * (broad_phase + diffuse_surface);
+        let sky = mix(vec3<f32>(0.002, 0.0032, 0.0060), vec3<f32>(0.055, 0.064, 0.079), sky_daylight);
+        let fill = sky * mix(0.40, 1.0, sky_visibility);
+        let bounce = 0.014 * smoothstep(0.0, 0.55, zenith) * (1.0 - h)
+            * exp(-0.12 * optical.y);
+        return CloudLight(direct + multiple + cloud.sunlight.rgb * (fill + bounce), direct);
+    }
+    @if(!CLOUD_DISNEY) {
+        let beam = exp(-optical.x);
+        let second = exp(-0.56 * optical.x);
+        let higher = exp(-0.28 * optical.x);
+        let phase = 0.58 * hg(cosine, 0.75) + 0.27 * hg(cosine, 0.88)
+            + 0.15 * hg(cosine, -0.32);
+        let direct = irradiance * phase * beam;
+        // Approximate successive scattering orders with broader phase functions
+        // and longer transport lengths. Subtract the preceding order so the
+        // diffuse terms vanish in free air. The local escape estimate keeps the
+        // diffuse contribution bounded under a deep overburden.
+        let sky_visibility = exp(-0.43 * optical.y);
+        let escape = mix(0.63, 1.0, sky_visibility);
+        let multiple = irradiance * escape
+            * (0.84 * (second - beam) * hg(cosine, 0.47)
+            + 0.69 * (higher - second) * hg(cosine, 0.19));
+        let skylight = mix(vec3<f32>(0.0020, 0.0032, 0.0060), vec3<f32>(0.043, 0.051, 0.061), sky_daylight);
+        let sky_fill = skylight * mix(0.22, 1.0, sky_visibility);
+        let bounce = 0.007 * smoothstep(0.0, 0.55, zenith) * (1.0 - h)
+            * exp(-0.28 * optical.y);
+        return CloudLight(direct + multiple + cloud.sunlight.rgb * (sky_fill + bounce), direct);
+    }
 }

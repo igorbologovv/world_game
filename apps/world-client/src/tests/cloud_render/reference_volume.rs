@@ -7,17 +7,27 @@ pub(super) fn capture_cloud(
     target: &Handle<Image>,
     output: &Path,
     case: Option<&str>,
+    disney: bool,
 ) {
-    let path = std::env::var_os("IGOR_CLOUD_LES_PATH").map_or_else(
-        || PathBuf::from("target/colibri-les/cloud.les"),
-        PathBuf::from,
-    );
+    let path = if disney {
+        let directory = std::env::var_os("IGOR_CLOUD_DISNEY_DIR").map_or_else(
+            || PathBuf::from("target/colibri-disney/volumes"),
+            PathBuf::from,
+        );
+        let lod = std::env::var("IGOR_CLOUD_DISNEY_LOD").unwrap_or_else(|_| "quarter".into());
+        directory.join(format!("{lod}.volume"))
+    } else {
+        std::env::var_os("IGOR_CLOUD_LES_PATH").map_or_else(
+            || PathBuf::from("target/colibri-les/cloud.les"),
+            PathBuf::from,
+        )
+    };
     let mut header = [0; 48];
-    fs::File::open(path)
+    fs::File::open(&path)
         .unwrap()
         .read_exact(&mut header)
         .unwrap();
-    assert_eq!(&header[..8], b"COLLES01");
+    assert_eq!(&header[..8], if disney { b"COLDIS01" } else { b"COLLES01" });
     let read = |offset| {
         f64::from(f32::from_le_bytes(
             header[offset..offset + 4].try_into().unwrap(),
@@ -30,7 +40,8 @@ pub(super) fn capture_cloud(
     let spawn = terrain_aligned_direction(PALM_COAST_REGION.spawn.direction);
     let target_direction = terrain_aligned_direction(PALM_COAST_REGION.spawn.look_at);
     let forward = (target_direction - spawn * target_direction.dot(spawn)).normalize();
-    let up = (spawn + forward * (1_400.0 / RADIUS)).normalize();
+    let distance = if disney { 3_300.0 } else { 1_400.0 };
+    let up = (spawn + forward * (distance / RADIUS)).normalize();
     let forward = (forward - up * forward.dot(up)).normalize();
     let right = forward.cross(up);
     let basis = bevy::math::DMat3::from_cols(right, forward, up);
@@ -47,7 +58,12 @@ pub(super) fn capture_cloud(
     let backlight = sunset_angle_at(up, 14.0);
     let sunset = sunset_angle_at(up, 3.0);
     let sun = world_terrain::sun_direction_at(daylight);
-    let eyes = [
+    let flyby = if disney {
+        size.x * 0.53
+    } else {
+        diameter * 0.65
+    };
+    let mut eyes = vec![
         ("01-ground", spawn * (RADIUS + ground + 2.0), daylight),
         (
             "02-side",
@@ -61,7 +77,7 @@ pub(super) fn capture_cloud(
         ),
         (
             "04-flyby",
-            center + (right * 0.65 + up * 0.08) * diameter,
+            center + right * flyby + up * (0.08 * diameter),
             daylight,
         ),
         ("05-inside", origin + basis * peak, daylight),
@@ -81,6 +97,12 @@ pub(super) fn capture_cloud(
             sunset,
         ),
     ];
+    let matched = disney.then(|| reference_pose(&path, origin, basis));
+    if let Some(pose) = &matched {
+        eyes.push(("09-orbit", up * (RADIUS + 200_000.0), daylight));
+        let elevation = pose.sun.dot(up).asin().to_degrees();
+        eyes.push(("10-mitsuba-match", pose.eye, sunset_angle_at(up, elevation)));
+    }
     let mut poses = String::from(
         "pose,eye_x,eye_y,eye_z,target_x,target_y,target_z,up_x,up_y,up_z,sun_x,sun_y,sun_z,fov_y_deg\n",
     );
@@ -92,17 +114,21 @@ pub(super) fn capture_cloud(
         }) {
             continue;
         }
-        let aim = if name == "05-inside" {
-            eye + forward * 100.0
-        } else {
-            center
+        let matched_pose = matched.as_ref().filter(|_| name == "10-mitsuba-match");
+        let (aim, hint, fov) = match name {
+            "03-above" => (center, forward, 54.0),
+            "05-inside" => (eye + forward * 100.0, up, 54.0),
+            "09-orbit" => (center, forward, 18.0),
+            "10-mitsuba-match" => {
+                let pose = matched_pose.unwrap();
+                (pose.target, pose.up, pose.fov)
+            }
+            _ => (center, up, 54.0),
         };
         app.world_mut()
             .insert_resource(world_terrain::PresentationSun {
                 seconds: Some(seconds),
             });
-        let fov = 54.0_f32;
-        let hint = if name == "03-above" { forward } else { up };
         if name == "04-flyby" {
             // Fly parallel to the cloud edge before settling at the timed pose.
             for step in (1..=16).rev() {
@@ -115,6 +141,18 @@ pub(super) fn capture_cloud(
             }
         }
         place_camera(app.world_mut(), eye, aim, hint, fov);
+        if let Some(pose) = matched_pose {
+            render_frame(app);
+            let world = app.world_mut();
+            let mut suns = world.query::<(&bevy::light::SunDisk, &mut Transform)>();
+            let (_, mut sun) = suns
+                .iter_mut(world)
+                .find(|(disk, _)| disk.intensity > 0.0)
+                .unwrap();
+            sun.rotation = Transform::IDENTITY
+                .looking_to(-pose.sun.as_vec3(), Vec3::Y)
+                .rotation;
+        }
         for _ in 0..36 {
             render_frame(app);
         }
@@ -139,7 +177,10 @@ pub(super) fn capture_cloud(
                 frames.push(sample.value);
             }
         }
-        assert!(!frames.is_empty(), "LES GPU march timestamp missing");
+        assert!(
+            !frames.is_empty(),
+            "Reference cloud GPU march timestamp missing"
+        );
         frames.sort_by(f64::total_cmp);
         println!(
             "{name} cloud_ray_march median {:.3} ms ({} timestamps)",
@@ -153,13 +194,46 @@ pub(super) fn capture_cloud(
             to_local * (eye - origin),
             to_local * (aim - origin),
             to_local * hint,
-            to_local * world_terrain::sun_direction_at(seconds),
+            to_local
+                * matched_pose.map_or_else(|| world_terrain::sun_direction_at(seconds), |p| p.sun),
         ] {
             poses.push_str(&format!(",{:.8},{:.8},{:.8}", vector.x, vector.y, vector.z));
         }
         poses.push_str(&format!(",{fov}\n"));
     }
+    assert!(poses.lines().count() > 1, "No pose matches CLOUD_CASE");
     fs::write(output.join("poses.csv"), poses).unwrap();
+}
+
+struct MatchedPose {
+    eye: DVec3,
+    target: DVec3,
+    up: DVec3,
+    sun: DVec3,
+    fov: f32,
+}
+
+fn reference_pose(path: &Path, origin: DVec3, basis: bevy::math::DMat3) -> MatchedPose {
+    let path = path.with_extension("pose.csv");
+    let csv =
+        fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    let values: Vec<f64> = csv
+        .lines()
+        .nth(1)
+        .unwrap()
+        .split(',')
+        .skip(1)
+        .map(|column| column.parse().unwrap())
+        .collect();
+    assert_eq!(values.len(), 13);
+    let direction = |offset| basis * DVec3::from_slice(&values[offset..offset + 3]);
+    MatchedPose {
+        eye: origin + direction(0),
+        target: origin + direction(3),
+        up: direction(6),
+        sun: direction(9),
+        fov: values[12] as f32,
+    }
 }
 
 fn place_camera(world: &mut World, eye: DVec3, aim: DVec3, up: DVec3, fov: f32) {

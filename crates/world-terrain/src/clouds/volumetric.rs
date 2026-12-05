@@ -32,7 +32,7 @@ use world_core::{
 use super::{
     BASE, CloudFields, CloudMode, CloudSource, CloudVisibility, TOP,
     atmosphere::{self, Atmosphere, FieldCache, FieldPipelines, Snapshot},
-    les,
+    reference_volume,
 };
 
 const LOWER_TOP: f32 = 4_650.0;
@@ -75,7 +75,7 @@ struct CloudCamera {
     weather: Option<Handle<Image>>,
     shape: Handle<Image>,
     curl: Option<Handle<Image>>,
-    les: Option<les::Placement>,
+    volume: Option<reference_volume::Placement>,
 }
 
 fn extract_camera(
@@ -108,7 +108,7 @@ fn extract_camera(
         let eye = frame.grid_position_double(cell, transform);
         commands.entity(entity).insert(CloudCamera {
             eye,
-            detail_wind: if fields.les.is_some() {
+            detail_wind: if fields.volume.is_some() {
                 Vec3::ZERO
             } else {
                 atmosphere.as_ref().map_or(WIND, |field| {
@@ -123,7 +123,7 @@ fn extract_camera(
             weather: fields.weather.clone(),
             shape: fields.shape.clone(),
             curl: fields.curl.clone(),
-            les: fields.les,
+            volume: fields.volume,
         });
     }
 }
@@ -143,8 +143,8 @@ struct CloudUniform {
     layers: Vec4,
     viewport: UVec4,
     frame: UVec4,
-    les_from_camera: Mat4,
-    les_size: Vec4,
+    volume_from_camera: Mat4,
+    volume_size: Vec4,
 }
 
 struct HistoryFrame {
@@ -290,10 +290,10 @@ impl History {
                 TOP,
             ) + Vec4::splat(RADIUS as f32),
             viewport: self.viewport,
-            les_from_camera: camera
-                .les
+            volume_from_camera: camera
+                .volume
                 .map_or(Mat4::IDENTITY, |v| v.from_camera(camera.eye)),
-            les_size: camera.les.map_or(Vec4::ZERO, |v| v.size.extend(0.0)),
+            volume_size: camera.volume.map_or(Vec4::ZERO, |v| v.size.extend(0.0)),
             frame: UVec4::new(
                 frame,
                 u32::from(previous.is_some()),
@@ -389,10 +389,10 @@ fn init_pipelines(
                 "Colibri Cloud Rendering V2 reference",
             ),
         },
-        CloudSource::Les => match quality.integration {
-            Integration::V1 => ("shaders/volumetric_clouds.wesl", "Colibri LES V1"),
-            Integration::V2 => ("shaders/cloud_integration.wesl", "Colibri LES V2"),
-            Integration::Reference => ("shaders/cloud_integration.wesl", "Colibri LES Reference"),
+        CloudSource::Les | CloudSource::Disney => match quality.integration {
+            Integration::V1 => ("shaders/volumetric_clouds.wesl", "Colibri reference-volume V1"),
+            Integration::V2 => ("shaders/cloud_integration.wesl", "Colibri reference-volume V2"),
+            Integration::Reference => ("shaders/cloud_integration.wesl", "Colibri reference-volume Reference"),
         },
         CloudSource::Procedural => ("shaders/volumetric_clouds.wesl", "procedural volume march"),
         CloudSource::DnaBank => ("shaders/cloud_dna.wesl", "V6 analytic cloud bank"),
@@ -441,7 +441,7 @@ fn init_pipelines(
         CloudSource::DnaBank | CloudSource::DnaHumilis => {
             density_bindings.push(uniform_buffer::<dna::DnaUniform>(false).build(6, stages))
         }
-        CloudSource::Les => density_bindings.retain(|entry| !matches!(entry.binding, 2 | 3)),
+        CloudSource::Les | CloudSource::Disney => density_bindings.retain(|entry| !matches!(entry.binding, 2 | 3)),
         CloudSource::Procedural => {}
     }
     let march = layout("cloud density and atmosphere", &density_bindings);
@@ -474,8 +474,10 @@ fn init_pipelines(
                 constants: vec![],
                 shader_defs: [
                     (variant == 1).then(|| "CLOUD_MSAA".into()),
-                    (entry == "march_clouds" && source == CloudSource::Les)
-                        .then(|| "CLOUD_LES".into()),
+                    (entry == "march_clouds" && source.uses_reference_volume())
+                        .then(|| "CLOUD_REFERENCE_VOLUME".into()),
+                    (entry == "march_clouds" && source == CloudSource::Disney)
+                        .then(|| "CLOUD_DISNEY".into()),
                     (entry == "march_clouds" && source.uses_atmosphere())
                         .then(|| "COLIBRI_ATMOSPHERE".into()),
                     (entry == "march_clouds" && source == CloudSource::Cumulus)
@@ -603,7 +605,7 @@ fn render_clouds(
     if pipelines.cumulus.is_some() && curl.is_none() {
         return;
     }
-    if pipelines.atmospheric.is_none() && weather.is_none() && camera.les.is_none() {
+    if pipelines.atmospheric.is_none() && weather.is_none() && camera.volume.is_none() {
         return;
     }
     let viewport = view.viewport;
@@ -686,7 +688,7 @@ fn render_clouds(
     });
 
     if marching {
-        let density = if camera.les.is_some() {
+        let density = if camera.volume.is_some() {
             make_group(
                 &pipelines.march,
                 &BindGroupEntries::with_indices((
@@ -789,6 +791,7 @@ fn render_clouds(
                 CloudSource::Atmosphere
                     | CloudSource::Cumulus
                     | CloudSource::Les
+                    | CloudSource::Disney
                     | CloudSource::Procedural
             ) {
                 "cloud_ray_march"
