@@ -40,6 +40,7 @@ use super::{
 
 const LOWER_TOP: f32 = 4_650.0;
 const UPPER_BASE: f32 = 4_950.0;
+const CIRRUS_ALTITUDE: f32 = 10_000.0;
 const WIND: Vec3 = Vec3::new(4.8, -1.1, -3.2);
 const RADIANCE: TextureFormat = TextureFormat::Rgba16Float;
 const DISTANCES: TextureFormat = TextureFormat::Rg32Float;
@@ -245,6 +246,7 @@ impl History {
         field_blend: Option<f32>,
         marching: bool,
         quality: Quality,
+        top: f32,
         device: &RenderDevice,
         queue: &RenderQueue,
     ) {
@@ -292,7 +294,7 @@ impl History {
                     LOWER_TOP
                 },
                 UPPER_BASE,
-                TOP,
+                top,
             ) + Vec4::splat(RADIUS as f32),
             viewport: self.viewport,
             volume_from_camera: camera
@@ -331,6 +333,7 @@ struct CloudPipelines {
     upscale: BindGroupLayoutDescriptor,
     march_ids: [CachedRenderPipelineId; 2],
     source: CloudSource,
+    top: f32,
     atmospheric: Option<FieldPipelines>,
     light_prefix: Option<light_cache::Pipelines>,
     hz: f64,
@@ -375,10 +378,16 @@ fn init_pipelines(
     let filtering = sampler(SamplerBindingType::Filtering);
     let image = || texture_2d(TextureSampleType::Float { filterable: false });
     let source = CloudSource::selected();
+    let high_layer = source == CloudSource::Atmosphere
+        && std::env::var("IGOR_SKY_HIGH_LAYER").as_deref() == Ok("1");
     let quality = Quality::from_env(source);
     let use_light_prefix = source == CloudSource::Parametric
         && quality.integration == Integration::V2 && light_cache::enabled();
     let (path, label) = match source {
+        CloudSource::Atmosphere if high_layer => (
+            "shaders/volumetric_clouds.wesl",
+            "Colibri Atmospheric Field with high ice sheet",
+        ),
         CloudSource::Atmosphere => (
             "shaders/volumetric_clouds.wesl",
             "Colibri Atmospheric Field V1",
@@ -515,6 +524,8 @@ fn init_pipelines(
                         .then(|| "COLIBRI_ATMOSPHERE".into()),
                     (entry == "march_clouds" && source == CloudSource::Cumulus)
                         .then(|| "COLIBRI_CUMULUS".into()),
+                    (entry == "march_clouds" && high_layer)
+                        .then(|| "CLOUD_HIGH_LAYER".into()),
                     (quality.integration != Integration::V1).then(|| "CLOUD_INTEGRATION_V2".into()),
                     (quality.integration == Integration::Reference)
                         .then(|| "CLOUD_REFERENCE".into()),
@@ -577,6 +588,7 @@ fn init_pipelines(
         upscale,
         march_ids,
         source,
+        top: if high_layer { CIRRUS_ALTITUDE } else { TOP },
         atmospheric: source
             .uses_atmosphere()
             .then(|| FieldPipelines::new(&assets, &cache, &device)),
@@ -692,6 +704,7 @@ fn render_clouds(
         atmospheric_views.as_ref().map(|(_, alpha)| *alpha),
         marching,
         pipelines.quality,
+        pipelines.top,
         &gpu,
         &queue,
     );

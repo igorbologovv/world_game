@@ -12,11 +12,18 @@ use std::time::Instant;
 
 use bevy::{
     diagnostic::{Diagnostic, DiagnosticPath, Diagnostics, RegisterDiagnostic},
+    light::{
+        Atmosphere as OpticalAtmosphere,
+        atmosphere::{PhaseFunction, ScatteringMedium},
+    },
     prelude::*,
     render::{Extract, ExtractSchedule, RenderApp},
     tasks::ComputeTaskPool,
 };
-use world_core::{SurfaceHeights, runtime::WorldReady};
+use world_core::{
+    SurfaceHeights,
+    runtime::{CameraMotion, GridCell, PlanetRoot, ReferenceFrame, WorldCamera, WorldReady},
+};
 
 use super::CloudSource;
 use crate::celestial::{Clock, DAY, PresentationSun, sun_direction_at};
@@ -138,8 +145,91 @@ pub(super) fn install(app: &mut App) {
     }
     app.add_systems(Startup, initialize.after(WorldReady))
         .add_systems(PostUpdate, tick);
+    if CloudSource::selected() == CloudSource::Atmosphere
+        && std::env::var("IGOR_SKY_HAZE").as_deref() == Ok("1")
+    {
+        app.add_systems(
+            PostUpdate,
+            update_haze
+                .after(tick)
+                .after(CameraMotion)
+                .run_if(resource_exists::<PlanetRoot>)
+                .run_if(resource_exists::<Assets<ScatteringMedium>>),
+        );
+    }
     if let Some(render) = app.get_sub_app_mut(RenderApp) {
         render.add_systems(ExtractSchedule, extract);
+    }
+}
+
+struct Haze {
+    humidity: f32,
+    step: u8,
+    term: usize,
+    dry_scattering: Vec3,
+    dry_absorption: Vec3,
+}
+
+fn update_haze(
+    time: Res<Time>,
+    atmosphere: Res<Atmosphere>,
+    root: Res<PlanetRoot>,
+    planet: Query<(&ReferenceFrame, &OpticalAtmosphere)>,
+    views: Query<(&GridCell, &Transform), With<WorldCamera>>,
+    mut mediums: ResMut<Assets<ScatteringMedium>>,
+    mut haze: Local<Option<Haze>>,
+) {
+    let (Ok((frame, optics)), Ok((cell, transform))) = (planet.get(root.entity()), views.single())
+    else {
+        return;
+    };
+    let up = frame
+        .grid_position_double(cell, transform)
+        .normalize_or_zero()
+        .as_vec3();
+    if up == Vec3::ZERO {
+        return;
+    }
+    let alpha = (atmosphere.regional_phase * f64::from(atmosphere.settings.regional_hz)) as f32;
+    let (column, ground) = atmosphere.model.sampled_column(up, alpha);
+    let humidity = column.relative_humidity(ground.max(0.0) + 250.0);
+
+    if haze.is_none() {
+        let Some(medium) = mediums.get(&optics.medium) else {
+            return;
+        };
+        let Some((term, mie)) = medium
+            .terms
+            .iter()
+            .enumerate()
+            .find(|(_, term)| matches!(term.phase, PhaseFunction::Mie { .. }))
+        else {
+            return;
+        };
+        *haze = Some(Haze {
+            humidity,
+            step: 0,
+            term,
+            dry_scattering: mie.scattering,
+            dry_absorption: mie.absorption,
+        });
+    }
+    let haze = haze.as_mut().unwrap();
+    let response = 1.0 - (-time.delta_secs() / 3.0).exp();
+    haze.humidity = haze.humidity.lerp(humidity, response);
+    // Hygroscopic particles grow at higher humidity. Quantizing the response
+    // avoids regenerating Bevy's medium textures for imperceptible changes.
+    let growth = ((haze.humidity - 0.48) / (0.94 - 0.48)).clamp(0.0, 1.0);
+    let step = (64.0 * growth * growth * (3.0 - 2.0 * growth)).round() as u8;
+    if step == haze.step {
+        return;
+    }
+    if let Some(mut medium) = mediums.get_mut(&optics.medium) {
+        let mie = &mut medium.terms[haze.term];
+        let wetness = f32::from(step) / 64.0;
+        mie.scattering = haze.dry_scattering + Vec3::splat(22.0e-6 * wetness);
+        mie.absorption = haze.dry_absorption + Vec3::splat(2.4e-6 * wetness);
+        haze.step = step;
     }
 }
 

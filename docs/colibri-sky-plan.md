@@ -328,6 +328,60 @@ level) and 4 (crisp horizon). Stage 1 (high layer and haze) and Stage 2
 - Done when: a clear-low-level sky with thin cirrus and horizon haze looks
   like the references from all ground poses; cost ≤ 0.5 ms.
 
+`IGOR_SKY_HIGH_LAYER=1` enables the 10 km ice sheet for the default Atmospheric
+Field source. With the flag unset, the field still renders its original
+volumetric ice deck. The sheet uses filtered ice mixing ratio for coverage and
+optical depth, upper-level wind displacement for its texture, and the existing
+atmosphere for solar transmission and aerial perspective.
+
+`IGOR_SKY_HAZE=1` enables humidity-dependent Mie scattering for the default
+Atmospheric Field source. This flag is independent of the high layer. It uses
+relative humidity 250 m above the local mean surface and the existing Bevy
+aerosol falloff. The default atmosphere is used when the flag is unset.
+
+Matched `./run.sh --spawn palm-coast` GPU profile on Radeon RX 6750 XT
+(Vulkan/RADV, 1280×720 window, 640×360 cloud buffer, frozen weather). The
+near-noon spawn pose stayed fixed. Each column is the median of 20 one-second
+diagnostic samples. The combined row uses the sum of the four passes per
+sample before taking the median.
+
+| GPU time (ms) | Both flags off | Both flags on |
+| --- | ---: | ---: |
+| Cloud rendering | 0.660 | 0.488 |
+| Atmosphere LUTs | 0.391 | 0.390 |
+| Sky draw | 0.050 | 0.050 |
+| Atmosphere environment | 0.007 | 0.007 |
+| Combined | 1.108 | 0.935 |
+
+The net measured change was −0.173 ms at this pose, within the 0.5 ms
+incremental budget. The thin sheet replaces the older ice march and shares
+the low-cloud pass. The timing includes that replacement and measures the
+steady atmosphere, with humidity fixed. The launcher reported a missing
+local `.igor-cache/colibri-tropical-hd/models/island-tree.glb` in both runs,
+so these measurements cover the scene rendered by this worktree.
+
+The 1280×720 Vulkan sweep also passed at the shoreline, looking up, backlit,
+and from flight altitude. In the four matched sweep poses, the sum of the
+same pass medians was 0.439–0.605 ms lower with both flags enabled. The fixed
+sunset sweep passed with the sun 3° above the horizon. Workspace `cargo check`
+and all 35 terrain and client tests passed, including a run with both flags
+enabled. F6 cycled volumetric, legacy, and clear sky in the live client.
+
+At Palm Coast near noon and in the afternoon, thin streaks are visible through
+blue openings between the lower clouds. The haze softens contrast in the
+lowest part of the sky on the shoreline comparison, while the waterline
+remains distinct. The high streaks take on warmer light toward the evening
+sun. The morning flight and matched 2.35 km sweep show that the thin blue
+horizon line seen through the lower cloud deck in the baseline is still
+visible with both flags enabled.
+
+Captures are in `target/sky-1-captures/both/`, `final-ground/`, and
+`final-sunset/` under the same captures directory. Launch logs are in
+`target/sky-1-logs/baseline.log` and `target/sky-1-logs/both.log`.
+Visual acceptance is pending. The seeded Palm Coast views still contain
+substantial low cloud, and this worktree has no `target/sky-references/`
+photographs for judging the clear-low-level case from all ground poses.
+
 ### Stage 2 — Fair-weather cumulus field
 
 - Evaluate `IGOR_CLOUD_TYPE=cumulus` against rules 1–3. Decide: improve it, or

@@ -65,13 +65,7 @@ impl Column {
             // Humidity of the air available to entrain, estimated from the
             // environmental column below cloud base. The undiluted core is
             // represented independently by the condensate.
-            let h = base * 0.55;
-            let vapor = self.thermo.z * (-h / 6_200.0).exp();
-            let cap = saturation(
-                self.thermo.x - LAPSE * h,
-                self.thermo.y * (-h / 8_350.0).exp(),
-            );
-            let humidity = (vapor / cap).clamp(0.0, 1.0);
+            let humidity = self.relative_humidity(base * 0.55);
             let uplift = ((self.lift + 0.12) / 0.55).clamp(0.0, 1.0);
             let ventilation = (self.wind.length() / MAX_WIND).clamp(0.0, 1.0);
             let activity = (0.38 * uplift + 0.42 * humidity + 0.20 * ventilation).clamp(0.0, 1.0);
@@ -84,6 +78,15 @@ impl Column {
         }
         let drift = (self.drift * 2.0).round() * (0.0005 * (liquid + ice));
         [weather, drift.extend(0.0)]
+    }
+
+    pub(super) fn relative_humidity(self, height: f32) -> f32 {
+        let vapor = self.thermo.z * (-height / 6_200.0).exp();
+        let cap = saturation(
+            self.thermo.x - LAPSE * height,
+            self.thermo.y * (-height / 8_350.0).exp(),
+        );
+        (vapor / cap).clamp(0.0, 1.0)
     }
 
     pub fn field(self, up: Vec3, height: f32, ground: f32) -> (Vec4, Vec3) {
