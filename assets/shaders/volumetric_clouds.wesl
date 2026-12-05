@@ -664,8 +664,8 @@ fn high_cloud(line: SphereLine, ray: Ray, hit: f32, limit: f32) -> vec4<f32> {
     // advected_detail applies the Atmospheric Field's height-dependent shear.
     let q = skew(advected_detail(p, width, w.x + w.y));
     let bands = noise(q * vec3<f32>(0.23, 1.0, 0.48), 42000.0, width).r;
-    let filaments = noise(q * vec3<f32>(0.13, 1.0, 0.58)
-        + vec3<f32>(4710.0, 930.0, 7240.0), 11000.0, width).a;
+    let filaments = noise(q * vec3<f32>(0.12, 1.0, 0.44)
+        + vec3<f32>(4710.0, 930.0, 7240.0), 5600.0, width).a;
     let thickness = cirrus_optical_depth(w.y, bands, filaments);
     let alpha = (1.0 - exp(-thickness * airmass)) * smoothstep(0.006, 0.065, crossing)
         * smoothstep(0.0, 150.0, hit);
