@@ -164,6 +164,12 @@ remaining issues.
 - Done when: a clear-low-level sky with thin cirrus and horizon haze looks
   like the references from all ground poses; cost ≤ 0.5 ms.
 
+`IGOR_SKY_HIGH_LAYER=1` enables the 10 km ice sheet for the default Atmospheric
+Field source. With the flag unset, the field still renders its original
+volumetric ice deck. The sheet uses filtered ice mixing ratio for coverage and
+optical depth, upper-level wind displacement for its texture, and the existing
+atmosphere for solar transmission and aerial perspective.
+
 ### Stage 2 — Fair-weather cumulus field
 
 - Evaluate `IGOR_CLOUD_TYPE=cumulus` against rules 1–3. Decide: improve it, or

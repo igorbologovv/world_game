@@ -5,6 +5,8 @@ import super::cloud_cumulus::cumulus_extinction;
 @if(CLOUD_REFERENCE_VOLUME)
 import super::cloud_volume::{volume_direction, volume_eye, volume_optical_depth, volume_sample, volume_span, volume_voxel_step};
 import super::cloud_diagnostics::{CloudDebug, diagnostic_color, diagnostic_overlay};
+@if(CLOUD_HIGH_LAYER)
+import super::cloud_high_layer::cirrus_optical_depth;
 
 @group(1) @binding(0) var shape_field: texture_3d<f32>;
 @group(1) @binding(1) var shape_sampler: sampler;
@@ -418,26 +420,30 @@ fn scattered_light(
         let local_top = cloud.layers.x + profile.y + 180.0;
         let liquid_top = select(cloud.layers.y, min(cloud.layers.y, local_top), zenith > 0.60);
         let liquid_exit = sphere_span(sun_line, liquid_top);
+        @if(!CLOUD_HIGH_LAYER)
         let ice_exit = sphere_span(sun_line, cloud.layers.w);
+        @if(!CLOUD_HIGH_LAYER)
         let ice_base = sphere_span(sun_line, cloud.layers.z);
         // In daylight the sun ray climbs monotonically through both decks.
         // Near the terminator it can enter the same deck on both sides of the tangent.
         var liquid = vec4<f32>(0.0, min(liquid_exit.y, 45000.0), 0.0, 0.0);
+        @if(!CLOUD_HIGH_LAYER)
         var ice = vec4<f32>(max(ice_base.y, 0.0), min(ice_exit.y, 45000.0), 0.0, 0.0);
         if zenith < 0.0 {
             liquid = shell_spans(liquid_exit, sphere_span(sun_line, cloud.layers.x), 45000.0);
+            @if(!CLOUD_HIGH_LAYER)
             ice = shell_spans(ice_exit, ice_base, 45000.0);
         }
-        @if(!COLIBRI_CUMULUS)
+        @if(!COLIBRI_CUMULUS && !CLOUD_HIGH_LAYER)
         optical = shadow_span(p, liquid.xy, footprint, w, profile, sample.mass, false)
             + shadow_span(p, ice.xy, footprint, w, profile, -1.0, true);
-        @if(COLIBRI_CUMULUS)
+        @if(COLIBRI_CUMULUS || CLOUD_HIGH_LAYER)
         optical = shadow_span(p, liquid.xy, footprint, w, profile, sample.mass, false);
         if zenith < 0.0 {
-            @if(!COLIBRI_CUMULUS)
+            @if(!COLIBRI_CUMULUS && !CLOUD_HIGH_LAYER)
             optical += shadow_span(p, liquid.zw, footprint, w, profile, sample.mass, false)
                 + shadow_span(p, ice.zw, footprint, w, profile, -1.0, true);
-            @if(COLIBRI_CUMULUS)
+            @if(COLIBRI_CUMULUS || CLOUD_HIGH_LAYER)
             optical += shadow_span(p, liquid.zw, footprint, w, profile, sample.mass, false);
         }
     }
@@ -638,6 +644,50 @@ fn aerial_perspective(line: SphereLine, ray: vec3<f32>, hit: f32, radiance: vec3
     return radiance * transmission + (1.0 - transmission) * haze;
 }
 
+@if(CLOUD_HIGH_LAYER)
+fn high_cloud(line: SphereLine, ray: Ray, hit: f32, limit: f32) -> vec4<f32> {
+    if hit <= 0.0 || hit > limit {
+        return vec4<f32>(0.0);
+    }
+    let p = cloud.eye.xyz + ray.direction * hit;
+    let up = normalize(p);
+    let crossing = abs(dot(up, ray.direction));
+    // The projected footprint widens at a grazing angle. Fade the sheet at
+    // the tangent, where a zero-thickness shell would otherwise show a rim.
+    let airmass = 1.0 / max(crossing, 0.19);
+    let width = max(60.0, ray.footprint * hit * airmass);
+    let w = weather(p, width);
+    if w.y <= 0.003 {
+        return vec4<f32>(0.0);
+    }
+    // The cache already transports detail with the weather clock.
+    // advected_detail applies the Atmospheric Field's height-dependent shear.
+    let q = skew(advected_detail(p, width, w.x + w.y));
+    let bands = noise(q * vec3<f32>(0.23, 1.0, 0.48), 42000.0, width).r;
+    let filaments = noise(q * vec3<f32>(0.13, 1.0, 0.58)
+        + vec3<f32>(4710.0, 930.0, 7240.0), 11000.0, width).a;
+    let thickness = cirrus_optical_depth(w.y, bands, filaments);
+    let alpha = (1.0 - exp(-thickness * airmass)) * smoothstep(0.006, 0.065, crossing)
+        * smoothstep(0.0, 150.0, hit);
+    if alpha < 0.001 {
+        return vec4<f32>(0.0);
+    }
+
+    let sun = cloud.sun.xyz;
+    let sun_up = dot(up, sun);
+    let radius = cloud.layers.w;
+    let ground = cloud.radii.x;
+    let horizon = -sqrt((radius - ground) * (radius + ground)) / radius;
+    let daylight = smoothstep(horizon - 0.009, horizon + 0.014, sun_up);
+    let sky = smoothstep(-0.15, 0.40, sun_up);
+    let fill = mix(vec3<f32>(0.0018, 0.0030, 0.0070), vec3<f32>(0.035, 0.044, 0.060), sky);
+    let cosine = dot(ray.direction, sun);
+    let phase = 0.64 * hg(cosine, 0.40) + 0.14 * hg(cosine, 0.80);
+    let direct = air_transmission(radius, max(sun_up, horizon)) * (daylight * phase);
+    let light = aerial_perspective(line, ray.direction, hit, cloud.sunlight.rgb * (fill + direct));
+    return vec4<f32>(light * alpha, alpha);
+}
+
 fn march_jitter(pixel: vec2<u32>, footprint: f32) -> f32 {
     let orbital = smoothstep(800.0, 3600.0, footprint);
     if orbital >= 1.0 {
@@ -677,6 +727,8 @@ fn march_clouds(input: FullscreenVertexOutput) -> Fragment {
     var outer: vec2<f32>;
     var liquid: vec4<f32>;
     var ice: vec4<f32>;
+    @if(CLOUD_HIGH_LAYER)
+    var high_limit = 0.0;
     var local = vec3<f32>(0.0);
     @if(CLOUD_REFERENCE_VOLUME) {
         local = volume_direction(direction);
@@ -707,7 +759,10 @@ fn march_clouds(input: FullscreenVertexOutput) -> Fragment {
         if limit <= gap {
             return clear;
         }
+        @if(!CLOUD_HIGH_LAYER)
         ice = shell_spans(outer, sphere_span(line, cloud.layers.z), limit);
+        @if(CLOUD_HIGH_LAYER)
+        high_limit = limit;
         liquid = shell_spans(
             sphere_span(line, cloud.layers.y),
             sphere_span(line, cloud.layers.x), limit,
@@ -731,11 +786,11 @@ fn march_clouds(input: FullscreenVertexOutput) -> Fragment {
     let jitter = march_jitter(vec2<u32>(input.position.xy), max(outer.x, 0.0) * footprint);
     let ray = Ray(direction, footprint, phase, jitter, local);
     var result = Integral(vec3<f32>(0.0), 1.0, 0.0, CloudDebug(0.0, 0.0, 0.0, 0.0, 0.0));
-    @if(!COLIBRI_CUMULUS && !CLOUD_REFERENCE_VOLUME)
+    @if(!COLIBRI_CUMULUS && !CLOUD_REFERENCE_VOLUME && !CLOUD_HIGH_LAYER)
     march(ray, ice.xy, true, &result);
     march(ray, liquid.xy, false, &result);
     march(ray, liquid.zw, false, &result);
-    @if(!COLIBRI_CUMULUS && !CLOUD_REFERENCE_VOLUME)
+    @if(!COLIBRI_CUMULUS && !CLOUD_REFERENCE_VOLUME && !CLOUD_HIGH_LAYER)
     march(ray, ice.zw, true, &result);
     let alpha = 1.0 - result.transmission;
     @if(CLOUD_DIAGNOSTICS && !CLOUD_INTEGRATION_V2)
@@ -743,10 +798,35 @@ fn march_clouds(input: FullscreenVertexOutput) -> Fragment {
         return Fragment(diagnostic_color(cloud.frame.z, result.debug, result.transmission),
             vec2<f32>(result.hit / max(alpha, 0.001) * -p_view.z, depth));
     }
+    @if(CLOUD_HIGH_LAYER) {
+        // Looking outward from below the sheet reaches only the far root.
+        // Looking down from space can place ice on both sides of the liquid deck.
+        let front = high_cloud(line, ray, outer.x, high_limit);
+        var back = vec4<f32>(0.0);
+        if result.transmission * (1.0 - front.a) > WEIGHT_CUTOFF {
+            back = high_cloud(line, ray, outer.y, high_limit);
+        }
+        let low_hit = result.hit / max(alpha, 0.001);
+        var low = vec4<f32>(0.0);
+        if alpha >= 0.001 {
+            let light = aerial_perspective(line, direction, low_hit, result.radiance / alpha);
+            low = vec4<f32>(light * alpha, alpha);
+        }
+        let low_weight = 1.0 - front.a;
+        let back_weight = low_weight * (1.0 - low.a);
+        let color = front + low_weight * low + back_weight * back;
+        let hit = (front.a * outer.x + low_weight * low.a * low_hit + back_weight * back.a * outer.y)
+            / max(color.a, 0.001);
+        return Fragment(color, vec2<f32>(hit * -p_view.z, depth));
+    }
+    @if(!CLOUD_HIGH_LAYER)
     if alpha < 0.001 {
         return clear;
     }
+    @if(!CLOUD_HIGH_LAYER)
     let hit = result.hit / alpha;
+    @if(!CLOUD_HIGH_LAYER)
     let radiance = aerial_perspective(line, direction, hit, result.radiance / alpha);
+    @if(!CLOUD_HIGH_LAYER)
     return Fragment(vec4<f32>(radiance * alpha, alpha), vec2<f32>(hit * -p_view.z, depth));
 }
