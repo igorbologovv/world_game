@@ -1,8 +1,12 @@
 import super::cloud_view::cloud;
+import super::volumetric_clouds::{air_transmission, hg};
+@if(!CLOUD_LES)
 import super::volumetric_clouds::{
-    air_transmission, atmospheric_drift, cumulus_height, cumulus_sample, hg, liquid_profile,
+    atmospheric_drift, cumulus_height, cumulus_sample, liquid_profile,
     shell_spans, sphere_line, sphere_span, weather,
 };
+@if(CLOUD_LES)
+import super::cloud_les::{les_direction, les_optical_depth};
 
 struct LightDepth {
     sun: f32,
@@ -15,6 +19,7 @@ struct CloudLight {
     direct: vec3<f32>,
 }
 
+@if(!CLOUD_LES)
 struct ShadowColumn {
     weather: vec4<f32>,
     profile: vec2<f32>,
@@ -23,12 +28,14 @@ struct ShadowColumn {
 
 // Three-point Gauss–Legendre quadrature mapped toward the lit sample.
 // Each pair gives a distance fraction and a normalized integration weight.
+@if(!CLOUD_LES)
 const NEAR_SUN: array<vec2<f32>, 3> = array<vec2<f32>, 3>(
     vec2<f32>(0.0705124, 0.1834701),
     vec2<f32>(0.3810243, 0.4274733),
     vec2<f32>(0.8331945, 0.3890566),
 );
 
+@if(!CLOUD_LES)
 fn extinction_at(p: vec3<f32>, width: f32, detail: bool, column: ShadowColumn, distance: f32) -> f32 {
     @if(CLOUD_REFERENCE)
     let local = false;
@@ -52,6 +59,7 @@ fn extinction_at(p: vec3<f32>, width: f32, detail: bool, column: ShadowColumn, d
     return cumulus_sample(p, radius, w, h, flow, width, detail).extinction;
 }
 
+@if(!CLOUD_LES)
 fn light_depth(p: vec3<f32>) -> LightDepth {
     let radius = length(p);
     let up = p / radius;
@@ -151,6 +159,17 @@ fn light_depth(p: vec3<f32>) -> LightDepth {
         }
     }
     return LightDepth(solar, sky, taps);
+}
+
+@if(CLOUD_LES)
+fn light_depth(p: vec3<f32>, local: vec3<f32>) -> LightDepth {
+    @if(CLOUD_REFERENCE)
+    let spacing = 3.75 / f32(cloud.frame.w >> 16u);
+    @if(!CLOUD_REFERENCE)
+    let spacing = 1.10;
+    let solar = les_optical_depth(local, les_direction(cloud.sun.xyz), spacing);
+    let sky = les_optical_depth(local, les_direction(normalize(p)), spacing);
+    return LightDepth(solar.x, sky.x, solar.y + sky.y);
 }
 
 fn scatter_cloud_light(p: vec3<f32>, h: f32, cosine: f32, optical: vec2<f32>) -> CloudLight {

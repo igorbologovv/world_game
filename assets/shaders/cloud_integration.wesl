@@ -1,9 +1,10 @@
 import bevy_core_pipeline::fullscreen_vertex_shader::FullscreenVertexOutput;
 import super::cloud_view::{cloud, view_ray, scene_view_depth, orbital_cloud_weight, NO_OCCLUDER};
-import super::volumetric_clouds::{
-    Fragment, SphereLine, aerial_perspective, density, liquid_profile, shell_spans, sphere_line,
-    sphere_span, weather,
-};
+import super::volumetric_clouds::{Fragment, SphereLine, aerial_perspective, sphere_line, sphere_span};
+@if(!CLOUD_LES)
+import super::volumetric_clouds::{density, liquid_profile, shell_spans, weather};
+@if(CLOUD_LES)
+import super::cloud_les::{les_direction, les_eye, les_sample, les_span, les_voxel_step};
 import super::cloud_lighting::{light_depth, scatter_cloud_light};
 import super::cloud_diagnostics::{CloudDebug, diagnostic_color, diagnostic_overlay};
 
@@ -13,6 +14,7 @@ struct CameraRay {
     direction: vec3<f32>,
     angular_width: f32,
     cosine: f32,
+    local: vec3<f32>,
 }
 
 struct FieldPoint {
@@ -42,6 +44,18 @@ fn pixel_width(ray: CameraRay, t: f32) -> f32 {
     return max(12.0, 1.13 * ray.angular_width * t);
 }
 
+@if(CLOUD_LES)
+fn cloud_point(ray: CameraRay, t: f32, result: ptr<function, RayIntegral>) -> FieldPoint {
+    let local = les_eye() + t * ray.local;
+    let extinction = les_sample(local);
+    @if(CLOUD_DIAGNOSTICS) {
+        (*result).debug.view_samples += 1.0;
+        (*result).debug.density = max((*result).debug.density, extinction);
+    }
+    return FieldPoint(extinction, saturate(local.z / cloud.les_size.z), 0.0);
+}
+
+@if(!CLOUD_LES)
 fn cloud_point(ray: CameraRay, t: f32, result: ptr<function, RayIntegral>) -> FieldPoint {
     let p = cloud.eye.xyz + ray.direction * t;
     let radius = length(p);
@@ -64,6 +78,9 @@ fn cloud_point(ray: CameraRay, t: f32, result: ptr<function, RayIntegral>) -> Fi
 }
 
 fn sample_light(ray: CameraRay, t: f32, result: ptr<function, RayIntegral>) -> vec2<f32> {
+    @if(CLOUD_LES)
+    let optical = light_depth(cloud.eye.xyz + ray.direction * t, les_eye() + t * ray.local);
+    @if(!CLOUD_LES)
     let optical = light_depth(cloud.eye.xyz + ray.direction * t);
     @if(CLOUD_DIAGNOSTICS) {
         (*result).debug.sun_samples += optical.taps;
@@ -78,6 +95,9 @@ fn light_on_segment(
     @if(CLOUD_REFERENCE)
     return sample_light(ray, t, result);
     @if(!CLOUD_REFERENCE) {
+        @if(CLOUD_LES)
+        let spacing = 1.5 * les_voxel_step(ray.local);
+        @if(!CLOUD_LES)
         let spacing = clamp(177.0 + 1.12 * pixel_width(ray, t), 180.0, 800.0);
         if t > (*knots).far_t {
             let reuse = t - (*knots).far_t <= spacing;
@@ -139,76 +159,103 @@ fn integrate_cloud(ray: CameraRay, span: vec2<f32>, orbital: f32, result: ptr<fu
     let budget = cloud.frame.w & 65535u;
     @if(!CLOUD_REFERENCE)
     let budget = 144u;
+    @if(!CLOUD_LES)
     let ratio = exp(3.9 / f32(budget)) - 1.0;
+    @if(!CLOUD_LES)
     let offset = span_length / (exp(3.9) - 1.0);
     var knots = LightInterval(-1e9, -1e9, vec2<f32>(0.0), vec2<f32>(0.0));
     var start = span.x;
     var a = cloud_point(ray, start, result);
-    var previous_difference = 0.0;
-    for (var i = 0u; i < budget; i += 1u) {
-        let width = pixel_width(ray, start);
-        let floor = (start - span.x + offset) * ratio;
+    @if(CLOUD_LES) {
         @if(CLOUD_REFERENCE)
-        let step = max(floor, mix(max(18.0, width * 0.37), span_length / (0.25 * f32(budget)), orbital));
+        let spacing = 0.375;
         @if(!CLOUD_REFERENCE)
-        let transition = smoothstep(0.00013, 0.00085, previous_difference);
-        @if(!CLOUD_REFERENCE)
-        let smooth_step = max(48.0 + min(start * 0.0036, 105.0), 0.79 * width);
-        @if(!CLOUD_REFERENCE)
-        let adaptive = max(smooth_step * mix(select(1.32, 1.50, a.extinction < 0.00001), 0.57, transition),
-            min(a.clearance * 0.72, 1400.0));
-        @if(!CLOUD_REFERENCE)
-        let step = max(floor, mix(adaptive, span_length / 28.0, orbital));
-        let end = min(start + step, span.y);
-        @if(CLOUD_REFERENCE)
-        let b = cloud_point(ray, end, result);
-        @if(CLOUD_REFERENCE)
-        let middle_point = b;
-        @if(CLOUD_REFERENCE)
-        let split = false;
-        @if(!CLOUD_REFERENCE)
-        var b = a;
-        @if(!CLOUD_REFERENCE)
-        var middle_point = a;
-        @if(!CLOUD_REFERENCE)
-        var split = false;
-        @if(!CLOUD_REFERENCE)
-        for (var probe = 0u; probe < 2u; probe += 1u) {
-            let t = select(end, 0.5 * (start + end), probe == 1u);
-            let point = cloud_point(ray, t, result);
-            if probe == 1u {
-                middle_point = point;
-            } else {
-                b = point;
-                split = orbital < 0.99 && end - start > max(38.0, width * 0.67)
-                    && (abs(a.extinction - b.extinction) * (end - start) > 0.085
-                        || (a.extinction + b.extinction < 0.00002
-                            && min(a.clearance, b.clearance) < 70.0 && end - start > 100.0));
-                if !split {
-                    break;
+        let spacing = 0.75;
+        let step = max(span_length / f32(budget), spacing * les_voxel_step(ray.local));
+        for (var i = 0u; i < budget; i += 1u) {
+            let end = min(span.x + f32(i + 1u) * step, span.y);
+            let b = cloud_point(ray, end, result);
+            @if(CLOUD_DIAGNOSTICS)
+            let density_only = cloud.frame.z == 1u;
+            @if(!CLOUD_DIAGNOSTICS)
+            let density_only = false;
+            if !density_only {
+                integrate_segment(ray, vec2<f32>(start, end), a, b, span.y, &knots, result);
+            }
+            if (*result).transmission < CUT_OFF || end >= span.y {
+                break;
+            }
+            a = b;
+            start = end;
+        }
+    }
+    @if(!CLOUD_LES) {
+        var previous_difference = 0.0;
+        for (var i = 0u; i < budget; i += 1u) {
+            let width = pixel_width(ray, start);
+            let floor = (start - span.x + offset) * ratio;
+            @if(CLOUD_REFERENCE)
+            let step = max(floor, mix(max(18.0, width * 0.37), span_length / (0.25 * f32(budget)), orbital));
+            @if(!CLOUD_REFERENCE)
+            let transition = smoothstep(0.00013, 0.00085, previous_difference);
+            @if(!CLOUD_REFERENCE)
+            let smooth_step = max(48.0 + min(start * 0.0036, 105.0), 0.79 * width);
+            @if(!CLOUD_REFERENCE)
+            let adaptive = max(smooth_step * mix(select(1.32, 1.50, a.extinction < 0.00001), 0.57, transition),
+                min(a.clearance * 0.72, 1400.0));
+            @if(!CLOUD_REFERENCE)
+            let step = max(floor, mix(adaptive, span_length / 28.0, orbital));
+            let end = min(start + step, span.y);
+            @if(CLOUD_REFERENCE)
+            let b = cloud_point(ray, end, result);
+            @if(CLOUD_REFERENCE)
+            let middle_point = b;
+            @if(CLOUD_REFERENCE)
+            let split = false;
+            @if(!CLOUD_REFERENCE)
+            var b = a;
+            @if(!CLOUD_REFERENCE)
+            var middle_point = a;
+            @if(!CLOUD_REFERENCE)
+            var split = false;
+            @if(!CLOUD_REFERENCE)
+            for (var probe = 0u; probe < 2u; probe += 1u) {
+                let t = select(end, 0.5 * (start + end), probe == 1u);
+                let point = cloud_point(ray, t, result);
+                if probe == 1u {
+                    middle_point = point;
+                } else {
+                    b = point;
+                    split = orbital < 0.99 && end - start > max(38.0, width * 0.67)
+                        && (abs(a.extinction - b.extinction) * (end - start) > 0.085
+                            || (a.extinction + b.extinction < 0.00002
+                                && min(a.clearance, b.clearance) < 70.0 && end - start > 100.0));
+                    if !split {
+                        break;
+                    }
                 }
             }
-        }
-        previous_difference = abs(a.extinction - b.extinction);
-        var left = a;
-        var left_t = start;
-        for (var part = select(1u, 0u, split); part < 2u; part += 1u) {
-            var right_t = end;
-            var right = b;
-            if part == 0u {
-                right_t = (start + end) * 0.5;
-                right = middle_point;
+            previous_difference = abs(a.extinction - b.extinction);
+            var left = a;
+            var left_t = start;
+            for (var part = select(1u, 0u, split); part < 2u; part += 1u) {
+                var right_t = end;
+                var right = b;
+                if part == 0u {
+                    right_t = (start + end) * 0.5;
+                    right = middle_point;
+                }
+                integrate_segment(ray, vec2<f32>(left_t, right_t), left, right, span.y, &knots, result);
+                previous_difference = max(previous_difference, abs(right.extinction - left.extinction));
+                left = right;
+                left_t = right_t;
             }
-            integrate_segment(ray, vec2<f32>(left_t, right_t), left, right, span.y, &knots, result);
-            previous_difference = max(previous_difference, abs(right.extinction - left.extinction));
-            left = right;
-            left_t = right_t;
+            if (*result).transmission < CUT_OFF || end >= span.y - 0.125 {
+                break;
+            }
+            a = b;
+            start = end;
         }
-        if (*result).transmission < CUT_OFF || end >= span.y - 0.125 {
-            break;
-        }
-        a = b;
-        start = end;
     }
 }
 
@@ -252,21 +299,32 @@ fn march_clouds(input: FullscreenVertexOutput) -> Fragment {
         clear.radiance = diagnostic_color(cloud.frame.z, no_values, 1.0);
     }
     let line = sphere_line(cloud.eye.xyz, cloud.eye.w, direction);
-    let outer = sphere_span(line, cloud.layers.y);
     let scene_limit = depth / -p_view.z;
-    if outer.y <= 0.0 || (orbital == 0.0 && outer.x > scene_limit) {
-        return clear;
-    }
-    let ground = sphere_span(line, cloud.radii.y);
-    var limit = mix(min(scene_limit, outer.y), outer.y, orbital);
-    if ground.x > 0.0 {
-        limit = min(limit, ground.x);
-    }
-    let spans = shell_spans(outer, sphere_span(line, cloud.layers.x), limit);
-    let ray = CameraRay(direction, angular_width, dot(direction, cloud.sun.xyz));
     var result = RayIntegral(vec3<f32>(0.0), 1.0, 0.0, 0.0, no_values);
-    for (var i = 0u; i < 2u; i += 1u) {
-        integrate_cloud(ray, select(spans.xy, spans.zw, i != 0u), orbital, &result);
+    @if(CLOUD_LES) {
+        let local = les_direction(direction);
+        let ground = sphere_span(line, cloud.radii.y).x;
+        let limit = select(scene_limit, min(scene_limit, ground), ground > 0.0);
+        let span = les_span(les_eye(), local, limit);
+        if span.y <= span.x { return clear; }
+        let ray = CameraRay(direction, angular_width, dot(direction, cloud.sun.xyz), local);
+        integrate_cloud(ray, span, orbital, &result);
+    }
+    @if(!CLOUD_LES) {
+        let outer = sphere_span(line, cloud.layers.y);
+        if outer.y <= 0.0 || (orbital == 0.0 && outer.x > scene_limit) {
+            return clear;
+        }
+        let ground = sphere_span(line, cloud.radii.y);
+        var limit = mix(min(scene_limit, outer.y), outer.y, orbital);
+        if ground.x > 0.0 {
+            limit = min(limit, ground.x);
+        }
+        let spans = shell_spans(outer, sphere_span(line, cloud.layers.x), limit);
+        let ray = CameraRay(direction, angular_width, dot(direction, cloud.sun.xyz), vec3<f32>(0.0));
+        for (var i = 0u; i < 2u; i += 1u) {
+            integrate_cloud(ray, select(spans.xy, spans.zw, i != 0u), orbital, &result);
+        }
     }
     let alpha = 1.0 - result.transmission;
     @if(CLOUD_DIAGNOSTICS)

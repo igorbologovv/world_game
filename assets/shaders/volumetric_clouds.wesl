@@ -2,6 +2,8 @@ import bevy_core_pipeline::fullscreen_vertex_shader::FullscreenVertexOutput;
 import super::cloud_view::{cloud, view_ray, scene_view_depth, orbital_cloud_weight, NO_OCCLUDER};
 @if(COLIBRI_CUMULUS)
 import super::cloud_cumulus::cumulus_extinction;
+@if(CLOUD_LES)
+import super::cloud_les::{les_direction, les_eye, les_optical_depth, les_sample, les_span, les_voxel_step};
 import super::cloud_diagnostics::{CloudDebug, diagnostic_color, diagnostic_overlay};
 
 @group(1) @binding(0) var shape_field: texture_3d<f32>;
@@ -31,6 +33,7 @@ struct Ray {
     footprint: f32,
     phase: vec2<f32>,
     jitter: f32,
+    local: vec3<f32>,
 }
 
 struct Integral {
@@ -387,7 +390,7 @@ fn shadow_span(
 
 fn scattered_light(
     p: vec3<f32>, radius: f32, sample: Sample, footprint: f32, w: vec4<f32>, profile: vec2<f32>,
-    phase: vec2<f32>,
+    phase: vec2<f32>, local: vec3<f32>,
 ) -> LightProbe {
     let sun = cloud.sun.xyz;
     let zenith = dot(p / radius, sun);
@@ -403,31 +406,40 @@ fn scattered_light(
         return LightProbe(sun_rgb * ambient, vec3<f32>(0.0), 0.0, 0.0);
     }
 
-    let sun_line = sphere_line(p, radius, sun);
-    let local_top = cloud.layers.x + profile.y + 180.0;
-    let liquid_top = select(cloud.layers.y, min(cloud.layers.y, local_top), zenith > 0.60);
-    let liquid_exit = sphere_span(sun_line, liquid_top);
-    let ice_exit = sphere_span(sun_line, cloud.layers.w);
-    let ice_base = sphere_span(sun_line, cloud.layers.z);
-    // In daylight the sun ray climbs monotonically through both decks.
-    // Near the terminator it can enter the same deck on both sides of the tangent.
-    var liquid = vec4<f32>(0.0, min(liquid_exit.y, 45000.0), 0.0, 0.0);
-    var ice = vec4<f32>(max(ice_base.y, 0.0), min(ice_exit.y, 45000.0), 0.0, 0.0);
-    if zenith < 0.0 {
-        liquid = shell_spans(liquid_exit, sphere_span(sun_line, cloud.layers.x), 45000.0);
-        ice = shell_spans(ice_exit, ice_base, 45000.0);
+    var optical = vec2<f32>(0.0);
+    @if(CLOUD_LES) {
+        var spacing = 1.65;
+        @if(CLOUD_DIAGNOSTICS && !CLOUD_INTEGRATION_V2)
+        if (cloud.frame.w & 2u) != 0u { spacing = 0.70; }
+        optical = les_optical_depth(local, les_direction(sun), spacing);
     }
-    @if(!COLIBRI_CUMULUS)
-    var optical = shadow_span(p, liquid.xy, footprint, w, profile, sample.mass, false)
-        + shadow_span(p, ice.xy, footprint, w, profile, -1.0, true);
-    @if(COLIBRI_CUMULUS)
-    var optical = shadow_span(p, liquid.xy, footprint, w, profile, sample.mass, false);
-    if zenith < 0.0 {
+    @if(!CLOUD_LES) {
+        let sun_line = sphere_line(p, radius, sun);
+        let local_top = cloud.layers.x + profile.y + 180.0;
+        let liquid_top = select(cloud.layers.y, min(cloud.layers.y, local_top), zenith > 0.60);
+        let liquid_exit = sphere_span(sun_line, liquid_top);
+        let ice_exit = sphere_span(sun_line, cloud.layers.w);
+        let ice_base = sphere_span(sun_line, cloud.layers.z);
+        // In daylight the sun ray climbs monotonically through both decks.
+        // Near the terminator it can enter the same deck on both sides of the tangent.
+        var liquid = vec4<f32>(0.0, min(liquid_exit.y, 45000.0), 0.0, 0.0);
+        var ice = vec4<f32>(max(ice_base.y, 0.0), min(ice_exit.y, 45000.0), 0.0, 0.0);
+        if zenith < 0.0 {
+            liquid = shell_spans(liquid_exit, sphere_span(sun_line, cloud.layers.x), 45000.0);
+            ice = shell_spans(ice_exit, ice_base, 45000.0);
+        }
         @if(!COLIBRI_CUMULUS)
-        optical += shadow_span(p, liquid.zw, footprint, w, profile, sample.mass, false)
-            + shadow_span(p, ice.zw, footprint, w, profile, -1.0, true);
+        optical = shadow_span(p, liquid.xy, footprint, w, profile, sample.mass, false)
+            + shadow_span(p, ice.xy, footprint, w, profile, -1.0, true);
         @if(COLIBRI_CUMULUS)
-        optical += shadow_span(p, liquid.zw, footprint, w, profile, sample.mass, false);
+        optical = shadow_span(p, liquid.xy, footprint, w, profile, sample.mass, false);
+        if zenith < 0.0 {
+            @if(!COLIBRI_CUMULUS)
+            optical += shadow_span(p, liquid.zw, footprint, w, profile, sample.mass, false)
+                + shadow_span(p, ice.zw, footprint, w, profile, -1.0, true);
+            @if(COLIBRI_CUMULUS)
+            optical += shadow_span(p, liquid.zw, footprint, w, profile, sample.mass, false);
+        }
     }
     let direct = sun_rgb * air_transmission(radius, max(zenith, horizon)) * daylight;
     let beam = exp(-optical.x);
@@ -468,97 +480,129 @@ fn march(ray: Ray, interval: vec2<f32>, ice: bool, result: ptr<function, Integra
     var light_extinction = 0.0;
     var lighting = LightProbe(vec3<f32>(0.0), vec3<f32>(0.0), 0.0, 0.0);
     for (var i = 0u; i < budget; i += 1u) {
-        let footprint = start * ray.footprint;
-        // A geometric floor on step size fits the remaining shell in the
-        // march budget without taking kilometer-wide taps at the camera.
-        @if(COLIBRI_CUMULUS)
-        let min_step = (start - interval.x + span / (exp(4.5) - 1.0))
-            * (exp(4.5 / f32(MAX_MARCH_STEPS)) - 1.0);
-        @if(!COLIBRI_CUMULUS)
-        let base_spacing = select(88.0 + 34.0 * smoothstep(850.0, 2800.0, start), 420.0, ice)
-            + start * 0.013;
-        @if(COLIBRI_CUMULUS)
-        let base_spacing = mix(52.0 + 0.007 * start, 122.0 + 0.013 * start,
-            smoothstep(12000.0, 45000.0, start));
-        let spacing = max(base_spacing, footprint * 0.46);
-        // Uniform quadrature over the analytic deck at orbit: no changing
-        // sample count or weather-dependent skipping across adjacent pixels.
-        let standard_step = mix(clamp(spacing, min_step, max_step), orbital_step, orbital);
-        var step_size = min(standard_step, interval.y - start);
-        var sample_width = max(footprint, step_size * 0.53);
-        @if(CLOUD_DIAGNOSTICS && !CLOUD_INTEGRATION_V2) {
-            step_size = min(standard_step * f32(MAX_MARCH_STEPS) / f32(budget), interval.y - start);
-            if (cloud.frame.w & 8u) != 0u { sample_width = max(footprint, 10.0); }
+        var step_size: f32;
+        var sample_width = 0.0;
+        var jitter = 0.5;
+        @if(CLOUD_LES) {
+            var spacing = 1.20;
+            @if(CLOUD_DIAGNOSTICS && !CLOUD_INTEGRATION_V2)
+            if (cloud.frame.w & 1u) != 0u { spacing *= 0.25; }
+            step_size = min(max(spacing * les_voxel_step(ray.local), span / f32(budget)), interval.y - start);
         }
-        @if(!COLIBRI_CUMULUS)
-        let jitter = ray.jitter;
-        // Decorrelation between strata breaks up coherent bands when rays
-        // cross sharp billow edges. The orbital quadrature remains centered.
-        @if(COLIBRI_CUMULUS)
-        let jitter = 0.12 + 0.76 * fract((ray.jitter - 0.12) / 0.76 + f32(i) * 0.75487766);
+        @if(!CLOUD_LES) {
+            let footprint = start * ray.footprint;
+            // A geometric floor on step size fits the remaining shell in the
+            // march budget without taking kilometer-wide taps at the camera.
+            @if(COLIBRI_CUMULUS)
+            let min_step = (start - interval.x + span / (exp(4.5) - 1.0))
+                * (exp(4.5 / f32(MAX_MARCH_STEPS)) - 1.0);
+            @if(!COLIBRI_CUMULUS)
+            let base_spacing = select(88.0 + 34.0 * smoothstep(850.0, 2800.0, start), 420.0, ice)
+                + start * 0.013;
+            @if(COLIBRI_CUMULUS)
+            let base_spacing = mix(52.0 + 0.007 * start, 122.0 + 0.013 * start,
+                smoothstep(12000.0, 45000.0, start));
+            let spacing = max(base_spacing, footprint * 0.46);
+            // Uniform quadrature over the analytic deck at orbit: no changing
+            // sample count or weather-dependent skipping across adjacent pixels.
+            let standard_step = mix(clamp(spacing, min_step, max_step), orbital_step, orbital);
+            step_size = min(standard_step, interval.y - start);
+            sample_width = max(footprint, step_size * 0.53);
+            @if(CLOUD_DIAGNOSTICS && !CLOUD_INTEGRATION_V2) {
+                step_size = min(standard_step * f32(MAX_MARCH_STEPS) / f32(budget), interval.y - start);
+                if (cloud.frame.w & 8u) != 0u { sample_width = max(footprint, 10.0); }
+            }
+            @if(!COLIBRI_CUMULUS)
+            jitter = ray.jitter;
+            // Decorrelation between strata breaks up coherent bands when rays
+            // cross sharp billow edges. The orbital quadrature remains centered.
+            @if(COLIBRI_CUMULUS)
+            jitter = 0.12 + 0.76 * fract((ray.jitter - 0.12) / 0.76 + f32(i) * 0.75487766);
+        }
         let t = start + step_size * mix(jitter, 0.5, orbital);
         let p = cloud.eye.xyz + t * ray.direction;
-        let w = weather(p, sample_width);
-        if !active_weather(w, ice) {
-            // In clear weather, probe ahead before stepping across two more
-            // cells. Near a weather boundary use the normal step size.
-            let skip = min(step_size * 3.0, interval.y - start);
-            let skip_limit = select(0.18, 0.22, ice);
-            let start_cover = select(w.x, w.z, ice);
-            var clear = false;
-            @if(!COLIBRI_ATMOSPHERE)
-            if orbital == 0.0 && start_cover < skip_limit {
-                let end = weather(cloud.eye.xyz + (start + skip) * ray.direction, sample_width);
-                clear = select(end.x, end.z, ice) < skip_limit;
-                if clear && skip > 2500.0 {
-                    let middle = weather(cloud.eye.xyz + (start + 0.5 * skip) * ray.direction, sample_width);
-                    clear = select(middle.x, middle.z, ice) < skip_limit;
+        var radius: f32;
+        var w = vec4<f32>(0.0);
+        var profile = vec2<f32>(0.0);
+        var local = vec3<f32>(0.0);
+        var sample: Sample;
+        @if(CLOUD_LES) {
+            radius = length(p);
+            local = les_eye() + t * ray.local;
+            sample = Sample(les_sample(local), saturate(local.z / cloud.les_size.z), 0.0);
+        }
+        @if(!CLOUD_LES) {
+            w = weather(p, sample_width);
+            if !active_weather(w, ice) {
+                // In clear weather, probe ahead before stepping across two more
+                // cells. Near a weather boundary use the normal step size.
+                let skip = min(step_size * 3.0, interval.y - start);
+                let skip_limit = select(0.18, 0.22, ice);
+                let start_cover = select(w.x, w.z, ice);
+                var clear = false;
+                @if(!COLIBRI_ATMOSPHERE)
+                if orbital == 0.0 && start_cover < skip_limit {
+                    let end = weather(cloud.eye.xyz + (start + skip) * ray.direction, sample_width);
+                    clear = select(end.x, end.z, ice) < skip_limit;
+                    if clear && skip > 2500.0 {
+                        let middle = weather(cloud.eye.xyz + (start + 0.5 * skip) * ray.direction, sample_width);
+                        clear = select(middle.x, middle.z, ice) < skip_limit;
+                    }
                 }
+                start += select(step_size, skip, clear);
+                if start >= interval.y - 0.25 { break; }
+                continue;
+            } else {
+                radius = length(p);
+                profile = liquid_profile(w);
+                let above_deck = radius - (cloud.layers.x + profile.y);
+                let cap_skip = min(min(step_size * 2.5, 1600.0), interval.y - start);
+                if orbital == 0.0 && !ice && cap_skip > step_size && above_deck > cap_skip + 200.0 {
+                    // Leave a margin for changes in the weather-driven cloud top.
+                    start += cap_skip;
+                    continue;
+                }
+                sample = density(p, radius, w, profile, sample_width, ice, true, -1.0);
             }
-            start += select(step_size, skip, clear);
-        } else {
-            let radius = length(p);
-            let profile = liquid_profile(w);
-            let above_deck = radius - (cloud.layers.x + profile.y);
-            let cap_skip = min(min(step_size * 2.5, 1600.0), interval.y - start);
-            if orbital == 0.0 && !ice && cap_skip > step_size && above_deck > cap_skip + 200.0 {
-                // Leave a margin for changes in the weather-driven cloud top.
-                start += cap_skip;
+        }
+        @if(CLOUD_DIAGNOSTICS && !CLOUD_INTEGRATION_V2) {
+            (*result).debug.view_samples += 1.0;
+            (*result).debug.density = max((*result).debug.density, sample.extinction);
+        }
+        @if(CLOUD_LES && CLOUD_DIAGNOSTICS) {
+            if cloud.frame.z == 1u {
+                start += step_size;
+                if start >= interval.y { break; }
                 continue;
             }
-            let sample = density(p, radius, w, profile, sample_width, ice, true, -1.0);
-            @if(CLOUD_DIAGNOSTICS && !CLOUD_INTEGRATION_V2) {
-                (*result).debug.view_samples += 1.0;
-                (*result).debug.density = max((*result).debug.density, sample.extinction);
-            }
-            if sample.extinction > 1e-6 {
-                let opacity = 1.0 - exp(-sample.extinction * step_size);
-                let weight = (*result).transmission * opacity;
-                // Lighting varies more slowly inside a billow than its density.
-                // Reuse it across adjacent steps and refresh it at density breaks.
-                let extent = min(step_size * 2.1, 1100.0);
-                let change = abs(light_extinction - sample.extinction);
-                var refresh = t - light_t > extent || change > 0.00029 + 0.47 * sample.extinction;
-                @if(CLOUD_DIAGNOSTICS && !CLOUD_INTEGRATION_V2)
-                refresh = refresh || (cloud.frame.w & 4u) != 0u;
-                if refresh {
-                    lighting = scattered_light(p, radius, sample, sample_width, w, profile, ray.phase);
-                    @if(CLOUD_DIAGNOSTICS && !CLOUD_INTEGRATION_V2) {
-                        (*result).debug.sun_samples += lighting.taps;
-                    }
-                    light_t = t;
-                    light_extinction = sample.extinction;
-                }
-                (*result).radiance += weight * lighting.radiance;
-                @if(CLOUD_DIAGNOSTICS && !CLOUD_INTEGRATION_V2) {
-                    (*result).debug.optical += weight * lighting.optical;
-                    (*result).debug.direct += weight * dot(lighting.direct, vec3<f32>(0.2126, 0.7152, 0.0722));
-                }
-                (*result).hit += weight * t;
-                (*result).transmission *= 1.0 - opacity;
-            }
-            start += step_size;
         }
+        if sample.extinction > 1e-6 {
+            let opacity = 1.0 - exp(-sample.extinction * step_size);
+            let weight = (*result).transmission * opacity;
+            // Lighting varies more slowly inside a billow than its density.
+            // Reuse it across adjacent steps and refresh it at density breaks.
+            let extent = min(step_size * 2.1, 1100.0);
+            let change = abs(light_extinction - sample.extinction);
+            var refresh = t - light_t > extent || change > 0.00029 + 0.47 * sample.extinction;
+            @if(CLOUD_DIAGNOSTICS && !CLOUD_INTEGRATION_V2)
+            refresh = refresh || (cloud.frame.w & 4u) != 0u;
+            if refresh {
+                lighting = scattered_light(p, radius, sample, sample_width, w, profile, ray.phase, local);
+                @if(CLOUD_DIAGNOSTICS && !CLOUD_INTEGRATION_V2) {
+                    (*result).debug.sun_samples += lighting.taps;
+                }
+                light_t = t;
+                light_extinction = sample.extinction;
+            }
+            (*result).radiance += weight * lighting.radiance;
+            @if(CLOUD_DIAGNOSTICS && !CLOUD_INTEGRATION_V2) {
+                (*result).debug.optical += weight * lighting.optical;
+                (*result).debug.direct += weight * dot(lighting.direct, vec3<f32>(0.2126, 0.7152, 0.0722));
+            }
+            (*result).hit += weight * t;
+            (*result).transmission *= 1.0 - opacity;
+        }
+        start += step_size;
         if start >= interval.y - 0.25 || (*result).transmission < cutoff {
             break;
         }
@@ -626,32 +670,46 @@ fn march_clouds(input: FullscreenVertexOutput) -> Fragment {
         clear.radiance = diagnostic_color(cloud.frame.z, CloudDebug(0.0, 0.0, 0.0, 0.0, 0.0), 1.0);
     }
     let scene_limit = depth / -p_view.z;
-    let gap = max(cloud.layers.x - cloud.eye.w, cloud.eye.w - cloud.layers.w);
-    if orbital == 0.0 && scene_limit < gap {
-        return clear;
-    }
     let line = sphere_line(cloud.eye.xyz, cloud.eye.w, direction);
-    let outer = sphere_span(line, cloud.layers.w);
-    if outer.y <= 0.0 || (orbital == 0.0 && outer.x > scene_limit) {
-        return clear;
+    var outer: vec2<f32>;
+    var liquid: vec4<f32>;
+    var ice: vec4<f32>;
+    var local = vec3<f32>(0.0);
+    @if(CLOUD_LES) {
+        local = les_direction(direction);
+        let ground = sphere_span(line, cloud.radii.y).x;
+        let limit = select(scene_limit, min(scene_limit, ground), ground > 0.0);
+        outer = les_span(les_eye(), local, limit);
+        if outer.y <= outer.x { return clear; }
+        liquid = vec4<f32>(outer, vec2<f32>(0.0));
     }
-    let ground = sphere_span(line, cloud.radii.y);
-    // Do not clip orbital clouds against coarse rasterized terrain/ocean
-    // depths: their LOD boundaries can cut horizontal holes in the decks.
-    // The sea-level sphere still prevents seeing through the planet.
-    var limit = mix(min(scene_limit, outer.y), outer.y, orbital);
-    if ground.x > 0.0 {
-        limit = min(limit, ground.x);
-    }
+    @if(!CLOUD_LES) {
+        let gap = max(cloud.layers.x - cloud.eye.w, cloud.eye.w - cloud.layers.w);
+        if orbital == 0.0 && scene_limit < gap {
+            return clear;
+        }
+        outer = sphere_span(line, cloud.layers.w);
+        if outer.y <= 0.0 || (orbital == 0.0 && outer.x > scene_limit) {
+            return clear;
+        }
+        let ground = sphere_span(line, cloud.radii.y);
+        // Do not clip orbital clouds against coarse rasterized terrain/ocean
+        // depths: their LOD boundaries can cut horizontal holes in the decks.
+        // The sea-level sphere still prevents seeing through the planet.
+        var limit = mix(min(scene_limit, outer.y), outer.y, orbital);
+        if ground.x > 0.0 {
+            limit = min(limit, ground.x);
+        }
 
-    if limit <= gap {
-        return clear;
+        if limit <= gap {
+            return clear;
+        }
+        ice = shell_spans(outer, sphere_span(line, cloud.layers.z), limit);
+        liquid = shell_spans(
+            sphere_span(line, cloud.layers.y),
+            sphere_span(line, cloud.layers.x), limit,
+        );
     }
-    let ice = shell_spans(outer, sphere_span(line, cloud.layers.z), limit);
-    let liquid = shell_spans(
-        sphere_span(line, cloud.layers.y),
-        sphere_span(line, cloud.layers.x), limit,
-    );
     @if(CLOUD_FULL_RESOLUTION)
     let pixel_scale = 2.0;
     @if(!CLOUD_FULL_RESOLUTION)
@@ -668,13 +726,13 @@ fn march_clouds(input: FullscreenVertexOutput) -> Fragment {
         0.34 * hg(cosine, 0.43),
     );
     let jitter = march_jitter(vec2<u32>(input.position.xy), max(outer.x, 0.0) * footprint);
-    let ray = Ray(direction, footprint, phase, jitter);
+    let ray = Ray(direction, footprint, phase, jitter, local);
     var result = Integral(vec3<f32>(0.0), 1.0, 0.0, CloudDebug(0.0, 0.0, 0.0, 0.0, 0.0));
-    @if(!COLIBRI_CUMULUS)
+    @if(!COLIBRI_CUMULUS && !CLOUD_LES)
     march(ray, ice.xy, true, &result);
     march(ray, liquid.xy, false, &result);
     march(ray, liquid.zw, false, &result);
-    @if(!COLIBRI_CUMULUS)
+    @if(!COLIBRI_CUMULUS && !CLOUD_LES)
     march(ray, ice.zw, true, &result);
     let alpha = 1.0 - result.transmission;
     @if(CLOUD_DIAGNOSTICS && !CLOUD_INTEGRATION_V2)

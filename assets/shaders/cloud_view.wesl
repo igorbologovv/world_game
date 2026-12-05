@@ -15,6 +15,8 @@ struct CloudView {
     viewport: vec4<u32>,
     // Frame number, history validity, diagnostic view, probe flags or reference budgets.
     frame: vec4<u32>,
+    les_from_camera: mat4x4<f32>,
+    les_size: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> cloud: CloudView;

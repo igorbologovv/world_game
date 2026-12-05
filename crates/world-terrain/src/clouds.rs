@@ -2,6 +2,7 @@
 
 mod atmosphere;
 mod fields;
+mod les;
 mod volumetric;
 
 use bevy::{
@@ -40,6 +41,7 @@ pub(super) fn install(app: &mut App) {
 enum CloudSource {
     Atmosphere,
     Cumulus,
+    Les,
     Procedural,
     DnaBank,
     DnaHumilis,
@@ -48,7 +50,9 @@ enum CloudSource {
 
 impl CloudSource {
     fn selected() -> Self {
-        if std::env::var("IGOR_CLOUD_DNA").as_deref() == Ok("1") {
+        if std::env::var("IGOR_CLOUD_TYPE").as_deref() == Ok("les") {
+            Self::Les
+        } else if std::env::var("IGOR_CLOUD_DNA").as_deref() == Ok("1") {
             match std::env::var("IGOR_CLOUD_PROFILE").as_deref() {
                 Ok("bank") => Self::DnaBank,
                 Ok("humilis") => Self::DnaHumilis,
@@ -85,8 +89,9 @@ struct LegacyProxy;
 #[derive(Resource)]
 struct CloudFields {
     shape: Handle<Image>,
-    weather: Handle<Image>,
+    weather: Option<Handle<Image>>,
     curl: Option<Handle<Image>>,
+    les: Option<les::Placement>,
 }
 
 fn select_renderer(
@@ -96,6 +101,9 @@ fn select_renderer(
 ) {
     if keyboard.is_some_and(|keys| keys.just_pressed(KeyCode::F6)) {
         *mode = match *mode {
+            CloudMode::Volumetric if CloudSource::selected() == CloudSource::Les => {
+                CloudMode::Clear
+            }
             CloudMode::Volumetric => CloudMode::Legacy,
             CloudMode::Legacy => CloudMode::Clear,
             CloudMode::Clear => CloudMode::Volumetric,
@@ -169,6 +177,20 @@ fn spawn(
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<CloudMaterial>>,
 ) {
+    if CloudSource::selected() == CloudSource::Les {
+        let (image, placement) = les::load();
+        commands.insert_resource(CloudFields {
+            shape: images.add(image),
+            weather: None,
+            curl: None,
+            les: Some(placement),
+        });
+        root.spawn(
+            &mut commands,
+            (Name::new("Palm Coast LES reference"), CloudVisibility),
+        );
+        return;
+    }
     let radius = RADIUS as f32;
     // The margin encloses the analytic shell between the proxy's vertices.
     let proxy = Sphere::new(radius + TOP + 500.0).mesh().ico(24).unwrap();
@@ -188,8 +210,9 @@ fn spawn(
     };
     commands.insert_resource(CloudFields {
         shape,
-        weather: weather.clone(),
+        weather: Some(weather.clone()),
         curl,
+        les: None,
     });
     root.spawn(
         &mut commands,

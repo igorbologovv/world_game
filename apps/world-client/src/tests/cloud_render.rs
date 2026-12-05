@@ -30,6 +30,8 @@ use bevy::{
 
 use super::*;
 
+mod les;
+
 #[test]
 #[ignore = "requires a Vulkan adapter and writes screenshots"]
 fn cloud_altitude_sweep() {
@@ -80,7 +82,14 @@ fn cloud_altitude_sweep() {
             None,
         ));
     let camera_target = target.clone();
-    let sample_counts = std::env::var("IGOR_CLOUD_DEBUG").as_deref() == Ok("samples");
+    let les_mode = std::env::var("IGOR_CLOUD_TYPE").as_deref() == Ok("les");
+    let debug = std::env::var("IGOR_CLOUD_DEBUG");
+    let diagnostic = debug.as_deref() == Ok("samples")
+        || (les_mode
+            && matches!(
+                debug.as_deref(),
+                Ok("density" | "direct" | "optical-depth" | "transmittance")
+            ));
     app.add_systems(
         PostStartup,
         move |mut commands: Commands,
@@ -90,7 +99,7 @@ fn cloud_altitude_sweep() {
                 RenderTarget::Image(camera_target.clone().into()),
                 bevy::ui::IsDefaultUiCamera,
             ));
-            if sample_counts {
+            if diagnostic {
                 commands
                     .entity(cameras.single().unwrap())
                     .insert((Tonemapping::None, DebandDither::Disabled))
@@ -104,6 +113,10 @@ fn cloud_altitude_sweep() {
     println!("Cloud sweep target: {width}x{height}");
     render_frame(&mut app);
     let case = std::env::var("CLOUD_CASE").ok();
+    if les_mode {
+        les::capture_cloud(&mut app, &target, &output, case.as_deref());
+        return;
+    }
     if case.as_deref() == Some("celestial") {
         capture_celestial_cycle(&mut app, &target, &output);
         return;
@@ -302,10 +315,9 @@ fn toggle_renderer(app: &mut App) {
     press_key(app, KeyCode::F6, Key::F6);
 }
 
-fn capture_sunset(app: &mut App, target: &Handle<Image>, output: &Path) {
-    let up = terrain_aligned_direction(PALM_COAST_REGION.spawn.direction);
+fn sunset_angle_at(up: DVec3, degrees: f64) -> f64 {
     let elevation = |seconds| up.dot(world_terrain::sun_direction_at(seconds));
-    let target_elevation = 3.0_f64.to_radians().sin();
+    let target_elevation = degrees.to_radians().sin();
     let interval = (0..96)
         .map(|step| (f64::from(step) * 900.0, f64::from(step + 1) * 900.0))
         .find(|&(a, b)| elevation(a) > target_elevation && elevation(b) <= target_elevation)
@@ -319,9 +331,15 @@ fn capture_sunset(app: &mut App, target: &Handle<Image>, output: &Path) {
             hi = mid;
         }
     }
+    (lo + hi) * 0.5
+}
+
+fn capture_sunset(app: &mut App, target: &Handle<Image>, output: &Path) {
+    let up = terrain_aligned_direction(PALM_COAST_REGION.spawn.direction);
+    let seconds = sunset_angle_at(up, 3.0);
     app.world_mut()
         .insert_resource(world_terrain::PresentationSun {
-            seconds: Some((lo + hi) * 0.5),
+            seconds: Some(seconds),
         });
     set_camera(app.world_mut(), 9_190.0, 100.0, 0.15);
     render_frame(app);
@@ -333,7 +351,7 @@ fn capture_sunset(app: &mut App, target: &Handle<Image>, output: &Path) {
     let up = grid
         .grid_position_double(&camera.cell, &camera.transform)
         .normalize();
-    let sun = world_terrain::sun_direction_at((lo + hi) * 0.5);
+    let sun = world_terrain::sun_direction_at(seconds);
     let tangent = (sun - up * up.dot(sun)).normalize();
     let side = up.cross(tangent);
     let aim = tangent * 0.86 + side * 0.49 + up * 0.11;
@@ -466,6 +484,7 @@ fn capture_celestial_cycle(app: &mut App, target: &Handle<Image>, output: &Path)
 fn atmospheric_field_enabled() -> bool {
     std::env::var("IGOR_CLOUD_DNA").as_deref() != Ok("1")
         && std::env::var("IGOR_CLOUD_SOURCE").as_deref() != Ok("procedural")
+        && std::env::var("IGOR_CLOUD_TYPE").as_deref() != Ok("les")
 }
 
 fn wait_for_cloud_pipelines(app: &mut App) {
