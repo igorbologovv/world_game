@@ -156,19 +156,44 @@ fn box_hit(eye: vec3<f32>, direction: vec3<f32>, index: u32) -> vec2<f32> {
     return vec2<f32>(near, far);
 }
 
-fn march_instance(
-    ray: Ray, line: SphereLine, eye: vec3<f32>, index: u32, span: vec2<f32>,
-    light: Illumination, field: ptr<function, Field>,
-) {
-    let placed = place(index);
+// One instance box along a ray: texel coordinates at t = 0 and per meter.
+struct Member {
+    o: vec3<f32>,
+    unit: f32,
+    d: vec3<f32>,
+    height: f32,
+    atlas: vec3<f32>,
+    peak: f32,
+    light_scale: f32,
+    near: f32,
+    far: f32,
+}
+
+fn member(ray: Ray, eye: vec3<f32>, hit: Hit) -> Member {
+    let placed = place(hit.index);
     let shape = fair_shapes[placed.shape];
-    let dims = vec3<f32>(textureDimensions(fair_atlas));
     let unit = fair.misc.x * placed.scale;
     let o = texel(placed, shape, eye - placed.center);
     let d = vec3<f32>(dot(ray.direction, placed.x), dot(ray.direction, placed.y),
         dot(ray.direction, placed.up)) / unit;
-    let peak = shape.origin.w * placed.opacity;
-    let light_scale = placed.scale * placed.opacity;
+    return Member(o, unit, d, shape.size.z, shape.origin.xyz, shape.origin.w * placed.opacity,
+        placed.scale * placed.opacity, hit.near, hit.far);
+}
+
+// Marches a group of instances whose boxes overlap along the ray as one
+// medium: every sample sums the extinction of all boxes that contain it, and
+// shading is weighted by each instance's share. Marching overlapping boxes
+// one after the other hid the front cloud behind the back one wherever the
+// back box began first, cutting box-shaped notches into clouds.
+fn march_group(
+    ray: Ray, line: SphereLine, eye: vec3<f32>, members: ptr<function, array<Member, SORTED>>,
+    count: u32, span: vec2<f32>, light: Illumination, field: ptr<function, Field>,
+) {
+    let dims = vec3<f32>(textureDimensions(fair_atlas));
+    var unit = (*members)[0].unit;
+    for (var i = 1u; i < count; i += 1u) {
+        unit = min(unit, (*members)[i].unit);
+    }
     var radiance = vec3<f32>(0.0);
     var weight = 0.0;
     var weighted_t = 0.0;
@@ -181,36 +206,49 @@ fn march_instance(
         let width = t * ray.footprint;
         let step = min(stride * max(unit, 0.7 * width), span.y - t);
         let at = t + step * ray.jitter;
-        var q = o + d * at;
         // The 25 m LES grid needs a little sub-voxel detail near the camera:
         // a small warp of the lookup breaks the trilinear blobs into
-        // irregular lobes. (A density threshold here turned the jittered
-        // samples at soft edges into visible speckle.)
+        // irregular lobes.
+        var warp = vec3<f32>(0.0);
         if width < 60.0 {
             let detail = noise(eye + ray.direction * at + fair.origin.xyz, 1400.0, width);
-            q += (detail.rgb - 0.5) * 1.6;
+            warp = (detail.rgb - 0.5) * 1.6;
         }
-        let uvw = (shape.origin.xyz + q) / dims;
-        let value = textureSampleLevel(fair_atlas, air_sampler, uvw, 0.0).r;
-        (*field).samples += 1u;
+        var extinction = 0.0;
+        var color = vec3<f32>(0.0);
+        var strongest = 0.0;
+        for (var i = 0u; i < count; i += 1u) {
+            let m = (*members)[i];
+            if at < m.near || at > m.far {
+                continue;
+            }
+            let q = m.o + m.d * at + warp;
+            let uvw = (m.atlas + q) / dims;
+            let value = textureSampleLevel(fair_atlas, air_sampler, uvw, 0.0).r;
+            (*field).samples += 1u;
+            strongest = max(strongest, value);
+            // A smooth, deterministic fringe cut gives cumulus their sharp
+            // silhouettes; the LES field carries a faint liquid halo.
+            let density = value * smoothstep(0.02, 0.10, value);
+            if density > 1e-4 {
+                let e = density * m.peak;
+                let depths = textureSampleLevel(fair_light, air_sampler, uvw, 0.0).xy * m.light_scale;
+                color += e * shade_cumulus(light, depths.x, depths.y, saturate(q.z / m.height));
+                extinction += e;
+            }
+        }
         // Empty and faint fringe texels fill much of each box. They are crossed
         // with longer steps; the step returns to the voxel scale where the
         // cloud becomes optically relevant, resampling a step that overshot it.
-        let thin = value < 0.02;
+        let thin = strongest < 0.02;
         if !thin && stride > 1.0 {
             stride = 1.0;
             continue;
         }
-        // A smooth, deterministic fringe cut gives cumulus their sharp
-        // silhouettes; the LES field carries a faint liquid halo.
-        let density = value * smoothstep(0.02, 0.10, value);
-        if density > 1e-4 {
-            let extinction = density * peak;
-            let depths = textureSampleLevel(fair_light, air_sampler, uvw, 0.0).xy * light_scale;
-            let color = shade_cumulus(light, depths.x, depths.y, saturate(q.z / shape.size.z));
+        if extinction > 0.0 {
             let alpha = 1.0 - exp(-extinction * step);
             let w = (*field).transmission * alpha;
-            radiance += w * color;
+            radiance += w * color / extinction;
             weight += w;
             weighted_t += w * at;
             (*field).transmission *= 1.0 - alpha;
@@ -223,6 +261,15 @@ fn march_instance(
         (*field).radiance += weight * aerial_perspective(line, ray.direction, distance, radiance / weight);
         (*field).hit += weighted_t;
     }
+}
+
+fn march_instance(
+    ray: Ray, line: SphereLine, eye: vec3<f32>, hit: Hit, light: Illumination,
+    field: ptr<function, Field>,
+) {
+    var members: array<Member, SORTED>;
+    members[0] = member(ray, eye, hit);
+    march_group(ray, line, eye, &members, 1u, vec2<f32>(hit.near, hit.far), light, field);
 }
 
 // Instances of one bin whose boxes the ray crosses within [t0, t1],
@@ -263,7 +310,7 @@ fn visit_bin(
         }
         if count == SORTED {
             // Rare overflow: march the extra box immediately.
-            march_instance(ray, line, eye, index, vec2<f32>(near, far), light, field);
+            march_instance(ray, line, eye, Hit(near, far, index), light, field);
             continue;
         }
         var slot = count;
@@ -274,11 +321,25 @@ fn visit_bin(
         hits[slot] = Hit(near, far, index);
         count += 1u;
     }
-    for (var i = 0u; i < count; i += 1u) {
-        if (*field).transmission < CUTOFF {
+    // Boxes that overlap along the ray are marched together.
+    var members: array<Member, SORTED>;
+    var i = 0u;
+    loop {
+        if i >= count || (*field).transmission < CUTOFF {
             break;
         }
-        march_instance(ray, line, eye, hits[i].index, vec2<f32>(hits[i].near, hits[i].far), light, field);
+        var end = hits[i].far;
+        var n = 0u;
+        loop {
+            members[n] = member(ray, eye, hits[i + n]);
+            n += 1u;
+            if i + n >= count || hits[i + n].near >= end {
+                break;
+            }
+            end = max(end, hits[i + n].far);
+        }
+        march_group(ray, line, eye, &members, n, vec2<f32>(hits[i].near, end), light, field);
+        i += n;
     }
 }
 

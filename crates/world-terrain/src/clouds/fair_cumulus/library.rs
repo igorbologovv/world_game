@@ -143,6 +143,59 @@ mod tests {
         assert!((0.003..0.2).contains(&extinction), "{extinction}");
     }
 
+    /// A cloud cut by the LES domain edge shows a flat dense wall on one
+    /// side face (seen in game as straight vertical edges). Natural clouds
+    /// taper: the plane next to a side face holds far less dense area than
+    /// the widest cross-section.
+    #[test]
+    fn committed_shapes_have_no_cut_walls() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../assets/clouds/les_cumulus_library.bin"
+        );
+        let library = Library::parse(&std::fs::read(path).unwrap()).unwrap();
+        let a = library.atlas;
+        for (i, s) in library.shapes.iter().enumerate() {
+            if s.diameter < 200.0 {
+                continue;
+            }
+            let at = |x: u32, y: u32, z: u32| {
+                library.texels[(s.origin.x + x + a.x * (s.origin.y + y + a.y * (s.origin.z + z)))
+                    as usize]
+            };
+            let mut peak = 0;
+            for z in 0..s.size.z {
+                for y in 0..s.size.y {
+                    for x in 0..s.size.x {
+                        peak = peak.max(at(x, y, z));
+                    }
+                }
+            }
+            let dense = |x: u32, y: u32, z: u32| u32::from(at(x, y, z) as f32 > 0.2 * peak as f32);
+            let plane = |axis: usize, k: u32| -> u32 {
+                let mut n = 0;
+                for z in 0..s.size.z {
+                    for y in 0..s.size.y {
+                        for x in 0..s.size.x {
+                            if [x, y][axis] == k {
+                                n += dense(x, y, z);
+                            }
+                        }
+                    }
+                }
+                n
+            };
+            for axis in 0..2 {
+                let len = [s.size.x, s.size.y][axis];
+                let widest = (0..len).map(|k| plane(axis, k)).max().unwrap().max(1);
+                for k in [1, len - 2] {
+                    let share = plane(axis, k) as f32 / widest as f32;
+                    assert!(share < 0.6, "shape {i} has a cut wall on axis {axis}: {share:.2}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn rejects_truncated_files() {
         assert!(Library::parse(b"COLLIB01").is_err());

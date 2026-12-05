@@ -11,51 +11,51 @@
       "index": 480,
       "seconds": 4800.0,
       "cloud_cover": 0.111328125,
-      "components": 47
+      "components": 44
     },
     {
       "index": 560,
       "seconds": 5600.0,
       "cloud_cover": 0.1305389404296875,
-      "components": 59
+      "components": 57
     },
     {
       "index": 640,
       "seconds": 6400.0,
       "cloud_cover": 0.2150421142578125,
-      "components": 45
+      "components": 42
     },
     {
       "index": 720,
       "seconds": 7200.0,
       "cloud_cover": 0.2466278076171875,
-      "components": 56
+      "components": 50
     }
   ],
   "reference_base_m": 878.2268676757812,
   "components_per_octave_m": {
-    "50-100": 30,
-    "100-200": 50,
-    "200-400": 51,
-    "400-800": 59,
-    "800-1600": 17,
+    "50-100": 28,
+    "100-200": 47,
+    "200-400": 47,
+    "400-800": 55,
+    "800-1600": 16,
     "1600-6400": 0
   },
   "shapes_per_octave_m": {
-    "50-100": 30,
-    "100-200": 48,
-    "200-400": 48,
+    "50-100": 28,
+    "100-200": 47,
+    "200-400": 47,
     "400-800": 48,
-    "800-1600": 17,
+    "800-1600": 16,
     "1600-6400": 0
   },
-  "shape_count": 191,
+  "shape_count": 186,
   "atlas_xyz": [
     256,
     256,
     46
   ],
-  "file_bytes": 3023860,
+  "file_bytes": 3023620,
   "tool": "tools/prepare_colibri_les_library.py",
-  "command": "--indices 480,560,640,720 --budget-mib 200"
+  "command": ""
 }

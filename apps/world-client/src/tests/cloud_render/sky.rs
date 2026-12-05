@@ -28,6 +28,8 @@ const CLOUD_LUMA_THRESHOLD: f64 = 0.03;
 enum Heading {
     Land,
     Sea,
+    /// The game's spawn look direction.
+    Spawn,
 }
 
 struct Pose {
@@ -40,7 +42,7 @@ struct Pose {
     flight: bool,
 }
 
-const POSES: [Pose; 5] = [
+const POSES: [Pose; 6] = [
     Pose {
         name: "horizon-land",
         heading: Heading::Land,
@@ -66,6 +68,15 @@ const POSES: [Pose; 5] = [
         name: "zenith",
         heading: Heading::Sea,
         pitch: 90.0,
+        offset: 0.0,
+        flight: false,
+    },
+    // The game's spawn view, raised to put the mid sky in frame: the view in
+    // which instance clipping (square notches in clouds) was first seen.
+    Pose {
+        name: "spawn-mid",
+        heading: Heading::Spawn,
+        pitch: 15.0,
         offset: 0.0,
         flight: false,
     },
@@ -155,6 +166,7 @@ pub(super) fn capture_sky(app: &mut App, target: &Handle<Image>, output: &Path) 
         let azimuth = match pose.heading {
             Heading::Land => land.0,
             Heading::Sea => sea.0,
+            Heading::Spawn => 0.0,
         };
         place_camera(app.world_mut(), up, north, east, azimuth, pose);
         let start = Instant::now();
@@ -179,6 +191,7 @@ pub(super) fn capture_sky(app: &mut App, target: &Handle<Image>, output: &Path) 
             let azimuth = match pose.heading {
                 Heading::Land => land.0,
                 Heading::Sea => sea.0,
+                Heading::Spawn => 0.0,
             };
             place_camera(app.world_mut(), up, north, east, azimuth, pose);
             for _ in 0..65 {

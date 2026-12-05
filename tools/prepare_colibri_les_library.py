@@ -69,9 +69,12 @@ def periodic_components(liquid):
         if box is None:
             continue
         ys, xs, _ = box
-        # Each component occurs up to four times; keep the copy whose corner
-        # lies in the first tile and which is not cut by the tiled boundary.
-        if ys.start >= ny or xs.start >= nx:
+        # Each component occurs up to four times. A copy that touches the
+        # tiled array's edge (start 0 or stop 2n) may be a cut fragment of a
+        # component that wraps around the domain, so keep exactly the copy
+        # that starts in [1, n] on both axes and ends before 2n. A component
+        # that starts at 0 without wrapping is then kept as its copy at n.
+        if not (1 <= ys.start <= ny and 1 <= xs.start <= nx):
             continue
         if ys.stop - ys.start >= ny or xs.stop - xs.start >= nx:
             continue
