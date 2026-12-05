@@ -412,15 +412,16 @@ their own switches. With the flag unset, every existing mode renders as
 before.
 
 **Shape library and attribution.** `assets/clouds/les_cumulus_library.bin`
-(3.0 MB) holds 191 cloud shapes. They are six-connected liquid-water
+(3.7 MB) holds 186 cloud shapes. They are six-connected liquid-water
 components of four snapshots of the UCLA-LES shallow cumulus dataset by
 Fabian Jakub and Philipp Gregor (2022), LMU Munich,
 [DOI 10.57970/5d0k9-q2n86](https://doi.org/10.57970/5d0k9-q2n86). The dataset
 is licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
-Shapes that cross the periodic boundary are reassembled. Liquid water is
-converted to visible extinction (effective radius 10 µm), and each shape is
-quantized to an R8 volume of 25 m voxels. The full source, license and list
-of changes are in the sidecar `assets/clouds/les_cumulus_library.json`. The
+Shapes that cross the periodic boundary are reassembled, and only uncut
+copies are kept. Liquid water is converted to visible extinction (effective
+radius 10 µm). Each shape's flat top is raised into a dome with turrets (see
+*Review fixes*), and each shape is quantized to an R8 volume of 25 m voxels.
+The full source, license and list of changes are in the sidecar `assets/clouds/les_cumulus_library.json`. The
 game logs the attribution when it loads the library. To regenerate the
 library (it downloads only the needed byte ranges of the 3D archive):
 
@@ -430,8 +431,8 @@ target/colibri-les/venv/bin/python -I tools/prepare_colibri_les_library.py
 ```
 
 The early snapshots (11–25 % cover) are used because later ones become
-stratocumulus-like. Shapes per diameter octave: 30 (50–100 m), 48, 48, 48,
-and 17 (800–1600 m).
+stratocumulus-like. Shapes per diameter octave: 28 (50–100 m), 47, 47, 48,
+and 16 (800–1600 m).
 
 **Design.**
 
@@ -452,25 +453,35 @@ and 17 (800–1600 m).
     variation from the LES shape's own base.
   - Each cloud has a 15–40 min lifetime (growth, maturity, decay) and drifts
     with the field's cloud-level wind. Edge fades prevent popping.
-  - Reach is 12, 25, 40 and 40 km per level. Regeneration runs when the
+  - Reach is 8, 16, 28 and 36 km per level. Regeneration runs when the
     camera moves 250 m, or every 0.25 s of real time while the weather clock
     runs.
 - *Rendering.* `assets/shaders/cloud_fair_cumulus.wesl` replaces the liquid
   march in the existing half-resolution cloud pass. Temporal resolve and
   composite are unchanged.
-  - A 64 × 64 camera-tangent bin grid is walked with a 2D DDA. Each bin's
-    instances are culled by a bounding sphere, then by an exact box, sorted
-    front to back and marched in the shape volume.
-  - The march takes longer steps through empty and faint fringe voxels.
-    A smooth fringe cut gives sharp silhouettes. Near the camera a small
-    noise warp breaks up the trilinear blobs.
+  - A 64 × 64 camera-tangent bin grid over ±37 km is walked with a 2D DDA.
+    Each bin's instances are culled by a bounding sphere, then by an exact
+    box, and sorted front to back.
+  - Boxes that overlap along the ray are marched together as one medium:
+    each sample sums the extinction of every box that contains it.
+  - The march takes longer steps through empty and faint fringe voxels and
+    half-voxel steps through the rim. An iso-surface with a density floor
+    gives crisp outlines, and Worley crevices fixed to each cloud move it.
+    Near the camera a small noise warp breaks up the trilinear blobs.
+  - Extinction is the LES value × 4 (see *Review fixes*).
 - *Lighting.* This applies the light prefix cache idea. A compute pass
   (`cloud_fair_light.wesl`) stores sun and zenith optical depth for every
-  atlas voxel. The march shades direct sun with three
-  scattering orders (each with a damped optical depth and its own phase
-  lobe). It adds sky light attenuated by the zenith depth, a weak ground
-  bounce under the cloud, and per-instance aerial perspective. The table is rebuilt when the sun turns 0.4°, 8 of 46 layers
-  per frame, or in one pass after a jump of more than 3°.
+  atlas voxel. The march shades with three terms:
+  - Single scattering of the direct beam, with a strong forward lobe that
+    gives the silver lining.
+  - Multiply scattered sunlight, with the weight of a white diffuser and a
+    diffusion falloff 1/(1 + 0.11 τ)².
+  - Less blue sky fill, and sunlight reflected by the surface onto the
+    base.
+
+  Each instance also gets aerial perspective. The table is rebuilt when the
+  sun turns 0.4°, 8 of 57 layers per frame, or in one pass after a jump of
+  more than 3°.
 - *Horizon band.* Beyond each level's reach, a statistical band carries the
   same share of the cover. Instances fade out over the last 20 % of the
   reach, and the band fades in over the same range. Its extinction is the
@@ -478,6 +489,9 @@ and 17 (800–1600 m).
   kilometer-scale lumps and thins with height. It is lit and hazed like the
   instances. The band is always on with the flag, and it is included in
   every capture and cost below.
+
+The cost and capture sections below were measured before the review fixes.
+*Review fixes* gives the current cost.
 
 **Cost: normal game run.** `./run.sh --spawn palm-coast` was run with
 `IGOR_SKY_HIGH_LAYER=1 IGOR_SKY_HAZE=1`, with and without
@@ -567,14 +581,98 @@ are `target/sky-2-logs/before.log` and `target/sky-2-logs/fair.log`.
 3. *Three levels* — partly met. Low cumulus and the Stage 1 high layer are
    visible together. Mid-level cloud does not exist yet (Stage 4).
 
+**Review fixes (owner's in-game review).** The owner reported four problems
+in game, to be fixed in this order before further cost work. Each step was
+captured with the same poses. These are `spawn-mid` (a new sweep pose: the
+game's spawn look direction, 15° up, where the notches showed) at noon and
+afternoon, `up-45`, `horizon-sea` and `altitude-2km` at noon.
+
+1. *Rectangular cut-outs and straight vertical edges.* There were two
+   causes. Raising the per-ray budgets and widening the bins ruled out
+   budget exhaustion and missing bin entries.
+   - Overlapping instance boxes were marched one after the other. Where the
+     back box began first, its cloud hid the front cloud. A debug render
+     showed that boxes overlap along most rays.
+   - The library tool kept fragments of clouds cut by the periodic LES
+     domain edge (`start == 0`), which render as flat walls.
+
+   Fixes: overlapping boxes are marched together as one medium, and the
+   tool keeps only uncut copies. The test `committed_shapes_have_no_cut_walls`
+   fails on the old library and passes on the new one. The `spawn-mid` pose
+   in the sweep shows both artifacts.
+2. *Flat, gray lighting.* The LES clouds were optically thin: the median
+   column τ of 400–1600 m clouds was 1.5–2.5, where observed fair-weather
+   cumulus of that size have about 10–30. One calibration factor ×4
+   (`EXTINCTION_SCALE`) now scales the march, the light table and the band.
+   Multiple scattering now uses a white-diffuser weight and the diffusion
+   falloff 1/(1 + 0.11 τ)², replacing exponentials that went dark inside the
+   cloud. Sky fill is less blue, and surface-reflected sunlight lights the
+   bases.
+
+   | Darkest 5 % of cloud luma (sRGB) | Before | After |
+   | --- | ---: | ---: |
+   | `up-45` | 122 | 147 |
+   | `spawn-mid` noon | 109 | 140 |
+   | `spawn-mid` afternoon | 122 | 129 |
+
+   Tops reach 230–235. Base blue minus red went from +14…+19 to about −5,
+   which is neutral.
+3. *Cotton-soft edges.* A full-resolution cloud buffer narrows edges by
+   only 2–8 %, at twice the cost, so neither the half-resolution buffer nor
+   the temporal resolve is the cause. The 25 m grid smooths the sharp
+   liquid interface of real cumulus into a ramp tens of meters wide.
+   - An iso-surface with a density floor behind it now puts τ = 1 within
+     5–10 m of the outline.
+   - Worley crevices fixed to each cloud (mean-preserving, faded by pixel
+     footprint) move the surface in and out.
+   - The rim is marched in half-voxel steps.
+
+   The mean luma gradient at cloud outlines rose 43 % at `spawn-mid`, 63 %
+   at `up-45` and 15 % at `horizon-sea`.
+4. *Flat tops.* The library tool now raises each cloud's top into a dome
+   over its own footprint: a cap over the distance to the footprint edge,
+   up to 1.25 × the highest column, with smooth lobes, so lobed clouds form
+   several turrets. Each column's liquid profile is resampled to its new
+   height, and bases are unchanged. This adds no shader work. A first try
+   that stretched the lookup in the shader made pointed tops and doubled
+   the cost, and was dropped.
+
+Cloud passes total in the capture test (ms, median of 24 frames):
+
+| Pose | Before | 1 cut-outs | 2 lighting | 3 edges | 4 tops |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `spawn-mid-noon` | 0.69 | 1.15 | 0.93 | 1.38 | 1.45 |
+| `spawn-mid-afternoon` | 0.63 | 1.08 | 0.88 | 1.33 | 1.38 |
+| `up-45-noon` | 1.04 | 1.85 | 1.39 | 2.05 | 2.00 |
+| `horizon-sea-noon` | 2.67 | 4.16 | 2.97 | 4.11 | 3.23 |
+| `altitude-2km-noon` | 2.09 | 3.27 | 2.63 | 3.66 | 3.34 |
+
+The joint march of overlapping boxes is the main added cost. In the normal
+game run (same setup as above), cloud passes cost 1.530 ms at the spawn view,
+against 0.732 ms before. Frame time was 16.44 ms (60.8 FPS). The startup light
+build of the taller atlas took 0.249 ms; no rebuild ran during the 100 s run.
+
+Captures and comparison sheets are in
+`target/sky-captures/stage2-review/`. Each step's folder (`0-before` to
+`4-tops`) holds the captures with their clear twins. The folder also holds
+`step1-cutouts.png` to `step4-tops.png` (before and after for each step),
+`overview.png`, and two zoomed crops. The game log is
+`target/sky-2-logs/fair-fixes.log`.
+
 **Remaining issues and next-stage candidates.**
 
 - *Cloud shadows on the ground.* Not implemented, and a next-stage
   candidate. The population and light table make a ground shadow map
   straightforward, and it is needed for realism under fair cumulus.
-- The 2.5 ms budget is exceeded at 4 of 20 capture poses (sea horizon and
-  2 km, up to 2.83 ms). The next step is cheaper traversal, for example a
-  coarse occupancy level over the bins or one test per instance per ray.
+- *Cost* is the next work item. The 2.5 ms budget is exceeded at the sea
+  horizon (3.23 ms) and at 2 km (3.34 ms) in the capture test. The game
+  spawn view costs 1.53 ms. Candidates: march overlapping boxes jointly
+  only where they truly overlap, a coarse occupancy level over the bins,
+  and one test per instance per ray.
+- Sharp outlines now show 2-pixel steps from the half-resolution upsample,
+  and a few dark dots remain on some rims.
+- `EXTINCTION_SCALE` (×4) is a calibration against typical observed
+  optical depths, not a measurement for this region.
 - The CPU regeneration (3.7 ms) runs on the main thread. It should move to
   an async task.
 - The weather input is uncalibrated. The field's surface air is too moist
@@ -583,8 +681,8 @@ are `target/sky-2-logs/before.log` and `target/sky-2-logs/fair.log`.
   `FAIR_MAX_COVER` (0.30) and `FAIR_MIN_LCL` / `FAIR_MAX_LCL` (500 / 2200 m)
   need checking against the field once Stage 3 drives it diurnally.
 - No cloud-to-cloud shadowing. The light table covers each shape on its own.
-- Near clouds are blurry at 25 m voxels. Overhead views need a detail
-  octave or higher-resolution shapes for the largest clouds.
+- Interior shading of near clouds is still soft. The light table has 25 m
+  voxels, so lobes inside a cloud do not shade each other sharply.
 - Lattices are per cube face, so clouds may pop at face boundaries. This was
   not observed at Palm Coast.
 - Without `IGOR_SKY_HIGH_LAYER`, the old volumetric ice deck still renders.
