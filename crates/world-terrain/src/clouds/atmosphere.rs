@@ -148,7 +148,14 @@ pub(super) fn install(app: &mut App) {
     if CloudSource::selected() == CloudSource::Atmosphere
         && std::env::var("IGOR_SKY_HAZE").as_deref() == Ok("1")
     {
-        app.add_systems(PostUpdate, update_haze.after(tick).after(CameraMotion));
+        app.add_systems(
+            PostUpdate,
+            update_haze
+                .after(tick)
+                .after(CameraMotion)
+                .run_if(resource_exists::<PlanetRoot>)
+                .run_if(resource_exists::<Assets<ScatteringMedium>>),
+        );
     }
     if let Some(render) = app.get_sub_app_mut(RenderApp) {
         render.add_systems(ExtractSchedule, extract);
