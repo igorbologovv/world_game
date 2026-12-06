@@ -1,0 +1,3 @@
+[submodule "vendor/igor-renderer"]
+	path = vendor/igor-renderer
+	url = git@github.com:igorbologovv/colibri-renderer.git
