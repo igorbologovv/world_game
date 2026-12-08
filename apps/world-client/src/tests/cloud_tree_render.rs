@@ -1,0 +1,190 @@
+//! Planetary Cloud Tree captures and measurements (`IGOR_CLOUD_TREE=1`).
+//!
+//! ```sh
+//! cargo test --release -p world-client cloud_tree_planetary_sweep -- --ignored --nocapture
+//! ```
+//!
+//! `CLOUD_CAPTURE_DIR` (default `target/cloud-tree-m3`), `CLOUD_CAPTURE_SIZE`
+//! (default `1280x720`) and `CLOUD_CASE` (substring of a case name) select the
+//! output, its size and a subset of the poses.
+
+use std::{
+    fs,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+
+use bevy::{
+    app::PluginsState,
+    camera::RenderTarget,
+    render::{pipelined_rendering::PipelinedRenderingPlugin, render_resource::TextureFormat},
+    time::TimeUpdateStrategy,
+    window::ExitCondition,
+    winit::WinitPlugin,
+};
+use world_terrain::{CloudTreeDiagnostics, CloudTreeReport};
+
+use super::cloud_render::{aim_near_sun, capture, press_key, render_frame, set_camera};
+use super::*;
+
+fn report(app: &App) -> CloudTreeReport {
+    *app.world().resource::<CloudTreeDiagnostics>().0.lock().unwrap()
+}
+
+/// Render until every prototype is lit and no geometry is being extracted.
+fn settle(app: &mut App) -> usize {
+    let mut quiet = 0;
+    for frame in 0..400 {
+        render_frame(app);
+        let r = report(app).renderer;
+        if std::env::var("CLOUD_TRACE").is_ok() && frame % 25 == 0 {
+            println!("trace f{frame}: pending {} cached {} resident {} selected {} extracted {} fading {} traversed {}/{} upload {} mem {} MiB sel {:.2} ms", r.bricks_pending, r.bricks_cached, r.bricks_resident, r.bricks_selected, r.bricks_extracted, r.bricks_fading, r.instances_traversed, r.instances_drawn, r.upload_bytes, r.gpu_memory_bytes >> 20, r.cpu_select_ms);
+        }
+        let done = r.prototypes > 0 && r.prototypes_ready == r.prototypes && r.bricks_pending == 0 && r.bricks_fading * 50 <= r.instances_drawn.max(1) * 2;
+        quiet = if done { quiet + 1 } else { 0 };
+        if quiet >= 8 && frame >= 30 {
+            return frame;
+        }
+    }
+    400
+}
+
+fn median(mut v: Vec<f64>) -> f64 {
+    v.sort_by(f64::total_cmp);
+    v.get(v.len() / 2).copied().unwrap_or(0.0)
+}
+
+#[test]
+#[ignore = "requires a Vulkan adapter and writes screenshots"]
+fn cloud_tree_planetary_sweep() {
+    // Read by the terrain plugin when it is installed below.
+    std::env::set_var("IGOR_CLOUD_TREE", "1");
+    let output = Path::new(WORKSPACE_ROOT).join(std::env::var_os("CLOUD_CAPTURE_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("target/cloud-tree-m3")));
+    fs::create_dir_all(&output).unwrap();
+    let assets = WorldAssets::new(Path::new(WORKSPACE_ROOT).join("assets"));
+    let mut app = App::new();
+    app.add_plugins(
+        DefaultPlugins
+            .build()
+            .disable::<TransformPlugin>()
+            .disable::<WinitPlugin>()
+            .disable::<PipelinedRenderingPlugin>()
+            .set(asset_plugin(&assets))
+            .set(WindowPlugin { primary_window: None, exit_condition: ExitCondition::DontExit, ..default() }),
+    );
+    install_world(&mut app, assets, PALM_COAST_REGION);
+    // Fades and wind need time to advance.
+    app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(1.0 / 60.0)));
+    while app.plugins_state() == PluginsState::Adding {
+        bevy::tasks::tick_global_task_pools_on_main_thread();
+        std::thread::yield_now();
+    }
+    app.finish();
+    app.cleanup();
+
+    let (width, height) = std::env::var("CLOUD_CAPTURE_SIZE").ok().map_or((1280, 720), |size| {
+        let (w, h) = size.split_once('x').expect("use WIDTHxHEIGHT");
+        (w.parse().unwrap(), h.parse().unwrap())
+    });
+    let target = app.world_mut().resource_mut::<Assets<Image>>().add(Image::new_target_texture(width, height, TextureFormat::Rgba8UnormSrgb, None));
+    let camera_target = target.clone();
+    app.add_systems(PostStartup, move |mut commands: Commands, cameras: Query<Entity, With<WorldCamera>>, mut hud: Query<&mut Node, Without<ChildOf>>| {
+        commands.entity(cameras.single().unwrap()).insert((RenderTarget::Image(camera_target.clone().into()), bevy::ui::IsDefaultUiCamera));
+        for mut root in &mut hud {
+            root.display = Display::None;
+        }
+    });
+    render_frame(&mut app);
+    println!("Cloud Tree sweep target: {width}x{height}");
+
+    // The shoreline is about 9.2 km from the Palm Coast spawn toward its
+    // look target; beyond it is open ocean.
+    let case = std::env::var("CLOUD_CASE").ok();
+    let cases: [(&str, f64, f64, f64, Option<f64>); 9] = [
+        ("01-ground", 0.0, 40.0, 0.16, None),
+        ("02-ground-horizon", 0.0, 40.0, 0.04, None),
+        ("03-ocean", 15_000.0, 25.0, 0.07, None),
+        ("04-ocean-backlit", 15_000.0, 25.0, 0.0, Some(0.0)),
+        ("05-among-clouds", 4_000.0, 2_600.0, -0.02, None),
+        ("06-above-clouds", 0.0, 9_000.0, -0.18, None),
+        ("07-high-altitude", 0.0, 34_000.0, -0.5, None),
+        ("08-near-space", 0.0, 400_000.0, -0.75, None),
+        ("09-orbit", 0.0, 11_000_000.0, -1.0, None),
+    ];
+    let mut table = Vec::new();
+    for (name, distance, altitude, tilt, sun) in cases {
+        if case.as_ref().is_some_and(|c| !name.contains(c.as_str())) {
+            continue;
+        }
+        set_camera(app.world_mut(), distance, altitude, tilt);
+        if let Some(offset) = sun {
+            aim_near_sun(app.world_mut(), offset);
+        }
+        let settle_frames = settle(&mut app);
+        let (mut wall, mut gpu, mut prepare, mut population) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for _ in 0..30 {
+            let start = Instant::now();
+            render_frame(&mut app);
+            wall.push(start.elapsed().as_secs_f64() * 1000.0);
+            let r = report(&app);
+            if let Some(g) = r.renderer.gpu {
+                gpu.push(f64::from(g.total_ms));
+            }
+            prepare.push(f64::from(r.renderer.cpu_prepare_ms));
+            population.push(f64::from(r.population.cpu_ms));
+        }
+        let r = report(&app);
+        let s = r.renderer;
+        let line = format!(
+            "{name:18} settle {settle_frames:3} | cpu split inst {:.2} sel {:.2} jobs {:.2} | submitted {:5} visible {:5} drawn {:5} (traversed {:4}) horizon-culled {:4} | tiers {:?} | points opq {:8} trn {:8} resident {:9} | GPU {:6.2} ms ({}) | CPU prepare {:5.2} ms population {:5.2} ms | frame {:6.1} ms | mem {:5.0} MiB | cells {}",
+            s.cpu_instances_ms,
+            s.cpu_select_ms,
+            s.cpu_jobs_ms,
+            r.instances,
+            s.instances_visible,
+            s.instances_drawn,
+            s.instances_traversed,
+            s.instances_horizon_culled,
+            r.population.per_tier,
+            s.points_opaque,
+            s.points_translucent,
+            s.points_resident,
+            median(gpu),
+            s.gpu.map_or("n/a".to_owned(), |g| format!("shade {:.2} opq {:.2} trn {:.2} vol {:.2} cmp {:.2}", g.shade_ms, g.opaque_ms, g.translucent_ms, g.volume_ms, g.composite_ms)),
+            median(prepare),
+            median(population),
+            median(wall),
+            s.gpu_memory_bytes as f64 / 1048576.0,
+            r.population.cells_visited,
+        );
+        println!("{line}");
+        table.push(line);
+        capture(&mut app, &target, output.join(format!("{name}.png")));
+    }
+
+    if case.as_deref().is_none_or(|c| c == "wind") {
+        // Wind: the same pose two simulated minutes apart.
+        set_camera(app.world_mut(), 0.0, 40.0, 0.16);
+        settle(&mut app);
+        capture(&mut app, &target, output.join("10-wind-t0.png"));
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs(2)));
+        for _ in 0..60 {
+            render_frame(&mut app);
+        }
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(1.0 / 60.0)));
+        settle(&mut app);
+        capture(&mut app, &target, output.join("11-wind-t120s.png"));
+    }
+
+    if case.as_deref().is_none_or(|c| c == "fallback") {
+        // F6 switches to the previous volumetric renderer.
+        set_camera(app.world_mut(), 0.0, 40.0, 0.16);
+        press_key(&mut app, KeyCode::F6, Key::F6);
+        for _ in 0..40 {
+            render_frame(&mut app);
+        }
+        assert_eq!(report(&app).instances, 0, "the Cloud Tree population must stop in fallback mode");
+        capture(&mut app, &target, output.join("12-fallback-volumetric.png"));
+    }
+    fs::write(output.join("measurements.txt"), table.join("\n") + "\n").unwrap();
+}

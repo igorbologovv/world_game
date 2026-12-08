@@ -1,7 +1,10 @@
 //! The transparent planet-centered cloud volume.
 
 mod fields;
+mod tree;
 mod volumetric;
+
+pub use tree::{CloudTreeDiagnostics, CloudTreeReport, PopulationReport};
 
 use bevy::{
     light::NotShadowCaster,
@@ -25,20 +28,30 @@ const TOP: f32 = 7_900.0;
 const SHADER: &str = "shaders/planet_clouds.wesl";
 
 pub(super) fn install(app: &mut App) {
+    let tree = tree::enabled();
     app.add_plugins(MaterialPlugin::<CloudMaterial>::default())
-        .init_resource::<CloudMode>()
+        .insert_resource(if tree { CloudMode::Tree } else { CloudMode::Volumetric })
+        .insert_resource(TreeAvailable(tree))
         .add_systems(Startup, spawn.after(WorldReady))
         .add_systems(Update, select_renderer);
     volumetric::install(app);
+    if tree {
+        tree::install(app);
+    }
 }
 
-#[derive(Default, Resource, Clone, Copy, PartialEq, Eq)]
+#[derive(Resource, Clone, Copy, PartialEq, Eq, Debug)]
 enum CloudMode {
-    #[default]
+    /// Recursive Cloud Tree population (`IGOR_CLOUD_TREE=1`).
+    Tree,
     Volumetric,
     Legacy,
     Clear,
 }
+
+/// Whether the Cloud Tree renderer is part of the F6 cycle.
+#[derive(Resource, Clone, Copy)]
+struct TreeAvailable(bool);
 
 #[derive(Component)]
 struct CloudVisibility;
@@ -54,18 +67,22 @@ struct CloudFields {
 
 fn select_renderer(
     keyboard: Option<Res<ButtonInput<KeyCode>>>,
+    tree: Res<TreeAvailable>,
     mut mode: ResMut<CloudMode>,
     mut proxy: Query<&mut Visibility, With<LegacyProxy>>,
 ) {
     if keyboard.is_some_and(|keys| keys.just_pressed(KeyCode::F6)) {
         *mode = match *mode {
+            CloudMode::Tree => CloudMode::Volumetric,
             CloudMode::Volumetric => CloudMode::Legacy,
             CloudMode::Legacy => CloudMode::Clear,
+            CloudMode::Clear if tree.0 => CloudMode::Tree,
             CloudMode::Clear => CloudMode::Volumetric,
         };
         info!(
             "Planetary clouds (F6): {}",
             match *mode {
+                CloudMode::Tree => "cloud tree",
                 CloudMode::Volumetric => "volumetric",
                 CloudMode::Legacy => "legacy",
                 CloudMode::Clear => "clear",

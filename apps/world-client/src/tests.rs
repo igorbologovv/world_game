@@ -322,4 +322,6 @@ pub(super) mod forest_render;
 
 mod cloud_render;
 
+mod cloud_tree_render;
+
 mod terrain_render;

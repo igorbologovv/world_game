@@ -393,7 +393,7 @@ pub(super) fn capture(app: &mut App, target: &Handle<Image>, path: PathBuf) {
     panic!("screenshot was not saved: {path:?}");
 }
 
-fn aim_near_sun(world: &mut World, offset: f64) {
+pub(super) fn aim_near_sun(world: &mut World, offset: f64) {
     let sun = world
         .query::<(&Transform, &bevy::light::SunDisk)>()
         .iter(world)
@@ -417,7 +417,7 @@ fn aim_near_sun(world: &mut World, offset: f64) {
     *camera.transform = Transform::from_translation(translation).looking_to(aim, up);
 }
 
-fn set_camera(world: &mut World, distance: f64, altitude: f64, tilt: f64) {
+pub(super) fn set_camera(world: &mut World, distance: f64, altitude: f64, tilt: f64) {
     let spawn = terrain_aligned_direction(PALM_COAST_REGION.spawn.direction);
     let toward_coast = terrain_aligned_direction(PALM_COAST_REGION.spawn.look_at);
     let tangent = (toward_coast - spawn * toward_coast.dot(spawn)).normalize();

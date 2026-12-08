@@ -22,6 +22,7 @@ use bevy::{
 };
 pub use celestial::{PresentationSun, sun_direction_at};
 pub use terrain_surface::TerrainResidency;
+pub use clouds::{CloudTreeDiagnostics, CloudTreeReport, PopulationReport};
 use surface_materials::SurfaceTextures;
 use world_core::{
     canopy::{CanopyLayout, ForestCanopy, GroundCoverAtlas, GroundCoverLayout},
