@@ -6,7 +6,8 @@
 //!
 //! `CLOUD_CAPTURE_DIR` (default `target/cloud-tree-m3`), `CLOUD_CAPTURE_SIZE`
 //! (default `1280x720`) and `CLOUD_CASE` (substring of a case name) select the
-//! output, its size and a subset of the poses.
+//! output, its size and a subset of the poses. `IGOR_CLOUD_SET` selects the
+//! renderer configuration, e.g. `config=A` (Milestone 3) or `config=F`.
 
 use std::{
     fs,
@@ -128,7 +129,8 @@ fn cloud_tree_planetary_sweep() {
             wall.push(start.elapsed().as_secs_f64() * 1000.0);
             let r = report(&app);
             if let Some(g) = r.renderer.gpu {
-                gpu.push(f64::from(g.total_ms));
+                // The span from the first to the last cloud pass.
+                gpu.push(f64::from(g.span_ms));
             }
             prepare.push(f64::from(r.renderer.cpu_prepare_ms));
             population.push(f64::from(r.population.cpu_ms));
@@ -150,7 +152,7 @@ fn cloud_tree_planetary_sweep() {
             s.points_translucent,
             s.points_resident,
             median(gpu),
-            s.gpu.map_or("n/a".to_owned(), |g| format!("shade {:.2} opq {:.2} trn {:.2} vol {:.2} cmp {:.2}", g.shade_ms, g.opaque_ms, g.translucent_ms, g.volume_ms, g.composite_ms)),
+            s.gpu.map_or("n/a".to_owned(), |g| format!("shade {:.2} raster {:.2} light {:.2} core {:.2} trn {:.2} vol {:.2} cmp {:.2}", g.shade_ms, g.raster_ms, g.light_ms, g.opaque_ms, g.translucent_ms, g.volume_ms, g.composite_ms)),
             median(prepare),
             median(population),
             median(wall),

@@ -26,6 +26,7 @@
 //! | `IGOR_CLOUD_POINT_BUDGET` | `2400000` | drawn points above which every cloud coarsens (0 disables) |
 //! | `IGOR_CLOUD_GPU_MIB` | `320` | GPU point pool budget |
 //! | `IGOR_CLOUD_CPU_MIB` | `768` | CPU brick cache budget |
+//! | `IGOR_CLOUD_SET` | none | renderer overrides applied over the selected `config=F,opacity=0`, e.g. `config=A` (Milestone 3) or `debug=coverage` (see `CloudSettings::apply_overrides`) |
 
 mod population;
 
@@ -234,7 +235,10 @@ fn populate(
 
 fn log_report(altitude: f64, instances: usize, p: &PopulationReport, r: &CloudStats) {
     let gpu = r.gpu.map_or("n/a".to_owned(), |g| {
-        format!("{:.2} ms (shade {:.2}, opaque {:.2}, translucent {:.2}, volume {:.2}, composite {:.2})", g.total_ms, g.shade_ms, g.opaque_ms, g.translucent_ms, g.volume_ms, g.composite_ms)
+        format!(
+            "{:.2} ms span (shade {:.2}, core raster {:.2}, core light {:.2}, core {:.2}, translucent {:.2}, volume {:.2}, composite {:.2})",
+            g.span_ms, g.shade_ms, g.raster_ms, g.light_ms, g.opaque_ms, g.translucent_ms, g.volume_ms, g.composite_ms
+        )
     });
     info!(
         "Cloud Tree @ {:.1} km: {} submitted ({}; {} over budget), {} visible, {} drawn, {} below horizon; points {} opaque + {} translucent, {} resident; GPU {}; CPU population {:.2} ms, prepare {:.2} ms; cells {} visited / {} occupied / {} cached; GPU memory {:.0} MiB; prototypes {}/{}",
@@ -313,8 +317,11 @@ struct TreeRender {
     submitted: bool,
 }
 
+/// Renderer configuration used unless `IGOR_CLOUD_SET` overrides it.
+const SELECTED_RENDERER: &str = "config=F,opacity=0";
+
 fn settings() -> CloudSettings {
-    CloudSettings {
+    let mut settings = CloudSettings {
         // Hierarchy node counts are diagnostics only and cost CPU per cloud.
         node_stats: false,
         gpu_budget_mib: env("IGOR_CLOUD_GPU_MIB", 320),
@@ -322,7 +329,17 @@ fn settings() -> CloudSettings {
         target_pixels: env("IGOR_CLOUD_TARGET_PIXELS", 3.0),
         point_budget: env("IGOR_CLOUD_POINT_BUDGET", 2_400_000),
         ..CloudSettings::default()
+    };
+    // Milestone 4 selection: compute-rasterized core with deferred lighting
+    // and oriented compute shells; the core opacity transition stays off.
+    // `IGOR_CLOUD_SET=config=A` restores the Milestone 3 renderer.
+    settings.apply_overrides(SELECTED_RENDERER).expect("valid renderer selection");
+    if let Ok(spec) = std::env::var("IGOR_CLOUD_SET") {
+        if let Err(e) = settings.apply_overrides(&spec) {
+            warn!("IGOR_CLOUD_SET: {e}");
+        }
     }
+    settings
 }
 
 fn draw(
