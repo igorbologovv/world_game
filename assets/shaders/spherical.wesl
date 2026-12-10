@@ -565,7 +565,12 @@ fn spherical_land_depth(input: VertexOutput, height: f32) -> f32 {
     if discriminant <= 0.0 || b >= 0.0 || altitude <= 0.0 {
         return input.position.z;
     }
-    let distance = radius * c / max(sqrt(discriminant) - b, 1e-8);
+    let root = sqrt(discriminant);
+    let far = root - b;
+    // Keep the original fragment on its side of the ray's tangent point.
+    // Back-facing skirts can otherwise be moved to the visible hemisphere.
+    let near = c / max(far, 1e-8);
+    let distance = radius * select(near, far, range >= -b * radius);
     return min(input.position.z * range / max(distance, 1.0), 1.0);
 }
 
@@ -576,6 +581,13 @@ fn fragment(input: VertexOutput) -> TerrainFragmentOutput {
     @if(ANALYTIC_OCEAN_TERRAIN)
     if height <= point_transition.w { discard; }
     let direction = normalize(position);
+    @if(ANALYTIC_OCEAN_TERRAIN)
+    {
+        // Skirts span radial planes and exist only to hide mesh LOD gaps.
+        // Exclude them from the spherical land surface beside the analytic sea.
+        let mesh_plane = cross(dpdx(input.world_position.xyz), dpdy(input.world_position.xyz));
+        if abs(dot(mesh_plane, direction)) <= 0.02 * length(mesh_plane) { discard; }
+    }
     let surface_normal = normalize(input.world_normal);
     let slope = length(cross(direction, surface_normal));
     let dx = dpdx(position);

@@ -100,6 +100,9 @@ fn ocean_distance_sweep() {
         ("09-fast", 18_000.0, 470.0, -0.15),
         ("10-analytic-handoff-low", 18_000.0, 1_187.0, -0.20),
         ("11-analytic-handoff-high", 18_000.0, 1_214.0, -0.20),
+        ("12-seams-coast", 7_400.0, 720.0, -0.20),
+        ("13-seams-flight", 7_400.0, 1_500.0, -0.20),
+        ("14-seams-offshore", 18_000.0, 1_500.0, -0.20),
     ] {
         if selected.as_ref().is_some_and(|s| !name.contains(s)) {
             continue;
