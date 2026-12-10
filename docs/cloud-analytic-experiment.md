@@ -1,0 +1,21 @@
+# Analytic cloud field experiment
+
+This branch uses the existing planetary population, weather, wind, archetypes,
+prototype seeds and instance placement. Enable the experimental renderer with
+`IGOR_CLOUD_TREE=1 IGOR_CLOUD_ANALYTIC=1` (keep the usual launch arguments).
+Without the second variable the existing renderer remains the baseline.
+
+All visible instances use analytic compact polynomial ellipsoid integrals,
+with host-depth clipping and camera-inside support. Bricks, surface extraction,
+shell splats and lighting atlas generation are bypassed. The existing far
+weather field is retained as a background fallback, not yet analytic.
+The first version uses symmetric sheared kernels, provisional per-node
+self-shadowing, approximate depth order and screen-space tile lists.
+No inter-node or inter-cloud shadow transport yet; no mass-conserving LOD
+aggregation or procedural child reconstruction yet. It is not expected to
+match the original morphology or lighting.
+
+Validate compilation and WGSL on the target machine before benchmarking.
+Compare identical weather seeds and camera paths, including dense overcast,
+ground, flight, orbit and inside-cloud views. Record GPU total and composite
+time, CPU prepare time, node count and memory. No performance claim is made.
