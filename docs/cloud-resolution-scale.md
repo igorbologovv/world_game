@@ -87,30 +87,19 @@ The lighting field is resolved more finely than the material it represents. Ligh
 
 ### Decoupled lighting
 
-When the optical resolution is below the layer's, the recipe surface is lit in two steps:
+When the optical resolution is below the layer's, the light pass shades a representative point from each visible surface layer in each optical pixel. It stores premultiplied radiance, instance ID, view distance and a relief proxy derived from the smooth normal and recipe occlusion.
 
-1. **Light pass** (`fs_surface_light`, one fragment per light pixel). Each light pixel covers a block of layer pixels. It shades the covered layer pixel nearest the block's centre with the unchanged material and stores four values:
-   - radiance;
-   - view distance;
-   - the block's covered share;
-   - a relief proxy: wrapped Lambert of the smooth normal times half the recipe occlusion.
-2. **Resolve** (`fs_surface_resolve`, per layer pixel). It keeps the pixel's own coverage and depth.
-   - **Radiance.** It takes the bilinear light samples, weighted by agreement of view distance (full weight below 2% relative difference, none above 8%). Lighting blends along a billow and softly across nearby overlapping billows, but not onto distant surfaces.
-   - **Fallback.** A pixel that no light sample matches, such as a small fragment in front, is shaded directly.
-   - **Relief.** Fine relief returns as the ratio of the pixel's own proxy to the interpolated proxy (`optical_detail`, default 0.5, clamped to [0.6, 1.5]).
-   - **Rim fade.** The fade into the density bands comes from a cubic B-spline of the light samples' covered share. It is as wide as a 25% layer's fade but continuous.
+The resolve gathers depth-compatible light samples from the same instance, including samples that move between front and rear at a silhouette. Where those samples have weak support, the resolve blends into direct shading. The layer pixel keeps its own visibility and depth. Its relief is restored from the ratio of its own proxy to the gathered proxy, controlled by `optics_detail`.
 
-The composite rebuilds the core's outer coverage with a cubic B-spline over 4×4 layer pixels instead of bilinear taps, and keeps the radiance. Silhouettes lose the stair steps of a binary per-pixel coverage, and inside the cloud nothing changes.
-
-The lighting footprint (atlas mips and octree shadow refinement) follows the optical resolution. Geometry, brick selection, the shells, the near volume and the far field do not change. Without `optics`, every path is identical to before; the earlier 50% capture is reproduced to within 0.0006 levels.
+The silhouette fade checks neighbouring layer pixels for both matching instance and depth. The fade radius follows the optical scale. This preserves the shading bandwidth of the optical pass while softening silhouettes against sky, terrain and other clouds.
 
 | Override | Effect |
 | --- | --- |
-| `optics=25%` | Light the surface at 25% of the host. The value must lie between 12.5% and 100%. A value at or above the layer scale only moves the lighting footprint. |
-| `optics_detail=0.5` | Relief restored below the light resolution: 0 gives pure 25% shading, 1 gives full per-pixel relief. |
+| `optics=25%` | Light the surface at 25% of the host. The value must lie between 12.5% and 100%. A value at or above the layer scale moves the lighting footprint. |
+| `optics_detail=0.5` | Relief restored below the light resolution. 0 gives the optical pass's shading, and 1 restores full per-pixel relief. |
 | `optics=layer` | Return to the layer's own resolution. |
 
-### Results
+### Original single-surface results
 
 All four configurations were frozen at 1600×900, with the far field at `far_scale=3`.
 

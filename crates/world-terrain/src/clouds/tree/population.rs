@@ -364,7 +364,7 @@ pub(crate) const TIERS: [Tier; 9] = [
     Tier {
         name: "scraps",
         cell: 3_000.0,
-        range: 42_000.0,
+        range: 30_000.0,
         fallback_range: 42_000.0,
         layer: 0,
         members: [1, 6],
@@ -381,7 +381,7 @@ pub(crate) const TIERS: [Tier; 9] = [
     Tier {
         name: "cumulus",
         cell: 7_000.0,
-        range: 115_000.0,
+        range: 70_000.0,
         fallback_range: 115_000.0,
         layer: 0,
         members: [1, 6],
@@ -398,7 +398,7 @@ pub(crate) const TIERS: [Tier; 9] = [
     Tier {
         name: "masses",
         cell: 16_000.0,
-        range: 270_000.0,
+        range: 150_000.0,
         fallback_range: 270_000.0,
         layer: 1,
         members: [1, 4],
@@ -415,7 +415,7 @@ pub(crate) const TIERS: [Tier; 9] = [
     Tier {
         name: "clusters",
         cell: 40_000.0,
-        range: 450_000.0,
+        range: 260_000.0,
         fallback_range: 720_000.0,
         layer: 2,
         members: [1, 3],
@@ -432,7 +432,7 @@ pub(crate) const TIERS: [Tier; 9] = [
     Tier {
         name: "belts",
         cell: 90_000.0,
-        range: 700_000.0,
+        range: 360_000.0,
         fallback_range: 2_500_000.0,
         layer: 3,
         members: [1, 5],
@@ -449,7 +449,7 @@ pub(crate) const TIERS: [Tier; 9] = [
     Tier {
         name: "bands",
         cell: 24_000.0,
-        range: 270_000.0,
+        range: 150_000.0,
         fallback_range: 270_000.0,
         layer: 1,
         members: [1, 3],
@@ -466,7 +466,7 @@ pub(crate) const TIERS: [Tier; 9] = [
     Tier {
         name: "veils",
         cell: 60_000.0,
-        range: 400_000.0,
+        range: 240_000.0,
         fallback_range: 900_000.0,
         layer: 4,
         members: [1, 3],
@@ -483,7 +483,7 @@ pub(crate) const TIERS: [Tier; 9] = [
     Tier {
         name: "cirrus",
         cell: 50_000.0,
-        range: 400_000.0,
+        range: 240_000.0,
         fallback_range: 900_000.0,
         layer: 5,
         members: [2, 6],
@@ -524,9 +524,8 @@ const ORBITAL: usize = 8;
 /// Far-field channels: cumulus; masses and bands; clusters; belts; the
 /// high veils and cirrus.
 pub(crate) const FAR_CHANNELS: usize = 5;
-/// Instances fade out between these projected sizes of `Tier::typical`
-/// (pixels); the far field takes over below them.
-pub(crate) const DOT_FADE: [f64; 2] = [2.5, 7.0];
+/// Projected-size fade for the legacy population without a far field.
+const FALLBACK_DOT_FADE: [f64; 2] = [2.5, 7.0];
 /// Instances fade out between this fraction of their range and the range.
 pub(crate) const RANGE_FADE: f64 = 0.72;
 
@@ -578,7 +577,13 @@ impl Tier {
     /// carries one minus this.
     pub(crate) fn instance_presence(&self, d: f64, focal: f64, far: bool) -> f64 {
         let range = self.instance_range(far);
-        let dots = if self.eye_altitude.is_some() { [0.6, 1.6] } else { DOT_FADE };
+        let dots = if self.eye_altitude.is_some() {
+            [0.6, 1.6]
+        } else if far {
+            igor_renderer::cloud_tree::FAR_DOT_FADE.map(f64::from)
+        } else {
+            FALLBACK_DOT_FADE
+        };
         (1.0 - smoothstep(RANGE_FADE * range, range, d)) * smoothstep(dots[0], dots[1], self.typical * focal / d.max(1.0))
     }
 }
@@ -1628,6 +1633,9 @@ mod tests {
         let up = DVec3::new(0.55, 0.2, 0.81).normalize();
         let forward = (DVec3::Y - up * up.y).normalize();
         let mut p = Population::new(2, 0.25, wind(), 40_000);
+        // Exercise the archetypes and their altitudes before the far
+        // field merges their distant instances into a shared channel.
+        p.far_field = false;
         p.set_wind_reference(up);
         let e = eye_at(up, 12_000.0, forward * 0.85 - up * 0.15);
         let mut kinds = HashMap::<CloudArchetype, Vec<f64>>::new();

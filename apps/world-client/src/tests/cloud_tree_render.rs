@@ -144,6 +144,7 @@ fn cloud_tree_planetary_sweep() {
         }
         let (mut wall, mut gpu, mut prepare, mut population) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let (mut raster, mut resolve, mut shadows, mut scattering, mut composite) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut shell, mut binning, mut shading) = (Vec::new(), Vec::new(), Vec::new());
         for frame in 1..=30 {
             if sun_step != 0.0 {
                 app.world_mut().resource_mut::<PresentationSun>().seconds = sun_seconds.map(|s| s + f64::from(frame) * sun_step);
@@ -160,6 +161,9 @@ fn cloud_tree_planetary_sweep() {
                 shadows.push(f64::from(g.shadow_ms));
                 scattering.push(f64::from(g.scatter_ms));
                 composite.push(f64::from(g.composite_ms));
+                shell.push(f64::from(g.translucent_ms));
+                binning.push(f64::from(g.shell_bin_ms));
+                shading.push(f64::from(g.shade_ms));
             }
             prepare.push(f64::from(r.renderer.cpu_prepare_ms));
             population.push(f64::from(r.population.cpu_ms));
@@ -174,7 +178,7 @@ fn cloud_tree_planetary_sweep() {
         }
         let s = r.renderer;
         let line = format!(
-            "{name:18} settle {settle_frames:3} | cpu split inst {:.2} sel {:.2} jobs {:.2} | submitted {:5} visible {:5} drawn {:5} (traversed {:4}) horizon-culled {:4} | tiers {:?} | points opq {:8} trn {:8} resident {:9} | covered {} | GPU span {:6.3} ms raster {:6.3} ms core {:6.3} ms shadow bake {:6.3} ms scatter bake {:6.3} ms composite {:6.3} ms (last {}) | CPU prepare {:5.2} ms population {:5.2} ms | frame {:6.1} ms | mem {:5.0} MiB | cells {}",
+            "{name:18} settle {settle_frames:3} | cpu split inst {:.2} sel {:.2} jobs {:.2} | submitted {:5} visible {:5} drawn {:5} (traversed {:4}) horizon-culled {:4} | tiers {:?} | points opq {:8} trn {:8} resident {:9} | covered {} | GPU span {:6.3} ms raster {:6.3} ms core {:6.3} ms shadow bake {:6.3} ms scatter bake {:6.3} ms composite {:6.3} ms shell {:6.3} ms (bin {:6.3} ms, point shade {:6.3} ms, last {}) | CPU prepare {:5.2} ms population {:5.2} ms | frame {:6.1} ms | mem {:5.0} MiB | cells {}",
             s.cpu_instances_ms,
             s.cpu_select_ms,
             s.cpu_jobs_ms,
@@ -194,6 +198,9 @@ fn cloud_tree_planetary_sweep() {
             median(shadows),
             median(scattering),
             median(composite),
+            median(shell),
+            median(binning),
+            median(shading),
             s.gpu.map_or("n/a".to_owned(), |g| format!("shade {:.2} raster {:.2} light {:.2} optics {:.2} core {:.2} trn {:.2} vol {:.2} cmp {:.2} far {:.2} (march {:.2}) at 1/{}", g.shade_ms, g.raster_ms, g.light_ms, g.optics_ms, g.opaque_ms, g.translucent_ms, g.volume_ms, g.composite_ms, g.far_ms, g.far_march_ms, s.far_scale.unwrap_or(0))),
             median(prepare),
             median(population),

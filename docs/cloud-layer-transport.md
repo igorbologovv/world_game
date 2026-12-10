@@ -70,3 +70,59 @@ The accelerated orbital run updated the local sun every frame. The times below i
 | Both on | 1.143 | 0.407 | 0.269 | 5.59 |
 
 The Vulkan occlusion fixture uses an odd-sized host target with a foreground depth edge through a reduced-resolution footprint. It verifies that the resolved core, shells and near-volume colour are occluded by the foreground and that the uncovered cloud silhouette retains intermediate alpha. An additional game sweep exercised both the hierarchical surface and compute shells at 801×451.
+
+
+## Overlapping surfaces and shells
+
+The recipe raster keeps the nearest surface and the nearest surface from a second instance. Other billows from the first instance already contribute to its material's view column. The resolve keeps each surface's colour, opacity and depth. The composite tests each depth against terrain and places the front surface over the rear using premultiplied radiance.
+
+At a close intersection, the direct and scattered orders use the sum of the local sun column and the cached optical depth from neighbouring clouds. Source radiance blends by optical depth as the two surfaces meet, while the two view transmittances multiply. The transition width follows the volume voxels and the optical footprint. Depth and instance checks fade each silhouette individually, including where the sky behind it is already covered by another cloud.
+
+The transition band keeps its Gaussian splats and bins them into 8×4-pixel tiles. It rejects splats hidden by opaque cores or terrain before lighting them, uses the mip-aware sun cone for the soft lighting, and accumulates the optical depth in front of, between and behind the two surfaces. Projection and lighting share one pass. Each stratum still contributes to the band at every shell LOD.
+
+| Diagnostic override | Effect |
+| --- | --- |
+| `surface_layers=0` | Use the nearest recipe surface alone. |
+| `shared_optics=0` | Keep both surfaces with separate lighting and ordered compositing through intersections. |
+| `depth_edges=0` | Use the original coverage fade and depth-only front light filter. |
+| `shell_opaque_cull=0` | Retain shell splats behind opaque recipe surfaces. |
+
+### Game captures
+
+The game integration sweep exercises the Palm Coast ground, ocean, cloud-level, above-cloud, near-space and orbital views. Run it at both sun positions, followed by the 28-pose ground-to-orbit sweep.
+
+```bash
+for sun in 0 19000; do
+  for pose in 0 flight; do
+    WGPU_BACKEND=vulkan IGOR_CLOUD_TIME_SCALE=0 CLOUD_SUN_SECONDS="$sun" \
+      CLOUD_CAPTURE_SIZE=1600x900 CLOUD_CASE="$pose" \
+      CLOUD_CAPTURE_DIR="target/cloud-overlap/$sun-$pose" \
+      IGOR_CLOUD_SET="resolution=0.5,optics=25%,far_scale=3" \
+      cargo test --release --locked --offline -p world-client \
+        cloud_tree_planetary_sweep -- --ignored --nocapture
+  done
+done
+```
+
+For separate comparisons, select `CLOUD_CASE=05` and apply one diagnostic override at a time. Compare single-layer and two-layer images with `shared_optics=0` in both. Use `debug=core` to see the shared transport without attenuation from the exterior band. The Vulkan composite tests check the expected premultiplied pixel values and terrain clipping directly.
+
+The transition used the tiled compute path even with the default shell selection. It now allocates its projection buffer for that path. The smaller shell records use 48 bytes per splat, and shell lighting is included in the projection and binning timestamp.
+
+### GPU measurements
+
+AMD Radeon RX 6750 XT, Vulkan RADV, 1600×900, 50% cloud layer, 25% optics and far march at 1/3 scale. The full span and new shell times are 30-frame medians. The preserved baseline logged its shell and point-lighting split in the last reported GPU sample, so the baseline shell column sums those two values.
+
+| Sun and view | Baseline shell and point lighting | Updated shell including lighting | Baseline cloud GPU span | Updated cloud GPU span |
+| --- | ---: | ---: | ---: | ---: |
+| Day, ground | 5.36 ms | 2.95 ms | 8.92 ms | 7.64 ms |
+| Day, ocean | 5.24 ms | 3.52 ms | 8.89 ms | 8.64 ms |
+| Day, among clouds | 5.31 ms | 4.30 ms | 9.05 ms | 9.61 ms |
+| Day, near space | 0.93 ms | 0.00 ms | 3.75 ms | 1.75 ms |
+| Sunset, ground | 4.68 ms | 2.97 ms | 7.99 ms | 7.74 ms |
+| Sunset, ocean | 4.99 ms | 3.74 ms | 8.89 ms | 9.32 ms |
+| Sunset, among clouds | 5.21 ms | 3.98 ms | 8.33 ms | 8.95 ms |
+| Sunset, near space | 0.85 ms | 0.00 ms | 3.55 ms | 1.78 ms |
+
+The second surface raises raster and resolve cost in overlap-heavy views. The corrected shell buffer and the additional surface and visibility targets also increase reported renderer memory. The daytime among-cloud view rose from 578 MiB to 716 MiB after streaming settled. Its instance count fell from 1,119 to 436 as the far field took a larger share.
+
+At 400 km, the near-space view now uses the continuous field alone. In the ascent, the 269 km pose went from 119 instances to 5, and the 428 km pose went from 21 to none. Both poses retain the larger weather structure as smaller projected details merge into the far map.

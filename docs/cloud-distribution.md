@@ -35,11 +35,12 @@ Each altitude layer rotates rigidly about its own axis. A divergence-free region
 
 - **Levels.** Five azimuthal-equidistant maps around the nadir, with arc radii of 180, 450, 1100, 2700 and 6000 km. Each map is 256² texels.
 - **Channels.** Five channels share the maps: cumulus and scraps, masses and bands, clusters, belts, and veils with cirrus. Each channel stores the optical depth that preserves the transmittance of its clouds, together with the low and high layer heights. The renderer draws each channel with one minus the presence of the instances it replaces. The instances fade out over the same range in which the field fades in, so the transition neither doubles up nor leaves a gap. The test `channels_complement_instance_presence` checks this for every far tier.
+- **Handoff.** The range fade starts at 72% of each channel's limit. Cumulus hands off by 70 km, masses and bands by 150 km, clusters by 260 km, belts by 360 km, and veils and cirrus by 240 km. The projected-size fade can take over sooner, as the typical diameter falls from 14 to 5 host pixels. The renderer and population share these thresholds.
 - **Bake.** A hierarchy cell that spans at least 3 texels is splatted exactly as Gaussians. Smaller cells contribute the statistical expectation of their tier: the occupancy probability times the calibrated opaque area. This keeps silhouettes, clear gaps and the mean optical thickness while the camera recedes, without keeping thousands of individual objects.
 - **Render.** `igor_renderer::cloud_tree` marches the shell at reduced resolution after the instance composite, then upsamples it over the host colour.
-  - **Occlusion.** The march stops at the host depth, at opaque cloud cores and at the bottom of the shell.
+  - **Occlusion.** The march stops at the host depth, at either opaque surface layer and at the bottom of the shell.
   - **Lighting.** It uses the instance slab lighting and the `CloudTone` shaping, plus per-pixel aerial perspective, which reduces contrast with distance.
-  - **Detail.** Log-space erosion octaves and wind-stretched cloudlets add structure only where the map is coarser than a pixel. The field therefore recovers individual clouds smoothly as the instances take over.
+  - **Detail.** Log-space erosion octaves and wind-stretched cloudlets add structure only where the map is coarser than a pixel. Small cloudlets and the finer erosion octaves fade into the map’s mean optical depth from 90 to 240 km. The renderer also blends toward coarser map levels as the projected texels shrink, so the broader wind-stretched structure remains visible approaching orbit.
 - **Adaptive resolution.** The march scale moves between 1/2 and 1/4 to keep the pass within `far_budget`.
 
 | `IGOR_CLOUD_SET` override | Default | Effect |
@@ -50,7 +51,7 @@ Each altitude layer rotates rigidly about its own axis. A divergence-free region
 | `far_budget=MS` | 1.5 | Target milliseconds for the adaptive scale. |
 | `far_occlude=0` | on | Ignore host depth and cloud cores. |
 
-## Measurements
+## Original far-field measurements
 
 These measurements come from an AMD Radeon RX 6700-class GPU (Navi 22) with Vulkan, 1600×900 captures, and 30-frame timestamp medians. "Baseline" is the tonality commit with the far field off.
 
