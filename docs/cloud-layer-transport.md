@@ -1,0 +1,70 @@
+# Cloud layer resolution and multiple scattering
+
+Enable Cloud Tree with `IGOR_CLOUD_TREE=1` and choose the existing hierarchical surface material with `IGOR_CLOUD_SET=config=S,material=hierarchical`. Append either or both overrides.
+
+| Override | Effect |
+| --- | --- |
+| `resolution=half` | Rasterize and shade the cloud core, shells and near volume at half the host width and height. Composite at the original host size. |
+| `multiscatter=1` | Exchange scattered sunlight between distributed cloud hierarchy nodes. |
+| `resolution=full,multiscatter=0` | Select the original resolution and empirical scattering. |
+
+## Half-resolution layer
+
+Brick selection still uses the host viewport and still runs through the single-pixel surface rasterizer. The half-size targets round up on odd dimensions. The reconstruction combines premultiplied samples, reduces mixing across cloud depth discontinuities, and checks cloud core taps against the full-resolution host depth. Where the host depth is multisampled, it uses the nearest covered sample.
+
+The shell and near-volume passes integrate to a conservative depth formed from the nearest host depth in their low-resolution footprint and the low-resolution cloud core. The full-resolution composite rejects a shell or volume sample if that interval can extend behind the destination terrain. This protects mixed terrain pixels at the cost of a possible narrow underfill along a foreground depth edge. The game supplies its host depth for sampling.
+
+## Multiple scattering
+
+The reusable prototype graph retains up to 32 distributed light sources. Larger hierarchy nodes have their own source, and smaller nodes contribute their density mass and position moments to their nearest retained ancestor. Four samples of the density field estimate optical thickness between each pair. The GPU attenuates the links by the receiver's extinction and its instance scale. Existing world-cloud shadows reduce the direct sunlight reaching a source.
+
+The graph apportions incident sunlight using the node's projected area and optical thickness, then bounds total incident energy by the projected prototype box. Each source's geometric transfer fractions sum to at most one before visibility and absorption. The four successive bounce passes apply Beer–Lambert transmittance and a 0.94 single-scattering albedo. Only the escaping share of each higher-order bounce contributes to the radiance cache. The shader splits the incident light between resolved node transport and the existing local diffusion estimate. The local estimate receives more weight where a voxel is optically thick, preserving shading from structure below the graph's resolution. Both paths use the existing broad inter-cloud shadow transmission.
+
+The GPU stores the result in local-space probes and the surface, shells and near march sample the interpolated radiance. Small projected clouds blend toward a single representative value. Cache refreshes use the exact local sun vector and external shadow cache, so there are no angular bins. Diffuse exchange runs within each cloud instance. Direct sunlight includes the existing inter-instance occlusion. The finite bounce count and aggregated density approximate transport through very thick clouds.
+
+Use `mat_debug=8` with a surface material to inspect the scattered contribution.
+
+## Reproduce the comparison
+
+The game integration test runs the complete population from ground level to orbit and saves 30-frame timestamp medians and screenshots. Freeze the weather and sun for matched screenshots.
+
+```bash
+for options in resolution=full resolution=half multiscatter=1 'resolution=half,multiscatter=1'; do
+  WGPU_BACKEND=vulkan IGOR_CLOUD_TIME_SCALE=0 CLOUD_SUN_SECONDS=0 \
+    CLOUD_CAPTURE_SIZE=1600x900 CLOUD_CAPTURE_DIR="target/cloud-layer-transport/$options" \
+    IGOR_CLOUD_SET="config=S,material=hierarchical,$options" \
+    cargo test --release --locked --offline -p world-client \
+      cloud_tree_planetary_sweep -- --ignored --nocapture
+done
+```
+
+Set `CLOUD_CASE=09-orbit CLOUD_SUN_STEP=12` to measure cache refreshes with the sun moving. The test saves a sequence at five-frame intervals.
+
+## GPU and visual results
+
+AMD Radeon RX 6750 XT, Vulkan RADV, 1600×900. The sweeps cover all six population tiers. The orbital view submitted 2,471 clouds and drew 1,972. The original implementation was measured before the changes. Both off is the same renderer configuration with the new options disabled. The table shows median cloud GPU span with counters off, in milliseconds.
+
+| View | Original | Both off | Half only | Scattering only | Both |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Ground | 3.898 | 3.941 | 1.766 | 3.837 | 1.957 |
+| Ground horizon | 2.782 | 2.788 | 1.199 | 2.752 | 1.328 |
+| Ocean | 3.023 | 3.075 | 1.254 | 3.002 | 1.215 |
+| Backlit ocean | 7.100 | 7.134 | 3.722 | 6.684 | 3.716 |
+| Among clouds | 8.029 | 7.994 | 3.491 | 7.870 | 3.623 |
+| Above clouds | 2.643 | 2.734 | 0.937 | 2.624 | 0.971 |
+| High altitude | 2.526 | 2.569 | 0.802 | 2.522 | 0.841 |
+| Near space | 3.390 | 3.415 | 1.306 | 3.336 | 1.358 |
+| Orbit | 1.770 | 1.777 | 0.443 | 1.786 | 0.452 |
+
+With both options enabled, the median reduction across the nine views was **60%** against the original implementation and **60%** against the both-off control. On the fixed-sun orbital view, the half-size core and visibility allocation reduced total measured renderer GPU storage from 546 MiB in the control to 523 MiB with both options. The bake is skipped while the lighting inputs are stable. Half resolution also skips empty shell work and the layer-depth pass when no shell or near volume needs it.
+
+Half resolution retains the soft alpha transition of large edges and removes some subpixel fragments and fine creases. The scattering path redistributes light across broad billows. In the near-space cluster, it lights one side of the main cloud more evenly, which also smooths some of the contrast between its creases. The four settings keep the same extracted geometry. Run-to-run differences in streamed brick selection can occur while approaching dense clouds.
+
+The accelerated orbital run updated the local sun every frame. The times below include the full cloud GPU span and distinguish the scattering bake from the existing shadow bake.
+
+| Configuration | GPU span ms | Shadow bake ms | Scatter bake ms | CPU prepare ms |
+| --- | ---: | ---: | ---: | ---: |
+| Both off | 2.191 | 0.405 | 0.000 | 5.41 |
+| Both on | 1.143 | 0.407 | 0.269 | 5.59 |
+
+The Vulkan occlusion fixture uses an odd-sized host target with a foreground depth edge through a reduced-resolution footprint. It verifies that the resolved core, shells and near-volume colour are occluded by the foreground and that the uncovered cloud silhouette retains intermediate alpha. An additional game sweep exercised both the hierarchical surface and compute shells at 801×451.

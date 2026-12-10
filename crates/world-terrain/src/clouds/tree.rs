@@ -31,6 +31,9 @@
 //! `IGOR_CLOUD_SET=config=S,material=hierarchical` selects the single-pixel
 //! surface with hierarchical self-shadowing. Use `material=cone` with
 //! the same configuration to compare lighting at the same surface resolution.
+//! Add `resolution=half` for depth-aware cloud upsampling or
+//! `multiscatter=1` for hierarchical multiple scattering. The switches
+//! can be used independently.
 
 mod population;
 
