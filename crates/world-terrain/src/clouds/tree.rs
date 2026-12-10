@@ -49,14 +49,14 @@ use bevy::{
         Extract, ExtractSchedule, RenderApp,
     },
 };
-use igor_renderer::cloud_tree::{CloudField, CloudInstance, CloudRenderer, CloudSettings, CloudStats, CloudView, HostDepth, PlanetContext};
+use igor_renderer::cloud_tree::{CloudFarField, CloudField, CloudInstance, CloudRenderer, CloudSettings, CloudStats, CloudView, HostDepth, PlanetContext};
 use world_core::{
     planet::RADIUS,
     runtime::{CameraMotion, GridCell, ReferenceFrames, WorldCamera},
 };
 
 use super::{CloudMode, CloudVisibility};
-use population::{Eye, Population, PopulationStats, WindConfig};
+use population::{far::FarMap, Eye, GroundFn, Population, PopulationStats, WindConfig};
 
 /// Bevy and the renderer use different `glam` versions.
 fn g3(v: Vec3) -> igor_renderer::glam::Vec3 {
@@ -82,6 +82,9 @@ struct TreeConfig {
     time_scale: f64,
     budget: usize,
     stats: bool,
+    /// Distant clouds as a continuous far field (`IGOR_CLOUD_FAR=0`
+    /// returns to instances only, with the orbital stand-in tier).
+    far: bool,
 }
 
 impl TreeConfig {
@@ -99,6 +102,7 @@ impl TreeConfig {
             time_scale: env("IGOR_CLOUD_TIME_SCALE", 1.0),
             budget: env("IGOR_CLOUD_BUDGET", 4000),
             stats: std::env::var("IGOR_CLOUD_STATS").as_deref() == Ok("1"),
+            far: env::<u8>("IGOR_CLOUD_FAR", 1) != 0,
         }
     }
 }
@@ -123,8 +127,11 @@ pub struct PopulationReport {
     pub cells_occupied: usize,
     /// Cells in the cache.
     pub cells_cached: usize,
-    /// Instances per tier (scraps, cumulus, masses, clusters, belts, orbital).
-    pub per_tier: [usize; 6],
+    /// Instances per tier (scraps, cumulus, masses, clusters, belts, bands,
+    /// veils, cirrus, orbital).
+    pub per_tier: [usize; population::TIERS.len()],
+    /// Translucent veils joining neighbouring members (included above).
+    pub bridges: usize,
     /// Instances dropped by the budget.
     pub budget_dropped: usize,
     /// CPU time of the population update in milliseconds.
@@ -133,6 +140,11 @@ pub struct PopulationReport {
     pub min_ground_clearance: Option<f64>,
     /// Lowest and highest cumulus bases over terrain with less than 100 m of relief.
     pub flat_cumulus_agl: Option<[f64; 2]>,
+    /// CPU time of the latest far-field bake (on a worker thread), if a far
+    /// field is in use.
+    pub far_build_ms: Option<f32>,
+    /// Weather seconds since that bake.
+    pub far_age_s: f64,
 }
 
 impl From<PopulationStats> for PopulationReport {
@@ -142,10 +154,13 @@ impl From<PopulationStats> for PopulationReport {
             cells_occupied: s.cells_occupied,
             cells_cached: s.cells_cached,
             per_tier: s.per_tier,
+            bridges: s.bridges,
             budget_dropped: s.budget_dropped,
             cpu_ms: s.cpu_ms,
             min_ground_clearance: s.min_ground_clearance,
             flat_cumulus_agl: s.flat_cumulus_agl,
+            far_build_ms: None,
+            far_age_s: 0.0,
         }
     }
 }
@@ -162,11 +177,16 @@ struct TreePopulation {
     instances: Vec<CloudInstance>,
     last_log: f64,
     terrain_revision: Option<u64>,
+    /// Latest far field and its orientation this frame.
+    far: Option<Arc<FarMap>>,
+    far_orientation: igor_renderer::glam::Quat,
 }
 
 pub(super) fn install(app: &mut App) {
     let config = TreeConfig::from_env();
-    let population = Population::new(config.seed, config.coverage, config.wind, config.budget);
+    let mut population = Population::new(config.seed, config.coverage, config.wind, config.budget);
+    population.far_field = config.far;
+    population.far_extinction = f64::from(settings().extinction);
     let prototypes = Arc::clone(population.prototypes());
     info!(
         "Cloud Tree: {} prototypes, seed {}, coverage bias {:+.2}, wind {:.1} m/s toward {:.0} deg (F6 cycles renderers)",
@@ -179,7 +199,7 @@ pub(super) fn install(app: &mut App) {
     let diagnostics = CloudTreeDiagnostics::default();
     app.insert_resource(config)
         .insert_resource(diagnostics.clone())
-        .insert_resource(TreePopulation { population, prototypes, instances: Vec::new(), last_log: 0.0, terrain_revision: None })
+        .insert_resource(TreePopulation { population, prototypes, instances: Vec::new(), last_log: 0.0, terrain_revision: None, far: None, far_orientation: igor_renderer::glam::Quat::IDENTITY })
         .add_systems(PostUpdate, populate.after(CameraMotion));
     if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
         render_app
@@ -205,6 +225,7 @@ fn populate(
     mut state: ResMut<TreePopulation>,
 ) {
     state.instances.clear();
+    state.far = None;
     if *mode != CloudMode::Tree {
         diagnostics.0.lock().expect("cloud diagnostics").instances = 0;
         return;
@@ -241,7 +262,17 @@ fn populate(
         state.terrain_revision = revision;
     }
     state.instances = state.population.update(&eye, t, &sample);
-    let report = PopulationReport::from(state.population.stats);
+    let water = world_core::planet::WATER_SURFACE_ELEVATION;
+    let terrain = heights.as_deref().cloned();
+    let ground: GroundFn = Arc::new(move |dir| terrain.as_ref().and_then(|h| h.sample(dir)).unwrap_or(water).max(water));
+    state.far = state.population.far_map(eye.position, t, &ground);
+    let mut report = PopulationReport::from(state.population.stats);
+    if let Some(map) = &state.far {
+        let q = state.population.far_orientation(map, t);
+        state.far_orientation = igor_renderer::glam::DQuat::from_array(q.to_array()).as_quat();
+        report.far_build_ms = Some(map.build_ms);
+        report.far_age_s = t - map.time;
+    }
     let renderer = {
         let mut shared = diagnostics.0.lock().expect("cloud diagnostics");
         shared.instances = state.instances.len();
@@ -259,12 +290,12 @@ fn log_report(altitude: f64, instances: usize, p: &PopulationReport, r: &CloudSt
     let clearance = p.min_ground_clearance.map_or("n/a".to_owned(), |meters| format!("{meters:.0} m"));
     let gpu = r.gpu.map_or("n/a".to_owned(), |g| {
         format!(
-            "{:.2} ms span (shade {:.2}, core raster {:.2}, core light {:.2}, core {:.2}, translucent {:.2}, volume {:.2}, composite {:.2})",
-            g.span_ms, g.shade_ms, g.raster_ms, g.light_ms, g.opaque_ms, g.translucent_ms, g.volume_ms, g.composite_ms
+            "{:.2} ms span (shade {:.2}, core raster {:.2}, core light {:.2}, core {:.2}, translucent {:.2}, volume {:.2}, composite {:.2}, far {:.2} at 1/{})",
+            g.span_ms, g.shade_ms, g.raster_ms, g.light_ms, g.opaque_ms, g.translucent_ms, g.volume_ms, g.composite_ms, g.far_ms, r.far_scale.unwrap_or(0)
         )
     });
     info!(
-        "Cloud Tree @ {:.1} km: {} submitted ({}; {} over budget), {} visible, {} drawn, {} below horizon; points {} opaque + {} translucent, {} resident; GPU {}; CPU population {:.2} ms, prepare {:.2} ms; cells {} visited / {} occupied / {} cached; GPU memory {:.0} MiB; prototypes {}/{}; terrain clearance {}",
+        "Cloud Tree @ {:.1} km: {} submitted ({}; {} over budget), {} visible, {} drawn, {} below horizon; points {} opaque + {} translucent, {} resident; GPU {}; CPU population {:.2} ms, prepare {:.2} ms; cells {} visited / {} occupied / {} cached; GPU memory {:.0} MiB; prototypes {}/{}; terrain clearance {}; {} bridges; far field {}",
         altitude / 1000.0,
         instances,
         population::TIERS.iter().zip(p.per_tier).map(|(t, n)| format!("{} {n}", t.name)).collect::<Vec<_>>().join(", "),
@@ -285,6 +316,8 @@ fn log_report(altitude: f64, instances: usize, p: &PopulationReport, r: &CloudSt
         r.prototypes_ready,
         r.prototypes,
         clearance,
+        p.bridges,
+        p.far_build_ms.map_or("off".to_owned(), |ms| format!("baked in {ms:.0} ms, {:.0} s old", p.far_age_s)),
     );
 }
 
@@ -298,6 +331,8 @@ struct TreeFrame {
     dt: f32,
     prototypes: Option<Arc<Vec<Arc<CloudField>>>>,
     instances: Vec<CloudInstance>,
+    far: Option<Arc<CloudFarField>>,
+    far_orientation: igor_renderer::glam::Quat,
 }
 
 fn extract(
@@ -312,6 +347,7 @@ fn extract(
 ) {
     frame.camera = None;
     frame.instances.clear();
+    frame.far = None;
     let shown = visibility.single().is_ok_and(|v| *v != Visibility::Hidden);
     if **mode != CloudMode::Tree || !shown {
         return;
@@ -331,6 +367,8 @@ fn extract(
         frame.prototypes = Some(Arc::clone(&state.prototypes));
     }
     frame.instances.extend_from_slice(&state.instances);
+    frame.far = state.far.as_ref().map(|m| Arc::clone(&m.field));
+    frame.far_orientation = state.far_orientation;
 }
 
 /// Render-world renderer state.
@@ -338,6 +376,7 @@ fn extract(
 struct TreeRender {
     renderer: Option<CloudRenderer>,
     prototypes: Option<Arc<Vec<Arc<CloudField>>>>,
+    far: Option<Arc<CloudFarField>>,
     submitted: bool,
 }
 
@@ -393,6 +432,16 @@ fn draw(
         state.prototypes = Some(Arc::clone(prototypes));
     }
     renderer.set_instances(&frame.instances);
+    let same_far = match (&state.far, &frame.far) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    };
+    if !same_far {
+        renderer.set_far_field(frame.far.clone());
+        state.far = frame.far.clone();
+    }
+    renderer.set_far_orientation(frame.far_orientation);
     let rotation = view.world_from_view.rotation();
     let sunlight = frame.sunlight;
     let level = sunlight.max_element();

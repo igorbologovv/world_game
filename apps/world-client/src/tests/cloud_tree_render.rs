@@ -12,6 +12,9 @@
 //! and `CLOUD_SUN_SECONDS=0` with `config=S,material=cone` and
 //! `config=S,material=hierarchical`. Set `CLOUD_SUN_STEP` to celestial
 //! seconds per measured frame to exercise lighting during sun movement.
+//! `CLOUD_CASE=flight` instead flies from the ground to orbit in small
+//! altitude steps (`flight-NN.png`) to check that the transition from
+//! instances to the far field is continuous.
 
 use std::{
     fs,
@@ -191,7 +194,7 @@ fn cloud_tree_planetary_sweep() {
             median(shadows),
             median(scattering),
             median(composite),
-            s.gpu.map_or("n/a".to_owned(), |g| format!("shade {:.2} raster {:.2} light {:.2} core {:.2} trn {:.2} vol {:.2} cmp {:.2}", g.shade_ms, g.raster_ms, g.light_ms, g.opaque_ms, g.translucent_ms, g.volume_ms, g.composite_ms)),
+            s.gpu.map_or("n/a".to_owned(), |g| format!("shade {:.2} raster {:.2} light {:.2} core {:.2} trn {:.2} vol {:.2} cmp {:.2} far {:.2} (march {:.2}) at 1/{}", g.shade_ms, g.raster_ms, g.light_ms, g.opaque_ms, g.translucent_ms, g.volume_ms, g.composite_ms, g.far_ms, g.far_march_ms, s.far_scale.unwrap_or(0))),
             median(prepare),
             median(population),
             median(wall),
@@ -213,6 +216,27 @@ fn cloud_tree_planetary_sweep() {
             }
         } else {
             capture(&mut app, &target, output.join(format!("{name}.png")));
+        }
+    }
+
+    if case.as_deref() == Some("flight") {
+        // Ground to orbit in one simulation state: each step is a small,
+        // geometric change of altitude, so a pop between instances and the
+        // far field (or between far-field levels) shows as a spike in the
+        // difference of consecutive frames.
+        let steps = 28;
+        for i in 0..steps {
+            let f = f64::from(i) / f64::from(steps - 1);
+            let altitude = 40.0 * (11_000_000.0f64 / 40.0).powf(f);
+            let tilt = 0.12 - 1.12 * f.powf(1.5);
+            set_camera(app.world_mut(), 0.0, altitude, tilt);
+            settle(&mut app);
+            let r = report(&app);
+            let far = r.renderer.gpu.map_or("n/a".to_owned(), |g| format!("{:.2} ms at 1/{}", g.far_ms, r.renderer.far_scale.unwrap_or(0)));
+            let line = format!("flight-{i:02} altitude {altitude:10.0} m tilt {tilt:+.2} | instances {:5} tiers {:?} | far {far} | span {:.2} ms", r.instances, r.population.per_tier, r.renderer.gpu.map_or(0.0, |g| g.span_ms));
+            println!("{line}");
+            table.push(line);
+            capture(&mut app, &target, output.join(format!("flight-{i:02}.png")));
         }
     }
 
