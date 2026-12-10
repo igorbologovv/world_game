@@ -19,3 +19,7 @@ Validate compilation and WGSL on the target machine before benchmarking.
 Compare identical weather seeds and camera paths, including dense overcast,
 ground, flight, orbit and inside-cloud views. Record GPU total and composite
 time, CPU prepare time, node count and memory. No performance claim is made.
+
+## Morphology iteration
+
+Asymmetric radii, seeded angular deformation, soft base, coherent erosion and dissolution are approximated with three fixed weighted density samples correcting the analytic envelope integral. Unresolved detail fades with projected size. Shared lighting uses a representative optical depth and sun integrals over view-ray candidates, not a full sun-space index. Off-ray shadows, exact original density, and performance remain unverified.
