@@ -49,3 +49,11 @@ The first matched daytime sweep ran at 1600×900 on an RX 6750 XT with Vulkan th
 Above 12 km the original terrain material did the work in its opaque pass. Its dedicated ocean timer is absent at those poses. Comparisons at orbit include both opaque terrain and the ocean pass.
 
 At 5,000 km altitude, the final targeted check measured 0.34 ms for ocean preparation and drawing plus 1.46 ms for opaque terrain. The same pose in the original sweep measured 3.00 ms for opaque terrain. These are pass timings, rather than total GPU frame times.
+
+## Curved seam regression
+
+Above the analytic handoff, the terrain shader used the near ray–sphere root even for fragments beyond the tangent point. That projected distant tile skirts in front of the ocean as bright arcs. The corrected depth preserves each land fragment's side of the tangent point. The orbital terrain shader also excludes radial skirt faces, which left dotted lines when rendered at mesh depth.
+
+The local blend and its analytic endpoint now evaluate the same mean sea hit for depth, wave phase, normal filtering, roughness, and shading. The final resolved slopes fade into roughness before the planetary shortcut.
+
+Set `OCEAN_CASE=seams OCEAN_CAPTURE_SIZE=1920x1008` in the capture command for the coastal and offshore regression views. Three alternating baseline and fixed runs at the 1.5 km coastal flight pose measured median ocean GPU time of 0.73 ms and 0.76 ms respectively. The sum of ocean and opaque pass times fell from 2.35 ms to 1.94 ms on the RX 6750 XT.
