@@ -27,6 +27,10 @@
 //! | `IGOR_CLOUD_GPU_MIB` | `320` | GPU point pool budget |
 //! | `IGOR_CLOUD_CPU_MIB` | `768` | CPU brick cache budget |
 //! | `IGOR_CLOUD_SET` | none | renderer overrides applied over the selected `config=F,opacity=0`, e.g. `config=A` (Milestone 3) or `debug=coverage` (see `CloudSettings::apply_overrides`) |
+//!
+//! `IGOR_CLOUD_SET=config=S,material=hierarchical` selects the single-pixel
+//! surface with hierarchical self-shadowing. Use `material=cone` with
+//! the same configuration to compare lighting at the same surface resolution.
 
 mod population;
 

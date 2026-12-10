@@ -8,6 +8,10 @@
 //! (default `1280x720`) and `CLOUD_CASE` (substring of a case name) select the
 //! output, its size and a subset of the poses. `IGOR_CLOUD_SET` selects the
 //! renderer configuration, e.g. `config=A` (Milestone 3) or `config=F`.
+//! For a matched material comparison, use `IGOR_CLOUD_TIME_SCALE=0`
+//! and `CLOUD_SUN_SECONDS=0` with `config=S,material=cone` and
+//! `config=S,material=hierarchical`. Set `CLOUD_SUN_STEP` to celestial
+//! seconds per measured frame to exercise lighting during sun movement.
 
 use std::{
     fs,
@@ -23,7 +27,7 @@ use bevy::{
     window::ExitCondition,
     winit::WinitPlugin,
 };
-use world_terrain::{CloudTreeDiagnostics, CloudTreeReport};
+use world_terrain::{CloudTreeDiagnostics, CloudTreeReport, PresentationSun};
 
 use super::cloud_render::{aim_near_sun, capture, press_key, render_frame, set_camera};
 use super::*;
@@ -74,6 +78,12 @@ fn cloud_tree_planetary_sweep() {
             .set(WindowPlugin { primary_window: None, exit_condition: ExitCondition::DontExit, ..default() }),
     );
     install_world(&mut app, assets, PALM_COAST_REGION);
+    let sun_seconds = std::env::var("CLOUD_SUN_SECONDS").ok().map(|s| s.parse::<f64>().expect("CLOUD_SUN_SECONDS"));
+    let sun_step = std::env::var("CLOUD_SUN_STEP").ok().map_or(0.0, |s| s.parse::<f64>().expect("CLOUD_SUN_STEP"));
+    assert!(sun_step == 0.0 || sun_seconds.is_some(), "CLOUD_SUN_STEP needs CLOUD_SUN_SECONDS");
+    if sun_seconds.is_some() {
+        app.insert_resource(PresentationSun { seconds: sun_seconds });
+    }
     // Fades and wind need time to advance.
     app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(1.0 / 60.0)));
     while app.plugins_state() == PluginsState::Adding {
@@ -117,13 +127,24 @@ fn cloud_tree_planetary_sweep() {
         if case.as_ref().is_some_and(|c| !name.contains(c.as_str())) {
             continue;
         }
+        if sun_seconds.is_some() {
+            app.world_mut().resource_mut::<PresentationSun>().seconds = sun_seconds;
+            render_frame(&mut app);
+        }
         set_camera(app.world_mut(), distance, altitude, tilt);
         if let Some(offset) = sun {
             aim_near_sun(app.world_mut(), offset);
         }
         let settle_frames = settle(&mut app);
+        if sun_step != 0.0 {
+            capture(&mut app, &target, output.join(format!("{name}-sun-00.png")));
+        }
         let (mut wall, mut gpu, mut prepare, mut population) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        for _ in 0..30 {
+        let (mut raster, mut resolve, mut shadows) = (Vec::new(), Vec::new(), Vec::new());
+        for frame in 1..=30 {
+            if sun_step != 0.0 {
+                app.world_mut().resource_mut::<PresentationSun>().seconds = sun_seconds.map(|s| s + f64::from(frame) * sun_step);
+            }
             let start = Instant::now();
             render_frame(&mut app);
             wall.push(start.elapsed().as_secs_f64() * 1000.0);
@@ -131,6 +152,9 @@ fn cloud_tree_planetary_sweep() {
             if let Some(g) = r.renderer.gpu {
                 // The span from the first to the last cloud pass.
                 gpu.push(f64::from(g.span_ms));
+                raster.push(f64::from(g.raster_ms));
+                resolve.push(f64::from(g.opaque_ms));
+                shadows.push(f64::from(g.shadow_ms));
             }
             prepare.push(f64::from(r.renderer.cpu_prepare_ms));
             population.push(f64::from(r.population.cpu_ms));
@@ -138,7 +162,7 @@ fn cloud_tree_planetary_sweep() {
         let r = report(&app);
         let s = r.renderer;
         let line = format!(
-            "{name:18} settle {settle_frames:3} | cpu split inst {:.2} sel {:.2} jobs {:.2} | submitted {:5} visible {:5} drawn {:5} (traversed {:4}) horizon-culled {:4} | tiers {:?} | points opq {:8} trn {:8} resident {:9} | GPU {:6.2} ms ({}) | CPU prepare {:5.2} ms population {:5.2} ms | frame {:6.1} ms | mem {:5.0} MiB | cells {}",
+            "{name:18} settle {settle_frames:3} | cpu split inst {:.2} sel {:.2} jobs {:.2} | submitted {:5} visible {:5} drawn {:5} (traversed {:4}) horizon-culled {:4} | tiers {:?} | points opq {:8} trn {:8} resident {:9} | covered {} | GPU span {:6.3} ms raster {:6.3} ms core {:6.3} ms shadow bake {:6.3} ms (last {}) | CPU prepare {:5.2} ms population {:5.2} ms | frame {:6.1} ms | mem {:5.0} MiB | cells {}",
             s.cpu_instances_ms,
             s.cpu_select_ms,
             s.cpu_jobs_ms,
@@ -151,7 +175,11 @@ fn cloud_tree_planetary_sweep() {
             s.points_opaque,
             s.points_translucent,
             s.points_resident,
+            s.counters.map_or("n/a".to_owned(), |c| c.covered.to_string()),
             median(gpu),
+            median(raster),
+            median(resolve),
+            median(shadows),
             s.gpu.map_or("n/a".to_owned(), |g| format!("shade {:.2} raster {:.2} light {:.2} core {:.2} trn {:.2} vol {:.2} cmp {:.2}", g.shade_ms, g.raster_ms, g.light_ms, g.opaque_ms, g.translucent_ms, g.volume_ms, g.composite_ms)),
             median(prepare),
             median(population),
@@ -161,7 +189,17 @@ fn cloud_tree_planetary_sweep() {
         );
         println!("{line}");
         table.push(line);
-        capture(&mut app, &target, output.join(format!("{name}.png")));
+        if sun_step != 0.0 {
+            // Capture independently of timing without stepping the clock
+            // during screenshot readback.
+            for frame in [5, 10, 15, 20, 25, 30] {
+                app.world_mut().resource_mut::<PresentationSun>().seconds = sun_seconds.map(|s| s + f64::from(frame) * sun_step);
+                render_frame(&mut app);
+                capture(&mut app, &target, output.join(format!("{name}-sun-{frame:02}.png")));
+            }
+        } else {
+            capture(&mut app, &target, output.join(format!("{name}.png")));
+        }
     }
 
     if case.as_deref().is_none_or(|c| c == "wind") {
