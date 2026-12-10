@@ -10,9 +10,11 @@ use bevy::{
         Core3dSystems,
     },
     math::{DVec2, DVec3},
+    pbr::{resources::AtmosphereTextures, ExtractedAtmosphere, GpuAtmosphereSettings},
     prelude::*,
     render::{
         camera::{ExtractedCamera, TemporalJitter},
+        diagnostic::RecordDiagnostics,
         renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery},
         sync_world::RenderEntity,
         view::{ExtractedView, ViewDepthStencilTexture, ViewTarget},
@@ -20,7 +22,10 @@ use bevy::{
     },
     tasks::{block_on, poll_once, AsyncComputeTaskPool, Task},
 };
-use igor_renderer::ocean::{Bathymetry, OceanRenderer, OceanView, ShelfFrame};
+use igor_renderer::ocean::{
+    distance_rendering_enabled, Bathymetry, OceanAtmosphere, OceanRenderer, OceanView, ShelfFrame,
+    DISTANT_ONLY_ALTITUDE,
+};
 use world_core::{
     coordinates::{terrain_baked_uv, CUBE_CORRECTION},
     planet::{decode_height, HEIGHT_MAP_SIZE, OCEAN_ATLAS_PATH, RADIUS, WATER_SURFACE_ELEVATION},
@@ -84,13 +89,20 @@ pub(super) fn install(app: &mut App) {
     };
     render_app
         .init_resource::<Frame>()
+        .init_resource::<RenderOcean>()
         .add_systems(ExtractSchedule, extract)
         .add_systems(
             Core3d,
-            draw.in_set(Core3dSystems::MainPass)
-                .after(main_opaque_pass_3d)
-                .after(OpaquePointRendering)
-                .before(main_transparent_pass_3d),
+            (
+                draw::<true>
+                    .in_set(Core3dSystems::MainPass)
+                    .before(main_opaque_pass_3d),
+                draw::<false>
+                    .in_set(Core3dSystems::MainPass)
+                    .after(main_opaque_pass_3d)
+                    .after(OpaquePointRendering)
+                    .before(main_transparent_pass_3d),
+            ),
         );
     app.init_resource::<OceanSources>()
         .add_systems(Startup, request.after(WorldReady))
@@ -422,7 +434,7 @@ fn min_water_distance(shelf: &Shelf, eye: DVec3) -> f32 {
     (best-14.0).max(0.0) as f32
 }
 
-#[derive(Default)]
+#[derive(Resource, Default)]
 struct RenderOcean {
     renderer: Option<OceanRenderer>,
     shelf: Option<Arc<Shelf>>,
@@ -431,7 +443,7 @@ struct RenderOcean {
     water_distance: Option<(DVec3, f32)>,
 }
 
-fn draw(
+fn draw<const DISTANT: bool>(
     view: ViewQuery<(
         &ExtractedCamera,
         &ExtractedView,
@@ -440,26 +452,38 @@ fn draw(
         &Msaa,
         Option<&TemporalJitter>,
         Option<&MainPassResolutionOverride>,
+        Option<(&AtmosphereTextures, &ExtractedAtmosphere, &GpuAtmosphereSettings)>,
     )>,
     frame: Res<Frame>,
     device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
     mut ctx: RenderContext,
-    mut state: Local<RenderOcean>,
+    mut state: ResMut<RenderOcean>,
 ) {
     if frame.camera != Some(view.entity()) {
         return;
     }
-    // At altitude the regular terrain material already shades all sea-level
-    // pixels as continuous water. Do not cover it with a second ocean pass.
-    // Preserve the standalone orbital path for experimental point terrain.
-    if frame.eye.length() - SEA_RADIUS >= 12_000.0
+    let altitude = frame.eye.length() - SEA_RADIUS;
+    let distance = distance_rendering_enabled();
+    if DISTANT != (distance && altitude >= DISTANT_ONLY_ALTITUDE) {
+        return;
+    }
+    // The early analytic surface participates in the same depth and aerial
+    // perspective as opaque terrain. The local path still reads opaque depth
+    // and color for shoreline coverage and refraction.
+    if !distance && altitude >= 12_000.0
         && std::env::var("IGOR_TERRAIN_POINTS").as_deref() != Ok("1")
     {
         return;
     }
     let Some(atlas) = &frame.atlas else { return };
-    let (camera, view, color, depth, msaa, jitter, resolution) = view.into_inner();
+    let (camera, view, color, depth, msaa, jitter, resolution, atmosphere) = view.into_inner();
+    let atmosphere = atmosphere.map(|(textures, model, settings)| OceanAtmosphere {
+        transmittance: &textures.transmittance_lut.default_view,
+        aerial: &textures.aerial_view_lut.default_view,
+        distances: [model.inner_radius, model.outer_radius, settings.aerial_view_lut_max_distance],
+        exposure: camera.exposure,
+    });
     let viewport = Viewport::from_viewport_and_override(camera.viewport.as_ref(), resolution);
     let size = viewport
         .as_ref()
@@ -490,7 +514,7 @@ fn draw(
             },
         )
     });
-    if let Some(shelf) = &frame.shelf {
+    if let Some(shelf) = frame.shelf.as_ref().filter(|_| !DISTANT) {
         if state_shelf
             .as_ref()
             .is_none_or(|current| !Arc::ptr_eq(current, shelf))
@@ -507,30 +531,32 @@ fn draw(
             water_distance = None;
         }
     }
-    renderer.set_local_surf_possible(
-        std::env::var("IGOR_WATER_OCCLUSION").as_deref()==Ok("0")
-            || state_shelf.as_ref().is_none_or(|shelf| local_surf_possible(shelf,frame.eye)),
-    );
-    renderer.set_min_water_distance(
-        if std::env::var("IGOR_WATER_OCCLUSION").as_deref()==Ok("0") {
-            0.0
-        } else {
-            state_shelf.as_ref().map_or(0.0, |shelf| {
-                // A distance lower bound remains safe after subtracting the
-                // camera displacement (triangle inequality). Refresh only
-                // after 2 m of motion or a new shelf, not on camera rotation.
-                let (eye, distance) = match water_distance {
-                    Some(cached) if cached.0.distance_squared(frame.eye) < 4.0 => cached,
-                    _ => {
-                        let cached = (frame.eye, min_water_distance(shelf, frame.eye));
-                        water_distance = Some(cached);
-                        cached
-                    }
-                };
-                (distance - eye.distance(frame.eye) as f32 - 0.001).max(0.0)
-            })
-        },
-    );
+    if !DISTANT {
+        renderer.set_local_surf_possible(
+            std::env::var("IGOR_WATER_OCCLUSION").as_deref()==Ok("0")
+                || state_shelf.as_ref().is_none_or(|shelf| local_surf_possible(shelf,frame.eye)),
+        );
+        renderer.set_min_water_distance(
+            if std::env::var("IGOR_WATER_OCCLUSION").as_deref()==Ok("0") {
+                0.0
+            } else {
+                state_shelf.as_ref().map_or(0.0, |shelf| {
+                    // A distance lower bound remains safe after subtracting the
+                    // camera displacement (triangle inequality). Refresh only
+                    // after 2 m of motion or a new shelf, not on camera rotation.
+                    let (eye, distance) = match water_distance {
+                        Some(cached) if cached.0.distance_squared(frame.eye) < 4.0 => cached,
+                        _ => {
+                            let cached = (frame.eye, min_water_distance(shelf, frame.eye));
+                            water_distance = Some(cached);
+                            cached
+                        }
+                    };
+                    (distance - eye.distance(frame.eye) as f32 - 0.001).max(0.0)
+                })
+            },
+        );
+    }
     let rotation = view.world_from_view.rotation();
     let view = OceanView {
         eye: frame.eye.to_array(),
@@ -559,15 +585,22 @@ fn draw(
         depth: depth.texture().format(),
         samples: msaa.samples(),
     };
-    if let Err(error) = renderer.prepare(
+    let recorder = ctx.diagnostic_recorder();
+    let diagnostics = recorder.as_deref();
+    let encoder = ctx.command_encoder();
+    let timer = diagnostics.time_span(encoder, "igor_ocean_prepare");
+    let prepared = renderer.prepare_with_atmosphere(
         gpu,
         &queue,
-        ctx.command_encoder(),
+        encoder,
         key,
         view,
         color.main_texture_view(),
         &depth.attachment.texture.default_view,
-    ) {
+        atmosphere,
+    );
+    timer.end(encoder);
+    if let Err(error) = prepared {
         if state.unsupported_size != Some(size.to_array()) {
             warn!("Igor ocean: {error}");
             state.unsupported_size = Some(size.to_array());
@@ -578,7 +611,7 @@ fn draw(
     }
     let mut pass = ctx.command_encoder().begin_render_pass(
         &bevy::render::render_resource::RenderPassDescriptor {
-            label: Some("Igor ocean points"),
+            label: Some(if DISTANT { "Analytic ocean" } else { "Igor ocean points" }),
             color_attachments: &[Some(color.get_color_attachment())],
             depth_stencil_attachment: Some(
                 depth.get_attachment(bevy::render::render_resource::StoreOp::Store),
@@ -594,7 +627,9 @@ fn draw(
         depth_range[0],
         depth_range[1],
     );
+    let timer = diagnostics.pass_span(&mut pass, "igor_ocean_draw");
     renderer.draw(&mut pass, key);
+    timer.end(&mut pass);
     drop(pass);
     state.shelf = state_shelf;
     state.water_distance = water_distance;

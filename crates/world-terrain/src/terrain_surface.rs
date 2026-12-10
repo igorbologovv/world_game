@@ -601,7 +601,10 @@ fn build_mesh(tile: Tile, anchor: DVec3, heights: &SurfaceHeights, water_materia
         let lowered = position - position.normalize() * depth;
         positions.push((lowered - anchor).as_vec3().to_array());
         normals.push(normals[a]);
-        locations.push(locations[a]);
+        // The spherical depth variant needs the same planet position in
+        // the vertex payload as the mesh. Keep the skirt below its edge.
+        let planet = lowered.as_vec3();
+        locations.push([planet.x, planet.y, planet.z, locations[a][3] - depth as f32]);
         if water_materials {
             material_xy.push(material_xy[a]);
             material_z_water.push(material_z_water[a]);
