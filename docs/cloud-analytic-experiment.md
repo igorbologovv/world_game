@@ -23,3 +23,7 @@ time, CPU prepare time, node count and memory. No performance claim is made.
 ## Morphology iteration
 
 Asymmetric radii, seeded angular deformation, soft base, coherent erosion and dissolution are approximated with three fixed weighted density samples correcting the analytic envelope integral. Unresolved detail fades with projected size. Shared lighting uses a representative optical depth and sun integrals over view-ray candidates, not a full sun-space index. Off-ray shadows, exact original density, and performance remain unverified.
+
+## Rounded core / soft fringe iteration
+
+The analytic branch now retains smooth compact ellipsoid supports, shifts their centers mildly to retain asymmetry, and only carves density inward. Detail fades according to the projected shortest axis. Dedicated wisp nodes have capped aspect ratio and reduced extinction. Large resolved billows use five fixed quadrature points, smaller ones three. The approximate sun column uses the rounded envelope to avoid noisy one-sample shadows. These are provisional morphology choices, not the exact original combined density field; visual quality and GPU cost need testing.
