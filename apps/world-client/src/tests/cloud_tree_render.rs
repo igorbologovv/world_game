@@ -194,7 +194,7 @@ fn cloud_tree_planetary_sweep() {
             median(shadows),
             median(scattering),
             median(composite),
-            s.gpu.map_or("n/a".to_owned(), |g| format!("shade {:.2} raster {:.2} light {:.2} core {:.2} trn {:.2} vol {:.2} cmp {:.2} far {:.2} (march {:.2}) at 1/{}", g.shade_ms, g.raster_ms, g.light_ms, g.opaque_ms, g.translucent_ms, g.volume_ms, g.composite_ms, g.far_ms, g.far_march_ms, s.far_scale.unwrap_or(0))),
+            s.gpu.map_or("n/a".to_owned(), |g| format!("shade {:.2} raster {:.2} light {:.2} optics {:.2} core {:.2} trn {:.2} vol {:.2} cmp {:.2} far {:.2} (march {:.2}) at 1/{}", g.shade_ms, g.raster_ms, g.light_ms, g.optics_ms, g.opaque_ms, g.translucent_ms, g.volume_ms, g.composite_ms, g.far_ms, g.far_march_ms, s.far_scale.unwrap_or(0))),
             median(prepare),
             median(population),
             median(wall),

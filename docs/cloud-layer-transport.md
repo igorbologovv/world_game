@@ -5,6 +5,7 @@ Enable Cloud Tree with `IGOR_CLOUD_TREE=1`. Its default now combines the hierarc
 | Override | Effect |
 | --- | --- |
 | `resolution=half` | Rasterize and shade the cloud core, shells and near volume at half the host width and height. Composite at the original host size. |
+| `resolution=80%` (or `0.8`) | The same layer at any scale from 25% to 100% of the host. `resolution=half` is 50%. See [Cloud layer resolution scale](cloud-resolution-scale.md). |
 | `multiscatter=1` | Exchange scattered sunlight between distributed cloud hierarchy nodes. |
 | `resolution=full,multiscatter=0` | Select the original resolution and empirical scattering. |
 
