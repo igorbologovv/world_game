@@ -1,0 +1,174 @@
+use std::{fs, path::PathBuf, time::Duration};
+
+use bevy::{
+    app::PluginsState,
+    camera::RenderTarget,
+    diagnostic::DiagnosticsStore,
+    render::{
+        diagnostic::RenderDiagnosticsPlugin, pipelined_rendering::PipelinedRenderingPlugin,
+        render_resource::TextureFormat,
+    },
+    time::TimeUpdateStrategy,
+    window::ExitCondition,
+    winit::WinitPlugin,
+};
+use world_terrain::PresentationSun;
+
+use super::cloud_render::{capture, render_frame, set_camera};
+use super::*;
+
+#[test]
+#[ignore = "requires a Vulkan adapter and writes game screenshots"]
+fn ocean_distance_sweep() {
+    let output = Path::new(WORKSPACE_ROOT).join(
+        std::env::var_os("OCEAN_CAPTURE_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("target/ocean-distance")),
+    );
+    fs::create_dir_all(&output).unwrap();
+    let assets = WorldAssets::new(Path::new(WORKSPACE_ROOT).join("assets"));
+    let mut app = App::new();
+    app.add_plugins(
+        DefaultPlugins
+            .build()
+            .disable::<TransformPlugin>()
+            .disable::<WinitPlugin>()
+            .disable::<PipelinedRenderingPlugin>()
+            .set(asset_plugin(&assets))
+            .set(WindowPlugin {
+                primary_window: None,
+                exit_condition: ExitCondition::DontExit,
+                ..default()
+            }),
+    );
+    app.add_plugins(RenderDiagnosticsPlugin);
+    install_world(&mut app, assets, PALM_COAST_REGION);
+    let sun = std::env::var("OCEAN_SUN_SECONDS")
+        .ok()
+        .map_or(0.0, |v| v.parse().unwrap());
+    app.insert_resource(PresentationSun { seconds: Some(sun) });
+    app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO));
+    while app.plugins_state() == PluginsState::Adding {
+        bevy::tasks::tick_global_task_pools_on_main_thread();
+        std::thread::yield_now();
+    }
+    app.finish();
+    app.cleanup();
+
+    let (width, height) = std::env::var("OCEAN_CAPTURE_SIZE")
+        .ok()
+        .map_or((1600, 900), |size| {
+            let (w, h) = size.split_once('x').expect("use WIDTHxHEIGHT");
+            (w.parse().unwrap(), h.parse().unwrap())
+        });
+    let target = app
+        .world_mut()
+        .resource_mut::<Assets<Image>>()
+        .add(Image::new_target_texture(
+            width,
+            height,
+            TextureFormat::Rgba8UnormSrgb,
+            None,
+        ));
+    let image = target.clone();
+    app.add_systems(
+        PostStartup,
+        move |mut commands: Commands,
+              cameras: Query<Entity, With<WorldCamera>>,
+              mut hud: Query<&mut Node, Without<ChildOf>>| {
+            commands.entity(cameras.single().unwrap()).insert((
+                RenderTarget::Image(image.clone().into()),
+                bevy::ui::IsDefaultUiCamera,
+            ));
+            for mut root in &mut hud {
+                root.display = Display::None;
+            }
+        },
+    );
+    render_frame(&mut app);
+
+    let selected = std::env::var("OCEAN_CASE").ok();
+    for (name, distance, altitude, tilt) in [
+        ("01-open-ocean", 18_000.0, 18.0, -0.07),
+        ("02-shore", 9_220.0, 15.0, -0.12),
+        ("03-coast", 8_970.0, 390.0, -0.21),
+        ("04-flight", 18_000.0, 5_000.0, -0.33),
+        ("05-handoff-low", 18_000.0, 11_900.0, -0.23),
+        ("06-handoff-high", 18_000.0, 12_100.0, -0.23),
+        ("07-high", 18_000.0, 41_000.0, -0.45),
+        ("08-orbit", 18_000.0, 5_000_000.0, -1.0),
+        ("09-fast", 18_000.0, 470.0, -0.15),
+        ("10-analytic-handoff-low", 18_000.0, 1_187.0, -0.20),
+        ("11-analytic-handoff-high", 18_000.0, 1_214.0, -0.20),
+    ] {
+        if selected.as_ref().is_some_and(|s| !name.contains(s)) {
+            continue;
+        }
+        set_camera(app.world_mut(), distance, altitude, tilt);
+        for _ in 0..80 {
+            render_frame(&mut app);
+        }
+        let paths = [
+            "render/igor_ocean_prepare/elapsed_gpu",
+            "render/igor_ocean_draw/elapsed_gpu",
+            "render/main_opaque_pass_3d/elapsed_gpu",
+            "render/render_sky/elapsed_gpu",
+        ];
+        let read = |app: &App, path: &str| {
+            app.world()
+                .resource::<DiagnosticsStore>()
+                .iter()
+                .find(|diagnostic| diagnostic.path().as_str() == path)
+                .and_then(|diagnostic| diagnostic.measurement())
+                .map(|sample| (sample.time, sample.value))
+        };
+        let mut last = paths.map(|path| read(&app, path).map(|sample| sample.0));
+        let mut samples = paths.map(|_| Vec::new());
+        for step in 0..36 {
+            if name == "09-fast" {
+                // A fixed 1/60 s step corresponds to 3.6 km/s of camera
+                // travel, with the surface and lighting frozen.
+                set_camera(
+                    app.world_mut(),
+                    distance + f64::from(step) * 60.0,
+                    altitude,
+                    tilt,
+                );
+            }
+            render_frame(&mut app);
+            for (i, path) in paths.iter().enumerate() {
+                if let Some((time, value)) = read(&app, path) {
+                    if last[i] != Some(time) {
+                        samples[i].push(value);
+                        last[i] = Some(time);
+                    }
+                }
+            }
+        }
+        let medians = samples.each_mut().map(|samples| {
+            samples.sort_by(f64::total_cmp);
+            samples.get(samples.len() / 2).copied()
+        });
+        assert!(medians[2].is_some(), "missing opaque GPU timestamps");
+        println!(
+            "ocean-gpu-ms,{name},prepare={:?},draw={:?},opaque={:?},atmosphere={:?}",
+            medians[0], medians[1], medians[2], medians[3]
+        );
+        capture(&mut app, &target, output.join(format!("{name}.png")));
+        if name == "09-fast" {
+            for step in [4, 12, 20, 28] {
+                set_camera(
+                    app.world_mut(),
+                    distance + f64::from(step) * 60.0,
+                    altitude,
+                    tilt,
+                );
+                capture(
+                    &mut app,
+                    &target,
+                    output.join(format!("{name}-{step:02}.png")),
+                );
+            }
+        }
+    }
+}

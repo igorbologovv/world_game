@@ -14,10 +14,10 @@ use bevy::{
         ImageSamplerDescriptor,
     },
     light::{atmosphere::ScatteringMedium, Atmosphere},
-    pbr::MaterialPlugin,
+    pbr::{MaterialPipeline, MaterialPipelineKey, MaterialPlugin},
     prelude::*,
     reflect::TypePath,
-    render::render_resource::AsBindGroup,
+    render::render_resource::{AsBindGroup, RenderPipelineDescriptor, SpecializedMeshPipelineError},
     shader::ShaderRef,
 };
 pub use celestial::{PresentationSun, sun_direction_at};
@@ -27,7 +27,7 @@ use surface_materials::SurfaceTextures;
 use world_core::{
     canopy::{CanopyLayout, ForestCanopy, GroundCoverAtlas, GroundCoverLayout},
     planet::{RADIUS, WATER_SURFACE_ELEVATION},
-    runtime::{PlanetRoot, WorldMovement, WorldReady},
+    runtime::{GridCell, PlanetRoot, ReferenceFrames, WorldCamera, WorldMovement, WorldReady},
 };
 
 /// Register terrain materials, chunk streaming, lighting, atmosphere, and clouds.
@@ -58,7 +58,9 @@ impl Plugin for TerrainPlugin {
 }
 
 #[derive(Asset, AsBindGroup, TypePath, Clone)]
+#[bind_group_data(TerrainPipelineKey)]
 struct TerrainMaterial {
+    analytic_ocean: bool,
     #[texture(0, dimension = "2d_array")]
     #[sampler(1)]
     albedo: Handle<Image>,
@@ -135,8 +137,8 @@ impl TerrainMaterial {
             biome_albedo_height: albedo.clone(),
             biome_normal_roughness: normal_roughness.clone(),
             biome_enabled: 0,
-            // The fourth lane carries the actual sea datum for orbital terrain
-            // shading, or an unreachable elevation when ocean is disabled.
+            analytic_ocean: false,
+            // The sea datum is shared by the legacy water shading and orbital land.
             point_transition: Vec4::new(
                 point_surface::range(), 1.0, u32::from(point_surface::enabled()) as f32,
                 if std::env::var("IGOR_OCEAN_DISABLE").as_deref() == Ok("1") {
@@ -180,15 +182,26 @@ fn update_ground_cover(
 
 fn sync_point_exposure(
     terrain: Option<Res<terrain_surface::TerrainSurface>>,
-    cameras: Query<&bevy::camera::Exposure, With<world_core::runtime::WorldCamera>>,
+    cameras: Query<(Entity, &GridCell, &Transform, &bevy::camera::Exposure), With<WorldCamera>>,
+    frames: ReferenceFrames,
     mut materials: ResMut<Assets<TerrainMaterial>>,
 ) {
-    // Orbital terrain water uses the same exposure scale even in mesh mode.
-    let Some(terrain) = terrain else { return; };
-    let Ok(exposure) = cameras.single() else { return; };
+    let Some(terrain) = terrain else { return };
+    let Ok((entity, cell, transform, exposure)) = cameras.single() else { return };
     let scale = exposure.exposure() / (bevy::camera::Exposure { ev100: 13.0 }).exposure();
-    if materials.get(&terrain.material).is_some_and(|m| m.point_transition.y != scale) {
-        if let Some(mut material) = materials.get_mut(&terrain.material) { material.point_transition.y = scale; }
+    let analytic_ocean = igor_renderer::ocean::distance_rendering_enabled()
+        && std::env::var("IGOR_OCEAN_DISABLE").as_deref() != Ok("1")
+        && frames.parent_frame(entity).is_some_and(|grid| {
+            let altitude = grid.grid_position_double(cell, transform).length() - (RADIUS + WATER_SURFACE_ELEVATION);
+            altitude >= igor_renderer::ocean::DISTANT_ONLY_ALTITUDE
+        });
+    if materials.get(&terrain.material).is_some_and(|material| {
+        material.point_transition.y != scale || material.analytic_ocean != analytic_ocean
+    }) {
+        if let Some(mut material) = materials.get_mut(&terrain.material) {
+            material.point_transition.y = scale;
+            material.analytic_ocean = analytic_ocean;
+        }
     }
 }
 
@@ -235,9 +248,34 @@ fn toggle_canopy_debug(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct TerrainPipelineKey {
+    analytic_ocean: bool,
+}
+
+impl From<&TerrainMaterial> for TerrainPipelineKey {
+    fn from(material: &TerrainMaterial) -> Self {
+        Self { analytic_ocean: material.analytic_ocean }
+    }
+}
+
 impl Material for TerrainMaterial {
     fn fragment_shader() -> ShaderRef {
         "shaders/spherical.wesl".into()
+    }
+
+    fn specialize(
+        _pipeline: &MaterialPipeline,
+        descriptor: &mut RenderPipelineDescriptor,
+        _layout: &bevy::mesh::MeshVertexBufferLayoutRef,
+        key: MaterialPipelineKey<Self>,
+    ) -> Result<(), SpecializedMeshPipelineError> {
+        if key.bind_group_data.analytic_ocean {
+            if let Some(fragment) = &mut descriptor.fragment {
+                fragment.shader_defs.push("ANALYTIC_OCEAN_TERRAIN".into());
+            }
+        }
+        Ok(())
     }
 }
 

@@ -1,6 +1,6 @@
 import super::terrain_coordinates::{macro_noise, filtered_noise, Projection, SurfaceSample, triplanar_projections, terrain_sampler};
 import super::terrain_materials::{biome_ground, biome_enabled, blend_surface};
-import bevy_pbr::render::forward_io::{VertexOutput, FragmentOutput};
+import bevy_pbr::render::forward_io::VertexOutput;
 import bevy_pbr::render::mesh_view_bindings::{lights, view};
 import bevy_pbr::render::pbr_types::{PbrInput, pbr_input_new, STANDARD_MATERIAL_FLAGS_FOG_ENABLED_BIT};
 import bevy_pbr::render::pbr_functions::{calculate_view, apply_pbr_lighting, main_pass_post_lighting_processing};
@@ -546,10 +546,35 @@ fn colibri_ground_lighting(color:vec3<f32>,normal:vec3<f32>,direction:vec3<f32>,
  let spec=vec3<f32>(0.025)*shine*daylight*diffuse*(1.0-r);
  return max((color*(ambient+direct)+spec)*exposure,vec3<f32>(0.0));
 }
+struct TerrainFragmentOutput {
+    @location(0) color: vec4<f32>,
+    @if(ANALYTIC_OCEAN_TERRAIN)
+    @builtin(frag_depth) depth: f32,
+}
+
+@if(ANALYTIC_OCEAN_TERRAIN)
+fn spherical_land_depth(input: VertexOutput, height: f32) -> f32 {
+    let to_ground = input.world_position.xyz - view.world_position.xyz;
+    let eye = input.color.xyz - to_ground;
+    let range = length(to_ground);
+    let radius = planet_radius + height;
+    let altitude = (length(eye) - radius) / radius;
+    let b = dot(eye / radius, to_ground / max(range, 1.0));
+    let c = altitude * (2.0 + altitude);
+    let discriminant = fma(b, b, -c);
+    if discriminant <= 0.0 || b >= 0.0 || altitude <= 0.0 {
+        return input.position.z;
+    }
+    let distance = radius * c / max(sqrt(discriminant) - b, 1e-8);
+    return min(input.position.z * range / max(distance, 1.0), 1.0);
+}
+
 @fragment
-fn fragment(input: VertexOutput) -> FragmentOutput {
+fn fragment(input: VertexOutput) -> TerrainFragmentOutput {
     let position = input.color.xyz;
     let height = input.color.w;
+    @if(ANALYTIC_OCEAN_TERRAIN)
+    if height <= point_transition.w { discard; }
     let direction = normalize(position);
     let surface_normal = normalize(input.world_normal);
     let slope = length(cross(direction, surface_normal));
@@ -820,6 +845,7 @@ fn fragment(input: VertexOutput) -> FragmentOutput {
     // Keep an orbital-color underlay throughout the overlap. At its upper
     // boundary the point ocean is already the same color as this material.
     let orbit_blend = smoothstep(2000.0, 12000.0, orbit_altitude);
+    @if(!ANALYTIC_OCEAN_TERRAIN)
     if sea_level > -10000.0 && orbit_blend > 0.0 && height <= sea_level {
         let water_depth = max(sea_level - height, 0.0);
         let shallow = exp(-water_depth / 85.0);
@@ -866,5 +892,9 @@ fn fragment(input: VertexOutput) -> FragmentOutput {
         let diagnostic_blend = smoothstep(650.0, 1450.0, forest_distance);
         final_color = mix(final_color, vec4<f32>(debug_color, 1.0), diagnostic_blend);
     }
-    return FragmentOutput(final_color);
+    var output: TerrainFragmentOutput;
+    output.color = final_color;
+    @if(ANALYTIC_OCEAN_TERRAIN)
+    output.depth = spherical_land_depth(input, height);
+    return output;
 }
