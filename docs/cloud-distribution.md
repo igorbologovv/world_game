@@ -23,7 +23,7 @@ Cloudiness combines these fields with a band term and cloud streets. Occupied hi
 | Veil | 2.8–4.5 km (5 km layer) | Translucent sheets (extinction 0.06–0.10, about τ 1–3 through the sheet) |
 | Cirrus | 8.6–11 km (11 km layer) | Thin ice streaks near the surface threshold (extinction 0.015–0.025, mostly shells) |
 
-The archetypes are defined in `igor_renderer::cloud_tree::archetype`. Their hierarchy is stretched along the wind axis (`axis_spread`).
+The archetypes are defined in `igor_renderer::cloud_tree::archetype`. Cumulus, masses, clusters, towers and remnants vary their along-wind stretch by seed. The stretch redistributes the root’s horizontal footprint around the same base area and vertical scale. Their crowns build around an uneven shoulder with a tapering side, and their broad lobes stretch along the local wind. Fewer branch candidates and wider variation in billow size give larger shapes room to read between the smaller ones. Sheets, cirrus and organized rolls retain their original profiles.
 
 ## Wind
 
@@ -35,12 +35,12 @@ Each altitude layer rotates rigidly about its own axis. A divergence-free region
 
 - **Levels.** Five azimuthal-equidistant maps around the nadir, with arc radii of 180, 450, 1100, 2700 and 6000 km. Each map is 256² texels.
 - **Channels.** Five channels share the maps: cumulus and scraps, masses and bands, clusters, belts, and veils with cirrus. Each channel stores the optical depth that preserves the transmittance of its clouds, together with the low and high layer heights. The renderer draws each channel with one minus the presence of the instances it replaces. The instances fade out over the same range in which the field fades in, so the transition neither doubles up nor leaves a gap. The test `channels_complement_instance_presence` checks this for every far tier.
-- **Handoff.** The range fade starts at 72% of each channel's limit. Cumulus hands off by 70 km, masses and bands by 150 km, clusters by 260 km, belts by 360 km, and veils and cirrus by 240 km. The projected-size fade can take over sooner, as the typical diameter falls from 14 to 5 host pixels. The renderer and population share these thresholds.
-- **Bake.** A hierarchy cell that spans at least 3 texels is splatted exactly as Gaussians. Smaller cells contribute the statistical expectation of their tier: the occupancy probability times the calibrated opaque area. This keeps silhouettes, clear gaps and the mean optical thickness while the camera recedes, without keeping thousands of individual objects.
+- **Handoff.** The range fade starts at 72% of each channel's limit. Cumulus hands off by 70 km, masses and bands by 150 km, clusters by 260 km, belts by 360 km, and veils and cirrus by 240 km. The projected-size fade can take over sooner, as the typical diameter falls from 17 to 6.5 host pixels. The renderer and population share these thresholds.
+- **Bake.** A hierarchy cell that spans at least 3 texels is splatted as oriented Gaussians. The bake measures each prototype’s horizontal density moments, transforms the footprint with wind and placement, and keeps its integrated optical weight. Smaller cells contribute the statistical expectation of their tier: the occupancy probability times the calibrated opaque area. This keeps silhouettes, clear gaps and the mean optical thickness while the camera recedes, without keeping thousands of individual objects.
 - **Render.** `igor_renderer::cloud_tree` marches the shell at reduced resolution after the instance composite, then upsamples it over the host colour.
   - **Occlusion.** The march stops at the host depth, at either opaque surface layer and at the bottom of the shell.
   - **Lighting.** It uses the instance slab lighting and the `CloudTone` shaping, plus per-pixel aerial perspective, which reduces contrast with distance.
-  - **Detail.** Log-space erosion octaves and wind-stretched cloudlets add structure only where the map is coarser than a pixel. Small cloudlets and the finer erosion octaves fade into the map’s mean optical depth from 90 to 240 km. The renderer also blends toward coarser map levels as the projected texels shrink, so the broader wind-stretched structure remains visible approaching orbit.
+  - **Detail.** The far pass carries the map’s continuous optical depth across each field and adds two wind-stretched erosion octaves where the map benefits from structure. The smaller octave fades between 80 and 210 km, and the renderer blends toward coarser map levels as the projected texels shrink.
 - **Adaptive resolution.** The march scale moves between 1/2 and 1/4 to keep the pass within `far_budget`.
 
 | `IGOR_CLOUD_SET` override | Default | Effect |
@@ -84,3 +84,14 @@ Add `CLOUD_CASE=flight` for the ground-to-orbit flight, or `IGOR_CLOUD_FAR=0` fo
 - At 1/4 resolution, the far field is soft compared with the instances.
 - Statistical texels can read as a uniform grey wash where many sub-pixel clouds average out.
 - Above the clouds, the far pass adds about 1 ms. When the march resolution changes, there can be a visible step.
+
+## Morphology and edge comparison
+
+The [game sweep](cloud-layer-transport.md#game-captures) compared the previous renderer at `f43268f` with the revised shapes, feather and far field. Both runs used Vulkan on an AMD Radeon RX 6750 XT at 1600×900, 50% cloud layer, 25% optics and a 1/3-scale far march. GPU values are means across the nine per-view, 30-frame medians. Geometry counts sum the submitted surface recipes and shell points.
+
+| Sun | Cloud GPU span before → after | Shell GPU time before → after | Mean submitted geometry before → after |
+| --- | ---: | ---: | ---: |
+| Daytime | 6.63 → 6.31 ms | 2.48 → 2.33 ms | 0.981 → 0.983 million |
+| Sunset | 6.71 → 6.37 ms | 2.55 → 2.36 ms | 1.136 → 1.141 million |
+
+The daytime above-cloud pose rose from 8.41 to 9.00 ms as the changed shapes covered different parts of the view. Daytime ground fell from 8.96 to 7.89 ms, and the sunset among-cloud pose fell from 9.61 to 9.09 ms.

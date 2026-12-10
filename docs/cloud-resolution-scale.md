@@ -91,7 +91,7 @@ When the optical resolution is below the layer's, the light pass shades a repres
 
 The resolve gathers depth-compatible light samples from the same instance, including samples that move between front and rear at a silhouette. Where those samples have weak support, the resolve blends into direct shading. The layer pixel keeps its own visibility and depth. Its relief is restored from the ratio of its own proxy to the gathered proxy, controlled by `optics_detail`.
 
-The silhouette fade checks neighbouring layer pixels for both matching instance and depth. The fade radius follows the optical scale. This preserves the shading bandwidth of the optical pass while softening silhouettes against sky, terrain and other clouds.
+The silhouette fade checks neighbouring layer pixels for both matching instance and depth. The fade radius follows the optical scale in thin regions and narrows as the view column thickens. This preserves the shading bandwidth of the optical pass while softening silhouettes against sky, terrain and other clouds.
 
 | Override | Effect |
 | --- | --- |

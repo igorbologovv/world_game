@@ -79,8 +79,8 @@ struct Optics {
     tau_area: f64,
     /// Footprint area (of its horizontal Gaussian), m^2.
     area: f64,
-    /// Horizontal standard deviation, m.
-    sigma: f64,
+    /// Horizontal Gaussian widths along the long and short axes, m.
+    sigma: DVec2,
     agl: f64,
     thickness: f64,
 }
@@ -92,7 +92,7 @@ impl Optics {
         let sigma = p.sigma * s;
         Self {
             tau_area: p.mass * p.extinction * extinction * s * s * s * l.life,
-            area: TAU * sigma * sigma,
+            area: TAU * sigma.x * sigma.y,
             sigma,
             agl: l.agl,
             thickness: f64::from(p.bounds.max.y - p.bounds.min.y) * s,
@@ -390,9 +390,17 @@ fn bake_level(
                         let ref_dir = ref_from_layer * l.dir;
                         let m = map_from_ref * ref_dir;
                         let (p, theta) = level.texel(m);
-                        let sigma = o.sigma / RADIUS / texel;
+                        let x = l.tangent_x(ref_dir, ref_from_layer * layer.axis, ref_from_layer);
+                        let local_axis = shared.protos[l.prototype as usize].footprint_axis;
+                        let tangent = x * local_axis.x + x.cross(ref_dir) * local_axis.y;
+                        let axis = (level.texel((m + map_from_ref * tangent * texel).normalize()).0 - p).normalize_or(DVec2::X);
+                        let sigma = o.sigma / (RADIUS * texel);
+                        // Keep at least a texel of mean support while
+                        // preserving the projected footprint's aspect.
+                        let mean = (sigma.x * sigma.y).sqrt();
+                        let sigma = sigma * (mean.max(1.0) / mean.max(1e-6));
                         let base = ground(reference * ref_dir) + o.agl;
-                        splat(acc, level, p, sigma.max(1.0), level.texel_area(theta), ch, &o, base);
+                        splat(acc, level, p, sigma, axis, level.texel_area(theta), ch, &o, base);
                     }
                 }
             }
@@ -463,33 +471,41 @@ fn bake_level(
     }
 }
 
-/// Add a cloud as a normalized Gaussian of `sigma` texels around
-/// continuous texel coordinates `p`, in texels of `texel_area`.
+/// Add the cloud's anisotropic footprint, preserving its optical weight
+/// over the full map footprint, including any texels outside this level.
 #[allow(clippy::too_many_arguments)]
-fn splat(acc: &mut Accum, level: &Level, p: DVec2, sigma: f64, texel_area: f64, channel: usize, o: &Optics, base: f64) {
+fn splat(acc: &mut Accum, level: &Level, p: DVec2, sigma: DVec2, axis: DVec2, texel_area: f64, channel: usize, o: &Optics, base: f64) {
+    let cross = axis.perp();
+    let along = axis * sigma.x;
+    let across = cross * sigma.y;
+    let extent = 3.0 * DVec2::new(along.x.hypot(across.x), along.y.hypot(across.y));
+    let center = p - 0.5;
+    let lo = (center - extent).floor().as_ivec2();
+    let hi = (center + extent).ceil().as_ivec2();
     let size = level.size as i32;
-    let r = (3.0 * sigma).ceil() as i32;
-    let (cx, cy) = (p.x - 0.5, p.y - 0.5);
-    let (x0, x1) = ((cx.floor() as i32 - r).max(0), (cx.ceil() as i32 + r).min(size - 1));
-    let (y0, y1) = ((cy.floor() as i32 - r).max(0), (cy.ceil() as i32 + r).min(size - 1));
-    if x0 > x1 || y0 > y1 {
+    let x_range = lo.x.max(0)..=hi.x.min(size - 1);
+    let y_range = lo.y.max(0)..=hi.y.min(size - 1);
+    if x_range.is_empty() || y_range.is_empty() {
         return;
     }
-    let inv = 0.5 / (sigma * sigma);
-    // Normalize over the full (unclipped) footprint so a cloud straddling
-    // the map edge loses only what lies outside it.
+    let long = axis / sigma.x;
+    let short = cross / sigma.y;
+    let weight = |x: i32, y: i32| {
+        let d = DVec2::new(f64::from(x), f64::from(y)) - center;
+        (-0.5 * (d.dot(long).powi(2) + d.dot(short).powi(2))).exp()
+    };
     let mut total = 0.0;
-    for y in (cy.floor() as i32 - r)..=(cy.ceil() as i32 + r) {
-        for x in (cx.floor() as i32 - r)..=(cx.ceil() as i32 + r) {
-            total += (-(((f64::from(x) - cx).powi(2) + (f64::from(y) - cy).powi(2)) * inv)).exp();
+    for y in lo.y..=hi.y {
+        for x in lo.x..=hi.x {
+            total += weight(x, y);
         }
     }
     if total <= 0.0 {
         return;
     }
-    for y in y0..=y1 {
-        for x in x0..=x1 {
-            let w = (-(((f64::from(x) - cx).powi(2) + (f64::from(y) - cy).powi(2)) * inv)).exp() / total;
+    for y in y_range {
+        for x in x_range.clone() {
+            let w = weight(x, y) / total;
             if w > 1e-6 {
                 acc.add((y * size + x) as usize, channel, o.texel_tau(w, texel_area) * texel_area, base, o.thickness);
             }
@@ -518,6 +534,29 @@ mod tests {
     /// Levels agree where they overlap: the finest level and the next,
     /// where cumulus is exact in both, and the coarser level where it is
     /// expected, carry similar optical depths.
+    #[test]
+    fn oriented_footprint_keeps_optical_weight() {
+        let level = Level { radius: 0.1, size: 33 };
+        let center = DVec2::splat(16.5);
+        let sigma = DVec2::new(4.0, 1.5);
+        let axis = DVec2::ONE.normalize();
+        let cloud = Optics { tau_area: 0.1, area: TAU * sigma.x * sigma.y, sigma, agl: 1500.0, thickness: 1000.0 };
+        let mut acc = Accum::new((level.size * level.size) as usize);
+        splat(&mut acc, &level, center, sigma, axis, 1.0, 0, &cloud, cloud.agl);
+        let mut total = 0.0;
+        let mut along = 0.0;
+        let mut across = 0.0;
+        for (i, od) in acc.od.iter().enumerate() {
+            let at = DVec2::new((i as u32 % level.size) as f64, (i as u32 / level.size) as f64) + 0.5;
+            let d = at - center;
+            total += od[0];
+            along += od[0] * d.dot(axis).powi(2);
+            across += od[0] * d.dot(axis.perp()).powi(2);
+        }
+        assert!((total / cloud.tau_area - 1.0).abs() < 0.01, "optical weight {total}");
+        assert!(along > 6.0 * across, "longitudinal moment {along}, transverse {across}");
+    }
+
     #[test]
     fn far_field_levels_agree() {
         let (_, map, _) = baked(4, 0.2);

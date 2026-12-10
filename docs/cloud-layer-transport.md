@@ -78,7 +78,9 @@ The recipe raster keeps the nearest surface and the nearest surface from a secon
 
 At a close intersection, the direct and scattered orders use the sum of the local sun column and the cached optical depth from neighbouring clouds. Source radiance blends by optical depth as the two surfaces meet, while the two view transmittances multiply. The transition width follows the volume voxels and the optical footprint. Depth and instance checks fade each silhouette individually, including where the sky behind it is already covered by another cloud.
 
-The transition band keeps its Gaussian splats and bins them into 8×4-pixel tiles. It rejects splats hidden by opaque cores or terrain before lighting them, uses the mip-aware sun cone for the soft lighting, and accumulates the optical depth in front of, between and behind the two surfaces. Projection and lighting share one pass. Each stratum still contributes to the band at every shell LOD.
+The surface feather uses the existing view opacity, with the cloud’s life-cycle fade divided out. Dense pixels use a one-pixel support radius and keep more coverage at the edge. Thinner pixels use the wider optical footprint. Both retain the depth and instance checks.
+
+The transition band bins its Gaussian splats into 8×4-pixel tiles. Denser strata have narrower footprints and the dilute exterior keeps its broad footprint. The accumulation normalizes each splat against its original optical weight. It rejects splats hidden by opaque cores or terrain before lighting them, uses the mip-aware sun cone for the soft lighting, and accumulates the optical depth in front of, between and behind the two surfaces. Projection and lighting share one pass. Each stratum still contributes to the band at every shell LOD.
 
 | Diagnostic override | Effect |
 | --- | --- |

@@ -713,8 +713,10 @@ pub(crate) struct ProtoInfo {
     pub bounds: Aabb,
     /// Integral of density over the volume.
     pub mass: f64,
-    /// Horizontal standard deviation of the density about its centroid.
-    pub sigma: f64,
+    /// Long and short widths of the prototype's horizontal Gaussian.
+    pub sigma: DVec2,
+    /// Its long axis in the prototype's X/Z plane.
+    pub footprint_axis: DVec2,
     /// Extinction multiplier of the prototype.
     pub extinction: f64,
 }
@@ -726,7 +728,7 @@ impl ProtoInfo {
         const N: usize = 16;
         let step = (hi - lo) / N as f64;
         let cell = step.max_element() as f32;
-        let (mut mass, mut mx, mut mz, mut mxx, mut mzz) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        let (mut mass, mut mx, mut mz, mut mxx, mut mzz, mut mxz) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
         for k in 0..N {
             for j in 0..N {
                 for i in 0..N {
@@ -737,13 +739,25 @@ impl ProtoInfo {
                     mz += rho * p.z;
                     mxx += rho * p.x * p.x;
                     mzz += rho * p.z * p.z;
+                    mxz += rho * p.x * p.z;
                 }
             }
         }
         let volume = step.x * step.y * step.z;
         let m = mass.max(1e-9);
-        let var = (mxx / m - (mx / m).powi(2)) + (mzz / m - (mz / m).powi(2));
-        Self { bounds, mass: mass * volume, sigma: (0.5 * var.max(0.0)).sqrt().max(0.1 * (hi - lo).max_element()), extinction: f64::from(field.params().extinction) }
+        let var_x = (mxx / m - (mx / m).powi(2)).max(0.0);
+        let var_z = (mzz / m - (mz / m).powi(2)).max(0.0);
+        let mean_var = 0.5 * (var_x + var_z);
+        let mean = mean_var.sqrt().max(0.1 * (hi - lo).max_element());
+        let cov = mxz / m - mx * mz / (m * m);
+        let split = (0.5 * (var_x - var_z)).hypot(cov);
+        let angle = 0.5 * (2.0 * cov).atan2(var_x - var_z);
+        let (sin, cos) = angle.sin_cos();
+        // Keep the area used by the optical calibration while transferring
+        // the orientation and aspect of the horizontal density moments.
+        let stretch = ((mean_var + split).max(1.0) / (mean_var - split).max(1.0)).sqrt().min(3.2).sqrt();
+        let sigma = DVec2::new(mean * stretch, mean / stretch);
+        Self { bounds, mass: mass * volume, sigma, footprint_axis: DVec2::new(cos, sin), extinction: f64::from(field.params().extinction) }
     }
 }
 
@@ -771,6 +785,20 @@ pub(crate) struct Layout {
     period: f64,
     offset: f64,
     generation: f64,
+}
+
+impl Layout {
+    /// Local +X in the frame indicated by `from_layer`. The spin axis is
+    /// unchanged by drift within a layer and rotated when changing frames.
+    fn tangent_x(&self, up: DVec3, spin_axis: DVec3, from_layer: DQuat) -> DVec3 {
+        if let Some(heading) = self.heading {
+            let heading = from_layer * heading;
+            (heading - up * heading.dot(up)).normalize_or(local_north(up))
+        } else {
+            let downwind = spin_axis.cross(up).normalize_or(local_north(up));
+            DQuat::from_axis_angle(up, self.yaw) * downwind
+        }
+    }
 }
 
 fn pick_archetype(r: &mut Rng, tier: &Tier, c: &Climate) -> CloudArchetype {
@@ -1318,16 +1346,7 @@ impl Population {
         }
         // Local +Y up, local +X downwind (the archetypes' wind axis) with a
         // small per-cloud deviation, or along a veil's heading.
-        let x = match l.heading {
-            Some(h) => {
-                let h = rotation * h;
-                (h - world_dir * h.dot(world_dir)).normalize_or(local_north(world_dir))
-            }
-            None => {
-                let downwind = layer.axis.cross(world_dir).normalize_or(local_north(world_dir));
-                DQuat::from_axis_angle(world_dir, l.yaw) * downwind
-            }
-        };
+        let x = l.tangent_x(world_dir, layer.axis, rotation);
         let basis = DMat3::from_cols(x, world_dir, x.cross(world_dir));
         let (ground, ceiling) = *self.terrain.entry(l.key).or_insert_with(|| {
             // Bound the entire terrain under the drifting cloud. Caching
