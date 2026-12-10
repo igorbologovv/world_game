@@ -1,6 +1,6 @@
 # Cloud layer resolution and multiple scattering
 
-Enable Cloud Tree with `IGOR_CLOUD_TREE=1` and choose the existing hierarchical surface material with `IGOR_CLOUD_SET=config=S,material=hierarchical`. Append either or both overrides.
+Enable Cloud Tree with `IGOR_CLOUD_TREE=1`. Its default now combines the hierarchical surface material with half-resolution rendering, multiple scattering and the [translucent surface band](cloud-transition-altitude.md). Set the options independently through `IGOR_CLOUD_SET`.
 
 | Override | Effect |
 | --- | --- |
@@ -12,7 +12,7 @@ Enable Cloud Tree with `IGOR_CLOUD_TREE=1` and choose the existing hierarchical 
 
 Brick selection still uses the host viewport and still runs through the single-pixel surface rasterizer. The half-size targets round up on odd dimensions. The reconstruction combines premultiplied samples, reduces mixing across cloud depth discontinuities, and checks cloud core taps against the full-resolution host depth. Where the host depth is multisampled, it uses the nearest covered sample.
 
-The shell and near-volume passes integrate to a conservative depth formed from the nearest host depth in their low-resolution footprint and the low-resolution cloud core. The full-resolution composite rejects a shell or volume sample if that interval can extend behind the destination terrain. This protects mixed terrain pixels at the cost of a possible narrow underfill along a foreground depth edge. The game supplies its host depth for sampling.
+The low-resolution passes respect the nearest host depth in their footprint. The near-volume pass also respects the cloud core depth. The translucent surface band uses core depth to keep separate optical depths in front of and behind the core. The full-resolution composite rejects a shell or volume sample if its interval can extend behind the destination terrain. This protects mixed terrain pixels at the cost of a possible narrow underfill along a foreground depth edge. The game supplies its host depth for sampling.
 
 ## Multiple scattering
 
@@ -26,13 +26,14 @@ Use `mat_debug=8` with a surface material to inspect the scattered contribution.
 
 ## Reproduce the comparison
 
-The game integration test runs the complete population from ground level to orbit and saves 30-frame timestamp medians and screenshots. Freeze the weather and sun for matched screenshots.
+The game integration test runs the complete population from ground level to orbit and saves 30-frame timestamp medians and screenshots. These settings disable the later surface band for comparison with the historical measurements below. Cloud placement uses the current terrain clearance calculation.
 
 ```bash
-for options in resolution=full resolution=half multiscatter=1 'resolution=half,multiscatter=1'; do
+for options in 'resolution=full,multiscatter=0' 'resolution=half,multiscatter=0' \
+  'resolution=full,multiscatter=1' 'resolution=half,multiscatter=1'; do
   WGPU_BACKEND=vulkan IGOR_CLOUD_TIME_SCALE=0 CLOUD_SUN_SECONDS=0 \
     CLOUD_CAPTURE_SIZE=1600x900 CLOUD_CAPTURE_DIR="target/cloud-layer-transport/$options" \
-    IGOR_CLOUD_SET="config=S,material=hierarchical,$options" \
+    IGOR_CLOUD_SET="config=S,material=hierarchical,transition=0,$options" \
     cargo test --release --locked --offline -p world-client \
       cloud_tree_planetary_sweep -- --ignored --nocapture
 done

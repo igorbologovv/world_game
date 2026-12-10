@@ -449,6 +449,45 @@ impl SurfaceHeights {
         Some(sample_height(&self.faces.as_ref()?[face], uv))
     }
 
+    /// Conservative ground elevation above the reference sphere over a
+    /// spherical cap. `half_angle` is the footprint radius in radians.
+    /// Includes interpolated height faces, procedural relief, raised river
+    /// banks, and construction grading.
+    pub fn elevation_ceiling(&self, direction: DVec3, half_angle: f64) -> Option<f64> {
+        let faces = self.faces.as_ref()?;
+        if !direction.is_finite() || direction == DVec3::ZERO || !half_angle.is_finite() {
+            return None;
+        }
+        let up = direction.normalize();
+        let angle = half_angle.clamp(0.0, std::f64::consts::PI);
+        let chord = 2.0 * (angle * 0.5).sin();
+        let lo = up - DVec3::splat(chord);
+        let hi = up + DVec3::splat(chord);
+        let base = footprint_height(faces, lo, hi);
+        let (lo_m, hi_m) = (lo * RADIUS, hi * RADIUS);
+        let mut ceiling = base;
+        if faces[0].width() == HEIGHT_MAP_SIZE {
+            ceiling = base.max(1.5) + terrain_detail::detail_ceiling(lo_m, hi_m, base);
+            // Sediment blends toward the source elevation plus at most
+            // 0.765 m of bars, channels and bed relief.
+            ceiling = ceiling.max(base + 0.765).max(self.inland.ground_ceiling(lo_m, hi_m));
+        }
+        if self.has_construction.load(Ordering::Relaxed) {
+            let edits = self.construction.read().expect("construction edits lock poisoned");
+            for edit in edits.iter() {
+                let reach = (edit.half_width + edit.blend).hypot(edit.half_height + edit.blend);
+                let pad_angle = (reach / RADIUS).clamp(0.0, 1.0).asin();
+                // Construction uses tangent-plane distances. Its projection
+                // is also in range at the opposite pole of the plane.
+                let separation = up.dot(edit.center.normalize()).abs().clamp(0.0, 1.0).acos();
+                if separation <= angle + pad_angle {
+                    ceiling = ceiling.max(edit.elevation);
+                }
+            }
+        }
+        Some(ceiling)
+    }
+
     /// Borrow a complete legacy height face if it matches the requested square resolution.
     pub fn face_texels(&self, face: usize, side: u32) -> Option<&[u16]> {
         let image = self.faces.as_ref()?.get(face)?;
@@ -534,6 +573,50 @@ fn sample_height(image: &HeightFace, uv: DVec2) -> f64 {
     }))
 }
 
+fn footprint_height(faces: &[HeightFace; 6], lo: DVec3, hi: DVec3) -> f64 {
+    // Dominant axes are at least 1/sqrt(3) on the unit sphere; include
+    // all faces whose seam blend can reach this box, too.
+    let min_axis = (1.0 - FACE_BLEND_WIDTH) / 3.0f64.sqrt();
+    let mut ceiling = u16::MIN;
+    for (face, (axis, sign)) in [(0, -1.0), (2, 1.0), (1, 1.0), (0, 1.0), (2, -1.0), (1, -1.0)].into_iter().enumerate() {
+        let (mut lo, mut hi) = (lo, hi);
+        if sign > 0.0 {
+            lo[axis] = lo[axis].max(min_axis);
+        } else {
+            hi[axis] = hi[axis].min(-min_axis);
+        }
+        if lo[axis] > hi[axis] {
+            continue;
+        }
+        // A ratio of coordinates with a positive face denominator is
+        // bounded by the eight box corners; the cube warp is monotone.
+        let mut uv_lo = DVec2::ONE;
+        let mut uv_hi = DVec2::ZERO;
+        for i in 0..8 {
+            let p = DVec3::new(
+                if i & 1 == 0 { lo.x } else { hi.x },
+                if i & 2 == 0 { lo.y } else { hi.y },
+                if i & 4 == 0 { lo.z } else { hi.z },
+            );
+            let uv = DVec2::from_array(source_face_uv(face, p.to_array())).clamp(DVec2::ZERO, DVec2::ONE);
+            uv_lo = uv_lo.min(uv);
+            uv_hi = uv_hi.max(uv);
+        }
+        let image = &faces[face];
+        let dims = DVec2::new(f64::from(image.width()), f64::from(image.height()));
+        let last = dims - 1.0;
+        let first = (last * height_source_uv(uv_lo, dims)).floor().as_uvec2();
+        let end = (last * height_source_uv(uv_hi, dims)).ceil().as_uvec2();
+        // Bilinear sampling and face seam blending are convex combinations.
+        for y in first.y..=end.y {
+            let row = (y * image.width()) as usize;
+            let texels = &image.as_raw()[row + first.x as usize..=row + end.x as usize];
+            ceiling = ceiling.max(texels.iter().copied().max().unwrap_or(u16::MIN));
+        }
+    }
+    decode_height(f64::from(ceiling))
+}
+
 fn bilinear(uv: DVec2, width: u32, height: u32, sample: impl Fn(u32, u32) -> f64) -> f64 {
     let last_x = width - 1;
     let last_y = height - 1;
@@ -566,6 +649,27 @@ mod tests {
 
     fn coast() -> DVec3 {
         terrain_aligned_direction(DVec3::new(-0.97685, 0.21339, 0.01513))
+    }
+
+    #[test]
+    fn footprint_ceiling_covers_procedural_heights_and_face_seams() {
+        let heights = shipped_terrain();
+        for center in [coast(), DVec3::new(1.0, 1.0, 0.99).normalize(), DVec3::new(0.7, -0.5, 0.51).normalize()] {
+            let tangent = center.any_orthonormal_vector();
+            let across = center.cross(tangent);
+            for angle in [0.0004, 0.008, 0.045] {
+                let ceiling = heights.elevation_ceiling(center, angle).unwrap();
+                for ring in [0.0, 0.33, 0.67, 1.0] {
+                    for i in 0..24 {
+                        let azimuth = std::f64::consts::TAU * f64::from(i) / 24.0;
+                        let (sin, cos) = (angle * ring).sin_cos();
+                        let dir = center * cos + (tangent * azimuth.cos() + across * azimuth.sin()) * sin;
+                        let ground = heights.sample(dir).unwrap();
+                        assert!(ground <= ceiling, "{ground} exceeds {ceiling} at {dir}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

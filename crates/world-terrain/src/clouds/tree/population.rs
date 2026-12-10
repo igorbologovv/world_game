@@ -20,9 +20,11 @@
 
 use std::collections::HashMap;
 use std::f64::consts::{FRAC_PI_2, TAU};
+use std::sync::Arc;
 
 use bevy::math::{DMat3, DQuat, DVec2, DVec3};
-use igor_renderer::cloud_tree::{CloudArchetype, CloudInstance, CloudParams, CloudPlacement};
+use igor_renderer::cloud_tree::{Aabb, CloudArchetype, CloudField, CloudInstance, CloudPlacement};
+use world_core::planet::{RADIUS, WATER_SURFACE_ELEVATION};
 
 /// Number of distinct variants (prototypes) generated per archetype.
 const VARIANTS: [(CloudArchetype, u32); 7] = [
@@ -115,8 +117,8 @@ pub(crate) struct Climate {
     pub convective: f64,
     /// Strength of decay in [0, 1] (fragments and dissolving remnants).
     pub decay: f64,
-    /// Regional cloud base above the reference sphere in metres.
-    pub base: f64,
+    /// Regional cloud base above local ground in metres.
+    pub base_agl: f64,
     /// Mesoscale organization in [0, 1]: where, inside a region, convection
     /// is currently organized into clustered fields (1) or suppressed into
     /// open clear gaps (0). Scales of tens of kilometres.
@@ -153,11 +155,11 @@ impl Weather {
         let coverage = smoothstep(0.18, 0.95, c);
         let convective = smoothstep(-0.05, 0.45, fbm(dir * 9.0, 3, s ^ 0x55) + 0.45 * tropical - 0.25 * subtropic);
         let decay = smoothstep(0.0, 0.5, fbm(dir * 13.0, 3, s ^ 0x66) + 0.35 * (0.5 - coverage));
-        let base = 1350.0 + 450.0 * fbm(dir * 7.0, 2, s ^ 0x77) + 300.0 * (1.0 - coverage) - 150.0 * convective;
+        let base_agl = 1350.0 + 450.0 * fbm(dir * 7.0, 2, s ^ 0x77) + 300.0 * (1.0 - coverage) - 150.0 * convective;
         // Sharp-edged clusters and gaps of 20 to 80 km; dense regions are
         // mostly organized, sparse ones mostly open.
         let organization = smoothstep(-0.22, 0.22, fbm(dir * 140.0, 3, s ^ 0x88) + 0.5 * (coverage - 0.35));
-        Climate { coverage, convective, decay, base, organization }
+        Climate { coverage, convective, decay, base_agl, organization }
     }
 }
 
@@ -445,6 +447,8 @@ pub(crate) struct PopulationStats {
     pub per_tier: [usize; TIERS.len()],
     pub budget_dropped: usize,
     pub cpu_ms: f32,
+    pub min_ground_clearance: Option<f64>,
+    pub flat_cumulus_agl: Option<[f64; 2]>,
 }
 
 /// The planetary cloud population: prototypes, the weather and wind, and
@@ -454,20 +458,45 @@ pub(crate) struct Population {
     weather: Weather,
     wind: WindConfig,
     layers: Option<[Layer; 4]>,
-    prototypes: Vec<CloudParams>,
+    prototypes: Arc<Vec<Arc<CloudField>>>,
     first_variant: HashMap<CloudArchetype, (u32, u32)>,
     cells: HashMap<CellKey, Cell>,
-    terrain: HashMap<[i64; 3], f64>,
+    terrain: HashMap<u64, (f64, f64)>,
     frame: u64,
     /// Upper bound on instances handed to the renderer.
     pub budget: usize,
     pub stats: PopulationStats,
 }
 
-/// Clearance of cloud bases above the highest nearby terrain.
-const TERRAIN_CLEARANCE: f64 = 350.0;
-/// Quantization of the terrain clearance cache.
-const TERRAIN_CELL: f64 = 3_000.0;
+/// Minimum clearance above terrain along the swept footprint.
+pub(crate) const TERRAIN_CLEARANCE: f64 = 350.0;
+/// Allow for high ground in the coarse planet-cell culling before the
+/// individual clouds' terrain elevations have been calculated.
+const HIGH_GROUND_MARGIN: f64 = 18_000.0;
+
+struct PlacedCloud {
+    instance: CloudInstance,
+    projected: f64,
+    ground_clearance: f64,
+    flat_cumulus_agl: Option<f64>,
+}
+
+fn footprint_angle(bounds: Aabb, scale: f64) -> f64 {
+    let outer = bounds.min.abs().max(bounds.max.abs()).as_dvec3();
+    let far = outer.x.hypot(outer.z) * scale;
+    // The radial distance is at least the water datum, so this bounds the
+    // angle of every point with this much tangential displacement.
+    (far / (RADIUS + WATER_SURFACE_ELEVATION)).min(1.0).asin()
+}
+
+fn anchor_for_base(bounds: Aabb, scale: f64, base: f64) -> (f64, f64) {
+    let nearest = bounds.min.max(-bounds.max).max(igor_renderer::glam::Vec3::ZERO).as_dvec3();
+    let horizontal = nearest.x.hypot(nearest.z) * scale;
+    let radius = RADIUS + base;
+    let bottom = (radius * radius - horizontal * horizontal).max(0.0).sqrt();
+    let anchor = bottom - f64::from(bounds.min.y) * scale;
+    (anchor, bottom.hypot(horizontal) - RADIUS)
+}
 
 impl Population {
     pub(crate) fn new(seed: u64, coverage_bias: f64, wind: WindConfig, budget: usize) -> Self {
@@ -479,6 +508,13 @@ impl Population {
                 prototypes.push(archetype.params(hash(&[seed, archetype as u64, u64::from(v)])));
             }
         }
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8);
+        let prototypes = std::thread::scope(|scope| {
+            let jobs: Vec<_> = prototypes.chunks(prototypes.len().div_ceil(threads).max(1))
+                .map(|chunk| scope.spawn(move || chunk.iter().map(|p| Arc::new(CloudField::new(*p))).collect::<Vec<_>>()))
+                .collect();
+            Arc::new(jobs.into_iter().flat_map(|job| job.join().expect("cloud prototype generation")).collect())
+        });
         Self {
             seed,
             weather: Weather::new(seed, coverage_bias),
@@ -495,8 +531,12 @@ impl Population {
     }
 
     /// Every prototype, in the order instances refer to them.
-    pub(crate) fn prototypes(&self) -> &[CloudParams] {
+    pub(crate) fn prototypes(&self) -> &Arc<Vec<Arc<CloudField>>> {
         &self.prototypes
+    }
+
+    pub(crate) fn invalidate_terrain(&mut self) {
+        self.terrain.clear();
     }
 
     /// Fix the wind frames. The heading is measured at `reference`
@@ -535,23 +575,8 @@ impl Population {
         *cell
     }
 
-    /// Highest terrain near a world direction, cached on a coarse grid.
-    fn terrain_top(&mut self, dir: DVec3, sample: &dyn Fn(DVec3) -> Option<f64>) -> f64 {
-        let r = world_core::planet::RADIUS;
-        let key = (dir * r / TERRAIN_CELL).round().as_i64vec3().to_array();
-        *self.terrain.entry(key).or_insert_with(|| {
-            let north = local_north(dir);
-            let east = north.cross(dir);
-            let reach = 0.7 * TERRAIN_CELL / r;
-            [DVec3::ZERO, north, -north, east, -east]
-                .iter()
-                .filter_map(|o| sample((dir + *o * reach).normalize()))
-                .fold(world_core::planet::WATER_SURFACE_ELEVATION, f64::max)
-        })
-    }
-
     /// Instances for the current view at time `t` seconds.
-    pub(crate) fn update(&mut self, eye: &Eye, t: f64, terrain: &dyn Fn(DVec3) -> Option<f64>) -> Vec<CloudInstance> {
+    pub(crate) fn update(&mut self, eye: &Eye, t: f64, terrain: &dyn Fn(DVec3, f64) -> (f64, f64)) -> Vec<CloudInstance> {
         let clock = std::time::Instant::now();
         self.frame += 1;
         let layers = *self.layers.get_or_insert_with(|| self.wind.layers(eye.position));
@@ -560,7 +585,7 @@ impl Population {
         let eye_r = eye.position.length();
         let eye_altitude = eye_r - radius;
         let reach = |r: f64| (r * r - radius * radius).max(0.0).sqrt();
-        let mut out: Vec<(f64, CloudInstance)> = Vec::new();
+        let mut out: Vec<PlacedCloud> = Vec::new();
         for (index, tier) in TIERS.iter().enumerate() {
             let tier_presence = tier.eye_altitude.map_or(1.0, |[a, b]| smoothstep(a, b, eye_altitude));
             if tier_presence <= 0.0 {
@@ -573,7 +598,8 @@ impl Population {
             let eye_dir = eye_wind / eye_r;
             let layer_r = radius + LAYER_ALTITUDE[tier.layer];
             // Range limited by the horizon of the cloud tops.
-            let range = tier.range.min(reach(eye_r) + reach(layer_r + tier.top) + tier.top);
+            let top = tier.top + HIGH_GROUND_MARGIN;
+            let range = tier.range.min(reach(eye_r) + reach(layer_r + top) + top);
             let cos_cap = (eye_r * eye_r + layer_r * layer_r - range * range) / (2.0 * eye_r * layer_r);
             if cos_cap >= 1.0 {
                 continue;
@@ -583,7 +609,7 @@ impl Population {
             let size = 2.0 / f64::from(n);
             let cell_angle = tier.cell / radius;
             // Margin for cluster spread and cloud size.
-            let margin = tier.cell * (0.9 + 3.0 * tier.spread) + tier.top;
+            let margin = tier.cell * (0.9 + 3.0 * tier.spread) + top;
             for face in 0..6 {
                 let normal = FACES[face][0];
                 // Face centre to cap centre exceeds the cap plus the face's
@@ -660,7 +686,7 @@ impl Population {
         // Keep the clouds that are largest on screen within the budget.
         if out.len() > self.budget {
             stats.budget_dropped = out.len() - self.budget;
-            out.select_nth_unstable_by(self.budget, |a, b| b.0.total_cmp(&a.0));
+            out.select_nth_unstable_by(self.budget, |a, b| b.projected.total_cmp(&a.projected));
             out.truncate(self.budget);
         }
         // Bound the caches: drop cells unused for a while.
@@ -672,9 +698,14 @@ impl Population {
             self.terrain.clear();
         }
         stats.cells_cached = self.cells.len();
+        stats.min_ground_clearance = out.iter().map(|c| c.ground_clearance).min_by(f64::total_cmp);
+        for agl in out.iter().filter_map(|c| c.flat_cumulus_agl) {
+            let range = stats.flat_cumulus_agl.get_or_insert([agl, agl]);
+            *range = [range[0].min(agl), range[1].max(agl)];
+        }
         stats.cpu_ms = clock.elapsed().as_secs_f32() * 1000.0;
         self.stats = stats;
-        out.into_iter().map(|(_, i)| i).collect()
+        out.into_iter().map(|c| c.instance).collect()
     }
 
     /// One cluster member at time `t`, with its projected size for budget
@@ -693,13 +724,14 @@ impl Population {
         rotation: DQuat,
         layer: &Layer,
         tier_presence: f64,
-        terrain: &dyn Fn(DVec3) -> Option<f64>,
-    ) -> Option<(f64, CloudInstance)> {
+        terrain: &dyn Fn(DVec3, f64) -> (f64, f64),
+    ) -> Option<PlacedCloud> {
         let slot = hash(&[self.seed, key.id(), u64::from(m)]);
         let mut r = Rng::new(slot);
         // Life cycle: form, live, dissolve, and reform as a new cloud.
         let period = r.range(tier.life[0], tier.life[1]) * 60.0;
-        let age = t / period + r.unit();
+        let offset = r.unit();
+        let age = t / period + offset;
         let generation = age.floor();
         let phase = age - generation;
         let life = smoothstep(0.0, 0.12, phase) * (1.0 - smoothstep(0.85, 1.0, phase));
@@ -723,7 +755,9 @@ impl Population {
         let uv = cluster + DVec2::new(r.normal(), r.normal()) * spread;
         let dir = face_direction(usize::from(key.face), uv);
         let world_dir = rotation * dir;
-        let scale = (r.range(tier.scale[0].ln(), tier.scale[1].ln())).exp() * (0.8 + 0.2 * life);
+        let full_scale = (r.range(tier.scale[0].ln(), tier.scale[1].ln())).exp();
+        let scale = f64::from((full_scale * (0.8 + 0.2 * life)) as f32);
+        let bounds = self.prototypes[prototype as usize].bounds();
         let typical = f64::from(archetype.typical_radius()) * scale * 2.6;
         // Altitude: regional base, per-class offsets, terrain clearance.
         let class_offset = match archetype {
@@ -734,27 +768,15 @@ impl Population {
             Cluster => r.range(300.0, 900.0),
             Sheet => r.range(900.0, 1_800.0),
         };
-        let mut base = c.base + class_offset;
-        let distance = (world_dir * (world_core::planet::RADIUS + base) - eye.position).length();
-        // Distance fade at the end of the tier's range.
-        let presence = life * tier_presence * (1.0 - smoothstep(0.72 * tier.range, tier.range, distance));
-        if presence <= 0.003 {
+        let agl = c.base_agl + class_offset;
+        let agl = if archetype == Cumulus { agl.clamp(1_000.0, 2_000.0) } else { agl };
+        if life * tier_presence <= 0.003 {
             return None;
         }
-        if distance < 300_000.0 {
-            base = base.max(self.terrain_top(world_dir, terrain) + TERRAIN_CLEARANCE);
-        }
-        let anchor = world_dir * (world_core::planet::RADIUS + base);
-        let rel = anchor - eye.position;
-        if !eye.sees(rel, typical + tier.top) {
-            return None;
-        }
-        // Clouds only a few pixels across would draw as dots: fade them out
-        // (the orbital tier stands in for them from far away).
-        let projected = typical * eye.focal / rel.length().max(1.0);
-        let dots = if tier.eye_altitude.is_some() { [0.6, 1.6] } else { [2.5, 7.0] };
-        let presence = presence * smoothstep(dots[0], dots[1], projected);
-        if presence <= 0.003 {
+        let radius = bounds.size().as_dvec3().length() * (0.5 * scale);
+        let nominal = world_dir * (RADIUS + agl) - eye.position;
+        if nominal.length() > tier.range + HIGH_GROUND_MARGIN + radius
+            || !eye.sees(nominal, HIGH_GROUND_MARGIN + radius * 2.0) {
             return None;
         }
         // Local +Y up, local +X downwind (the archetypes' wind axis), with
@@ -763,14 +785,45 @@ impl Population {
         let yaw = r.normal() * 0.3;
         let x = DQuat::from_axis_angle(world_dir, yaw) * downwind;
         let basis = DMat3::from_cols(x, world_dir, x.cross(world_dir));
+        let id = hash(&[slot, generation as i64 as u64, 0xc10d]) | 1;
+        let (ground, ceiling) = *self.terrain.entry(id).or_insert_with(|| {
+            // Bound the entire terrain under the drifting cloud. Caching
+            // per life cycle avoids height jumps at terrain cache borders.
+            let midpoint = layer.rotation((generation + 0.5 - offset) * period) * dir;
+            let drift = (layer.omega * period * 0.5).abs();
+            let (ground, ceiling) = terrain(midpoint, drift + footprint_angle(bounds, f64::from(full_scale as f32)));
+            (ground.max(WATER_SURFACE_ELEVATION), ceiling.max(WATER_SURFACE_ELEVATION))
+        });
+        let base = (ground + agl).max(ceiling + TERRAIN_CLEARANCE);
+        let (anchor_radius, radial_base) = anchor_for_base(bounds, scale, base);
+        let anchor = world_dir * anchor_radius;
+        let center = DVec3::from_array(bounds.center().as_dvec3().to_array());
+        let rel = anchor + basis * (center * scale) - eye.position;
+        if !eye.sees(rel, radius) {
+            return None;
+        }
+        // Clouds only a few pixels across would draw as dots: fade them out
+        // (the orbital tier stands in for them from far away).
+        let projected = typical * eye.focal / rel.length().max(1.0);
+        let dots = if tier.eye_altitude.is_some() { [0.6, 1.6] } else { [2.5, 7.0] };
+        let distance_fade = 1.0 - smoothstep(0.72 * tier.range, tier.range, rel.length());
+        let presence = life * tier_presence * distance_fade * smoothstep(dots[0], dots[1], projected);
+        if presence <= 0.003 {
+            return None;
+        }
         let instance = CloudInstance {
             prototype,
             placement: CloudPlacement { anchor: anchor.to_array(), rotation: igor_renderer::glam::DQuat::from_array(DQuat::from_mat3(&basis).to_array()) },
             scale: scale as f32,
             presence: presence as f32,
-            key: hash(&[slot, generation as i64 as u64, 0xc10d]) | 1,
+            key: id,
         };
-        Some((projected, instance))
+        Some(PlacedCloud {
+            projected,
+            instance,
+            ground_clearance: radial_base - ceiling,
+            flat_cumulus_agl: (archetype == Cumulus && ceiling - ground < 100.0).then_some(radial_base - ground),
+        })
     }
 }
 
@@ -790,8 +843,8 @@ mod tests {
         Eye { position: dir.normalize() * (world_core::planet::RADIUS + altitude), right, up, forward, tan: [0.9, 0.55], focal: 900.0 }
     }
 
-    fn flat(_: DVec3) -> Option<f64> {
-        Some(0.0)
+    fn flat(_: DVec3, _: f64) -> (f64, f64) {
+        (0.0, 0.0)
     }
 
     #[test]
@@ -866,7 +919,7 @@ mod tests {
         let clouds = p.update(&e, 0.0, &flat);
         let protos = p.prototypes();
         let mut kinds = std::collections::HashSet::new();
-        let mut radii: Vec<f64> = clouds.iter().map(|c| f64::from(protos[c.prototype as usize].radius * c.scale)).collect();
+        let mut radii: Vec<f64> = clouds.iter().map(|c| f64::from(protos[c.prototype as usize].params().radius * c.scale)).collect();
         for c in &clouds {
             kinds.insert(c.prototype);
         }
@@ -875,7 +928,7 @@ mod tests {
         let (small, large) = (radii[radii.len() / 10], radii[radii.len() * 9 / 10]);
         assert!(large > 5.0 * small, "radius p10 {small} p90 {large}");
         // Nearest-neighbour distances vary strongly: clusters and gaps.
-        let pos: Vec<DVec3> = clouds.iter().filter(|c| protos[c.prototype as usize].radius < 500.0).map(|c| DVec3::from_array(c.placement.anchor)).collect();
+        let pos: Vec<DVec3> = clouds.iter().filter(|c| protos[c.prototype as usize].params().radius < 500.0).map(|c| DVec3::from_array(c.placement.anchor)).collect();
         let mut nn: Vec<f64> = pos.iter().enumerate().map(|(i, a)| pos.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, b)| a.distance(*b)).fold(f64::MAX, f64::min)).collect();
         nn.sort_by(f64::total_cmp);
         let cv = {
@@ -898,6 +951,41 @@ mod tests {
         assert!(clouds.len() > 100, "{} clouds from orbit", clouds.len());
         assert_eq!(p.stats.per_tier[..5].iter().sum::<usize>(), 0, "{:?}", p.stats.per_tier);
     }
+
+    #[test]
+    fn flat_cumulus_follows_elevated_terrain_and_clears_footprint_peaks() {
+        let up = DVec3::Z;
+        let mut p = Population::new(4, 0.3, wind(), 4_000);
+        p.set_wind_reference(up);
+        let eye = eye_at(up, 2_500.0, DVec3::Y);
+        let clouds = p.update(&eye, 100.0, &|_, _| (2_200.0, 2_200.0));
+        let [lo, hi] = p.stats.flat_cumulus_agl.unwrap();
+        assert!(lo >= 999.99 && hi <= 2_000.01, "{lo}–{hi} m AGL");
+        assert!(clouds.iter().all(|c| DVec3::from_array(c.placement.anchor).length() > RADIUS + 2_200.0));
+
+        p.invalidate_terrain();
+        // A peak under the drifting footprint can exceed centre elevation
+        // and must still raise the lowest scaled support above the ground.
+        let mountain = p.update(&eye, 100.0, &|_, angle| {
+            assert!(angle > 0.0);
+            (2_200.0, 4_900.0)
+        });
+        assert!(!mountain.is_empty());
+        assert!(p.stats.min_ground_clearance.unwrap() >= TERRAIN_CLEARANCE - 1e-6);
+    }
+
+    #[test]
+    fn tangent_box_clearance_uses_curved_radial_distance() {
+        let bounds = Aabb {
+            min: igor_renderer::glam::Vec3::new(2_000.0, -180.0, -2_000.0),
+            max: igor_renderer::glam::Vec3::new(8_000.0, 600.0, 3_000.0),
+        };
+        let (anchor, base) = anchor_for_base(bounds, 12.0, 440.0);
+        let p = DVec3::new(24_000.0, anchor - 2_160.0, 0.0);
+        assert!((base - 440.0).abs() < 1e-6);
+        assert!(p.normalize().dot(DVec3::Y).acos() <= footprint_angle(bounds, 12.0));
+        assert!((p.length() - RADIUS - base).abs() < 1e-6);
+    }
 }
 
 #[cfg(test)]
@@ -916,8 +1004,8 @@ mod report {
             let right = forward.cross(if tilt <= -1.0 { north } else { up }).normalize();
             let e = Eye { position: up * (world_core::planet::RADIUS + altitude), right, up: right.cross(forward), forward, tan: [1.0, 0.5625], focal: 512.0 };
             let mut p = Population::new(1, 0.0, wind, 100_000);
-            let _ = p.update(&e, 0.0, &|_| Some(0.0));
-            let clouds = p.update(&e, 0.5, &|_| Some(0.0));
+            let _ = p.update(&e, 0.0, &|_, _| (0.0, 0.0));
+            let clouds = p.update(&e, 0.5, &|_, _| (0.0, 0.0));
             println!("{name:9} {:5} clouds tiers {:?} visited {} occupied {} cpu {:.2} ms (cold cache {} cells)", clouds.len(), p.stats.per_tier, p.stats.cells_visited, p.stats.cells_occupied, p.stats.cpu_ms, p.stats.cells_cached);
         }
         let w = Weather::new(1, 0.0);

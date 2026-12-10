@@ -226,9 +226,15 @@ pub struct LakeTile {
 #[derive(Default)]
 pub(crate) struct InlandWater {
     pub rivers: Vec<RiverReach>,
-    bins: HashMap<IVec3, Vec<u32>>,
+    bins: HashMap<IVec3, RiverBin>,
     pub lakes: Vec<LakeTile>,
     lake_levels: [Option<Vec<f32>>; 6],
+}
+
+#[derive(Default)]
+struct RiverBin {
+    reaches: Vec<u32>,
+    ceiling: Option<f64>,
 }
 
 impl InlandWater {
@@ -268,7 +274,11 @@ impl InlandWater {
         for z in first.z..=last.z {
             for y in first.y..=last.y {
                 for x in first.x..=last.x {
-                    self.bins.entry(IVec3::new(x, y, z)).or_default().push(key);
+                    let bin = self.bins.entry(IVec3::new(x, y, z)).or_default();
+                    bin.reaches.push(key);
+                    // A graded bed or bank can rise above the heightmap.
+                    let top = reach.stage.max_element() + 2.0;
+                    bin.ceiling = Some(bin.ceiling.map_or(top, |old| old.max(top)));
                 }
             }
         }
@@ -280,7 +290,7 @@ impl InlandWater {
         self.bins
             .get(&bin(point))
             .into_iter()
-            .flatten()
+            .flat_map(|bin| &bin.reaches)
             .map(move |&index| self.rivers[index as usize].sample(up, point))
             .filter(|sample| sample.distance < VALLEY_RANGE)
     }
@@ -306,6 +316,30 @@ impl InlandWater {
             }
         }
         bed.map_or(cut, |channel| channel.bed(up, cut))
+    }
+
+    pub(crate) fn ground_ceiling(&self, lo: DVec3, hi: DVec3) -> f64 {
+        let (first, last) = (bin(lo), bin(hi));
+        let size = last - first + IVec3::ONE;
+        let mut height = f64::NEG_INFINITY;
+        if i64::from(size.x) * i64::from(size.y) * i64::from(size.z) > self.bins.len() as i64 {
+            for (p, bin) in &self.bins {
+                if p.cmpge(first).all() && p.cmple(last).all() {
+                    height = height.max(bin.ceiling.unwrap());
+                }
+            }
+        } else {
+            for z in first.z..=last.z {
+                for y in first.y..=last.y {
+                    for x in first.x..=last.x {
+                        if let Some(bin) = self.bins.get(&IVec3::new(x, y, z)) {
+                            height = height.max(bin.ceiling.unwrap());
+                        }
+                    }
+                }
+            }
+        }
+        height
     }
 
     pub(crate) fn lake_level(&self, face: usize, uv: DVec2) -> Option<f64> {

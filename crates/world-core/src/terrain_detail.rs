@@ -145,6 +145,72 @@ pub(crate) fn detail(
     }
 }
 
+/// Upper bound of procedural relief over a box on the reference sphere.
+/// The box enclosing the angular footprint is expressed in metres.
+pub(crate) fn detail_ceiling(lo: DVec3, hi: DVec3, base: f64) -> f64 {
+    if base <= 1.5 {
+        return 0.0;
+    }
+    let range = |scale, seed| noise_range(lo / scale, hi / scale, seed);
+    let peak = |scale, seed| range(scale, seed).1.max(0.0);
+    let ridge = |scale, seed, power| {
+        let (low, high) = range(scale, seed);
+        (1.0 - low.max(-high).max(0.0)).powi(power)
+    };
+    let inland = smoothstep(30.0, 580.0, base);
+    let highland = smoothstep(55.0, 240.0, base);
+    let broad = if inland > 0.0 {
+        let mountains = smoothstep(-0.16, 0.30, peak(260_000.0, 0x9B5D_2F31));
+        (3_900.0 * mountains * ridge(58_000.0, 0xB83A_FD07, 3)
+            + 1_180.0 * peak(91_000.0, 0x5BD1_8A19)
+            + 440.0 * peak(21_000.0, 0xA316_D13B)
+            + 110.0 * peak(5_000.0, 0xFE21_03AB)
+            + 31.0 + 7.5 + 1.2) * inland
+    } else {
+        0.0
+    };
+    let local = if highland > 0.0 {
+        let region = smoothstep(-0.32, 0.13, peak(94_000.0, 0x47D9_A3B1));
+        region * (1_420.0 * ridge(9_000.0, 0xF812_9C54, 3)
+            + 360.0 * ridge(2_800.0, 0x33F0_5E6A, 4)
+            + 75.0 * ridge(1_050.0, 0xC78D_2A19, 3)) * highland
+    } else {
+        0.0
+    };
+    let dunes = 20.2 * smoothstep(2.0, 25.0, base);
+    let coastal = (125.0 * peak(1_300.0, 0x28EA_4B13) + 22.0)
+        * smoothstep(1.5, 10.0, base);
+    // Both wetness masks and the river modifier can only attenuate
+    // positive relief. Bound the small biome terms by their amplitudes.
+    let biome = 34.0 * smoothstep(1.5, 13.0, base);
+    broad + local + dunes + coastal + biome
+}
+
+fn noise_range(lo: DVec3, hi: DVec3, seed: u64) -> (f64, f64) {
+    // Within a lattice cell smoothstep is monotone, so extending the
+    // box to cell faces is unnecessary. The extrema occur at the
+    // box corners or where its axes cross an integer lattice plane.
+    let grid = |a: f64, b: f64| {
+        let first = a.ceil() as i64;
+        let last = b.floor() as i64;
+        std::iter::once(a).chain((first..=last).map(|n| n as f64)).chain(std::iter::once(b))
+    };
+    if (hi.floor() - lo.ceil()).max_element() > 2.0 {
+        return (-1.0, 1.0);
+    }
+    let (mut low, mut high) = (1.0f64, -1.0f64);
+    for z in grid(lo.z, hi.z) {
+        for y in grid(lo.y, hi.y) {
+            for x in grid(lo.x, hi.x) {
+                let noise = value_noise(DVec3::new(x, y, z), seed);
+                low = low.min(noise);
+                high = high.max(noise);
+            }
+        }
+    }
+    (low, high)
+}
+
 pub(crate) fn sediment_shelf(up: DVec3, base: f64, ground: f64, stage: f64, coast: bool) -> f64 {
     let distance = (base - stage).abs();
     let shelf = 1.0 - smoothstep(0.35, if coast { 4.0 } else { 6.0 }, distance);

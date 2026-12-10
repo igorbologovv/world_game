@@ -162,6 +162,13 @@ fn cloud_tree_planetary_sweep() {
             population.push(f64::from(r.population.cpu_ms));
         }
         let r = report(&app);
+        if r.instances > 0 {
+            let clearance = r.population.min_ground_clearance.expect("submitted cloud footprint clearance");
+            assert!(clearance >= 349.99, "{name} cloud clearance {clearance}");
+        }
+        if let Some([low, high]) = r.population.flat_cumulus_agl {
+            assert!(low >= 999.99 && high <= 2_000.01, "{name} flat cumulus AGL {low}–{high}");
+        }
         let s = r.renderer;
         let line = format!(
             "{name:18} settle {settle_frames:3} | cpu split inst {:.2} sel {:.2} jobs {:.2} | submitted {:5} visible {:5} drawn {:5} (traversed {:4}) horizon-culled {:4} | tiers {:?} | points opq {:8} trn {:8} resident {:9} | covered {} | GPU span {:6.3} ms raster {:6.3} ms core {:6.3} ms shadow bake {:6.3} ms scatter bake {:6.3} ms composite {:6.3} ms (last {}) | CPU prepare {:5.2} ms population {:5.2} ms | frame {:6.1} ms | mem {:5.0} MiB | cells {}",
@@ -193,6 +200,9 @@ fn cloud_tree_planetary_sweep() {
         );
         println!("{line}");
         table.push(line);
+        let clearance = format!("{name:18} | terrain clearance {:?} m | flat cumulus AGL {:?} m", r.population.min_ground_clearance, r.population.flat_cumulus_agl);
+        println!("{clearance}");
+        table.push(clearance);
         if sun_step != 0.0 {
             // Capture independently of timing without stepping the clock
             // during screenshot readback.

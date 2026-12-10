@@ -26,14 +26,12 @@
 //! | `IGOR_CLOUD_POINT_BUDGET` | `2400000` | drawn points above which every cloud coarsens (0 disables) |
 //! | `IGOR_CLOUD_GPU_MIB` | `320` | GPU point pool budget |
 //! | `IGOR_CLOUD_CPU_MIB` | `768` | CPU brick cache budget |
-//! | `IGOR_CLOUD_SET` | none | renderer overrides applied over the selected `config=F,opacity=0`, e.g. `config=A` (Milestone 3) or `debug=coverage` (see `CloudSettings::apply_overrides`) |
+//! | `IGOR_CLOUD_SET` | none | overrides the selected half-resolution hierarchical surface with multiple scattering (see `CloudSettings::apply_overrides`) |
 //!
-//! `IGOR_CLOUD_SET=config=S,material=hierarchical` selects the single-pixel
-//! surface with hierarchical self-shadowing. Use `material=cone` with
-//! the same configuration to compare lighting at the same surface resolution.
-//! Add `resolution=half` for depth-aware cloud upsampling or
-//! `multiscatter=1` for hierarchical multiple scattering. The switches
-//! can be used independently.
+//! Cloud Tree defaults to the single-pixel surface with hierarchical
+//! self-shadowing, multiple scattering, half-resolution rendering, and
+//! a translucent surface band. Overrides include `material=cone`,
+//! `resolution=full`, `multiscatter=0`, and `transition=0`.
 
 mod population;
 
@@ -51,7 +49,7 @@ use bevy::{
         Extract, ExtractSchedule, RenderApp,
     },
 };
-use igor_renderer::cloud_tree::{CloudInstance, CloudParams, CloudRenderer, CloudSettings, CloudStats, CloudView, HostDepth, PlanetContext};
+use igor_renderer::cloud_tree::{CloudField, CloudInstance, CloudRenderer, CloudSettings, CloudStats, CloudView, HostDepth, PlanetContext};
 use world_core::{
     planet::RADIUS,
     runtime::{CameraMotion, GridCell, ReferenceFrames, WorldCamera},
@@ -131,6 +129,10 @@ pub struct PopulationReport {
     pub budget_dropped: usize,
     /// CPU time of the population update in milliseconds.
     pub cpu_ms: f32,
+    /// Smallest vertical clearance above the terrain ceiling in any submitted footprint.
+    pub min_ground_clearance: Option<f64>,
+    /// Lowest and highest cumulus bases over terrain with less than 100 m of relief.
+    pub flat_cumulus_agl: Option<[f64; 2]>,
 }
 
 impl From<PopulationStats> for PopulationReport {
@@ -142,6 +144,8 @@ impl From<PopulationStats> for PopulationReport {
             per_tier: s.per_tier,
             budget_dropped: s.budget_dropped,
             cpu_ms: s.cpu_ms,
+            min_ground_clearance: s.min_ground_clearance,
+            flat_cumulus_agl: s.flat_cumulus_agl,
         }
     }
 }
@@ -154,15 +158,16 @@ pub struct CloudTreeDiagnostics(pub Arc<Mutex<CloudTreeReport>>);
 #[derive(Resource)]
 struct TreePopulation {
     population: Population,
-    prototypes: Arc<Vec<CloudParams>>,
+    prototypes: Arc<Vec<Arc<CloudField>>>,
     instances: Vec<CloudInstance>,
     last_log: f64,
+    terrain_revision: Option<u64>,
 }
 
 pub(super) fn install(app: &mut App) {
     let config = TreeConfig::from_env();
     let population = Population::new(config.seed, config.coverage, config.wind, config.budget);
-    let prototypes = Arc::new(population.prototypes().to_vec());
+    let prototypes = Arc::clone(population.prototypes());
     info!(
         "Cloud Tree: {} prototypes, seed {}, coverage bias {:+.2}, wind {:.1} m/s toward {:.0} deg (F6 cycles renderers)",
         prototypes.len(),
@@ -174,7 +179,7 @@ pub(super) fn install(app: &mut App) {
     let diagnostics = CloudTreeDiagnostics::default();
     app.insert_resource(config)
         .insert_resource(diagnostics.clone())
-        .insert_resource(TreePopulation { population, prototypes, instances: Vec::new(), last_log: 0.0 })
+        .insert_resource(TreePopulation { population, prototypes, instances: Vec::new(), last_log: 0.0, terrain_revision: None })
         .add_systems(PostUpdate, populate.after(CameraMotion));
     if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
         render_app
@@ -223,8 +228,18 @@ fn populate(
         focal: size.y * 0.5 / tan_y,
     };
     let t = weather_time(&config, &time);
-    let sample = |dir: DVec3| heights.as_ref().and_then(|h| h.sample_base(dir));
+    let sample = |dir: DVec3, angle: f64| {
+        let water = world_core::planet::WATER_SURFACE_ELEVATION;
+        heights.as_ref().map_or((water, water), |h| {
+            (h.sample(dir).unwrap_or(water), h.elevation_ceiling(dir, angle).unwrap_or(water))
+        })
+    };
     let state = &mut *state;
+    let revision = heights.as_ref().map(|h| h.construction_revision());
+    if revision != state.terrain_revision || heights.as_ref().is_some_and(|h| h.is_changed()) {
+        state.population.invalidate_terrain();
+        state.terrain_revision = revision;
+    }
     state.instances = state.population.update(&eye, t, &sample);
     let report = PopulationReport::from(state.population.stats);
     let renderer = {
@@ -241,6 +256,7 @@ fn populate(
 }
 
 fn log_report(altitude: f64, instances: usize, p: &PopulationReport, r: &CloudStats) {
+    let clearance = p.min_ground_clearance.map_or("n/a".to_owned(), |meters| format!("{meters:.0} m"));
     let gpu = r.gpu.map_or("n/a".to_owned(), |g| {
         format!(
             "{:.2} ms span (shade {:.2}, core raster {:.2}, core light {:.2}, core {:.2}, translucent {:.2}, volume {:.2}, composite {:.2})",
@@ -248,7 +264,7 @@ fn log_report(altitude: f64, instances: usize, p: &PopulationReport, r: &CloudSt
         )
     });
     info!(
-        "Cloud Tree @ {:.1} km: {} submitted ({}; {} over budget), {} visible, {} drawn, {} below horizon; points {} opaque + {} translucent, {} resident; GPU {}; CPU population {:.2} ms, prepare {:.2} ms; cells {} visited / {} occupied / {} cached; GPU memory {:.0} MiB; prototypes {}/{}",
+        "Cloud Tree @ {:.1} km: {} submitted ({}; {} over budget), {} visible, {} drawn, {} below horizon; points {} opaque + {} translucent, {} resident; GPU {}; CPU population {:.2} ms, prepare {:.2} ms; cells {} visited / {} occupied / {} cached; GPU memory {:.0} MiB; prototypes {}/{}; terrain clearance {}",
         altitude / 1000.0,
         instances,
         population::TIERS.iter().zip(p.per_tier).map(|(t, n)| format!("{} {n}", t.name)).collect::<Vec<_>>().join(", "),
@@ -268,6 +284,7 @@ fn log_report(altitude: f64, instances: usize, p: &PopulationReport, r: &CloudSt
         r.gpu_memory_bytes as f64 / (1024.0 * 1024.0),
         r.prototypes_ready,
         r.prototypes,
+        clearance,
     );
 }
 
@@ -279,7 +296,7 @@ struct TreeFrame {
     sun: Vec3,
     sunlight: Vec3,
     dt: f32,
-    prototypes: Option<Arc<Vec<CloudParams>>>,
+    prototypes: Option<Arc<Vec<Arc<CloudField>>>>,
     instances: Vec<CloudInstance>,
 }
 
@@ -320,12 +337,12 @@ fn extract(
 #[derive(Default)]
 struct TreeRender {
     renderer: Option<CloudRenderer>,
-    prototypes: Option<Arc<Vec<CloudParams>>>,
+    prototypes: Option<Arc<Vec<Arc<CloudField>>>>,
     submitted: bool,
 }
 
 /// Renderer configuration used unless `IGOR_CLOUD_SET` overrides it.
-const SELECTED_RENDERER: &str = "config=F,opacity=0";
+const SELECTED_RENDERER: &str = "config=S,material=hierarchical,resolution=half,multiscatter=1";
 
 fn settings() -> CloudSettings {
     let mut settings = CloudSettings {
@@ -337,9 +354,6 @@ fn settings() -> CloudSettings {
         point_budget: env("IGOR_CLOUD_POINT_BUDGET", 2_400_000),
         ..CloudSettings::default()
     };
-    // Milestone 4 selection: compute-rasterized core with deferred lighting
-    // and oriented compute shells; the core opacity transition stays off.
-    // `IGOR_CLOUD_SET=config=A` restores the Milestone 3 renderer.
     settings.apply_overrides(SELECTED_RENDERER).expect("valid renderer selection");
     if let Ok(spec) = std::env::var("IGOR_CLOUD_SET") {
         if let Err(e) = settings.apply_overrides(&spec) {
@@ -375,7 +389,7 @@ fn draw(
         renderer.after_submit();
     }
     if state.prototypes.as_ref().is_none_or(|p| !Arc::ptr_eq(p, prototypes)) {
-        renderer.set_scene(gpu, &queue, prototypes, &[]);
+        renderer.set_fields(gpu, prototypes, &[]);
         state.prototypes = Some(Arc::clone(prototypes));
     }
     renderer.set_instances(&frame.instances);
