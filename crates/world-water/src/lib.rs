@@ -6,6 +6,8 @@ mod ocean;
 mod river_surface;
 mod wetlands;
 
+pub use ocean::{OceanPlanetCamera, OceanPlanetPlugin};
+
 use bevy::{
     gizmos::config::{GizmoConfig, GizmoLineConfig},
     pbr::MaterialPlugin,

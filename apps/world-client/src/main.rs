@@ -1,4 +1,5 @@
 mod cinematic;
+mod ocean_planet;
 mod palm_guide;
 mod settlement;
 
@@ -21,7 +22,19 @@ const PALM_MESH: &str = "models/vegetation/coconut_palm/tree_lod0.glb";
 const WORKSPACE_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
 fn main() {
-    let Some(region) = spawn_region(std::env::args().skip(1)) else {
+    let mut args = std::env::args().skip(1).peekable();
+    if args.peek().is_some_and(|arg| arg == "--planet") {
+        args.next();
+        match ocean_planet::Launch::parse(args) {
+            Ok(launch) => ocean_planet::run(launch),
+            Err(error) => {
+                eprintln!("{error}\n{}", ocean_planet::USAGE);
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
+    let Some(region) = spawn_region(args) else {
         eprintln!("Expected --spawn palm-coast, --spawn starter-river or --spawn saved (save a location with F9 first).");
         std::process::exit(2);
     };

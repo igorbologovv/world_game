@@ -19,6 +19,134 @@ use super::*;
 
 #[test]
 #[ignore = "requires a Vulkan adapter and writes game screenshots"]
+fn ocean_planet_sweep() {
+    use crate::ocean_planet::{self, Pose};
+    use world_water::OceanPlanetCamera;
+
+    let output = std::env::var_os("OCEAN_CAPTURE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(WORKSPACE_ROOT).join("target/ocean-planet"));
+    fs::create_dir_all(&output).unwrap();
+    let launch =
+        ocean_planet::Launch::parse(["ocean", "--seed", "42"].map(str::to_owned).into_iter())
+            .unwrap();
+    let mut app = App::new();
+    app.add_plugins(
+        DefaultPlugins
+            .build()
+            .disable::<WinitPlugin>()
+            .disable::<PipelinedRenderingPlugin>()
+            .set(WindowPlugin {
+                primary_window: None,
+                exit_condition: ExitCondition::DontExit,
+                ..default()
+            }),
+    );
+    app.add_plugins(RenderDiagnosticsPlugin);
+    ocean_planet::install(&mut app, launch);
+    app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO));
+    while app.plugins_state() == PluginsState::Adding {
+        bevy::tasks::tick_global_task_pools_on_main_thread();
+        std::thread::yield_now();
+    }
+    app.finish();
+    app.cleanup();
+
+    let target = app
+        .world_mut()
+        .resource_mut::<Assets<Image>>()
+        .add(Image::new_target_texture(
+            1920,
+            1080,
+            TextureFormat::Rgba8UnormSrgb,
+            None,
+        ));
+    let image = target.clone();
+    app.add_systems(
+        PostStartup,
+        move |mut commands: Commands, camera: Single<Entity, With<OceanPlanetCamera>>| {
+            commands
+                .entity(*camera)
+                .insert(RenderTarget::Image(image.clone().into()));
+        },
+    );
+    let paths = [
+        "render/igor_ocean_prepare/elapsed_gpu",
+        "render/igor_ocean_draw/elapsed_gpu",
+    ];
+    for (name, pose) in [
+        ("surface", Pose::SURFACE),
+        (
+            "handoff-low",
+            Pose {
+                altitude_m: 1199.0,
+                tilt_deg: -22.0,
+            },
+        ),
+        (
+            "handoff-high",
+            Pose {
+                altitude_m: 1201.0,
+                tilt_deg: -22.0,
+            },
+        ),
+        ("orbit", Pose::ORBIT),
+    ] {
+        app.insert_resource(pose);
+        for _ in 0..40 {
+            render_frame(&mut app);
+        }
+        let mut timestamps = [None; 2];
+        let mut timings = [Vec::new(), Vec::new()];
+        for _ in 0..36 {
+            render_frame(&mut app);
+            let diagnostics = app.world().resource::<DiagnosticsStore>();
+            for (index, path) in paths.iter().enumerate() {
+                let measurement = diagnostics
+                    .iter()
+                    .find(|diagnostic| diagnostic.path().as_str() == *path)
+                    .and_then(|diagnostic| diagnostic.measurement());
+                if let Some(sample) =
+                    measurement.filter(|sample| Some(sample.time) != timestamps[index])
+                {
+                    timestamps[index] = Some(sample.time);
+                    timings[index].push(sample.value);
+                }
+            }
+        }
+        let medians = timings.each_mut().map(|samples| {
+            assert!(
+                samples.len() >= 30,
+                "missing production ocean GPU timestamps for {name}"
+            );
+            samples.sort_by(f64::total_cmp);
+            samples[samples.len() / 2]
+        });
+        println!(
+            "ocean-planet-gpu-ms,{name},prepare={:.5},draw={:.5}",
+            medians[0], medians[1]
+        );
+        capture(&mut app, &target, output.join(format!("{name}.png")));
+    }
+
+    app.insert_resource(Pose::SURFACE);
+    app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(
+        1.0 / 60.0,
+    )));
+    for _ in 0..60 {
+        render_frame(&mut app);
+    }
+    app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO));
+    let animated = output.join("surface-after-1s.png");
+    capture(&mut app, &target, animated.clone());
+    assert_ne!(
+        fs::read(output.join("surface.png")).unwrap(),
+        fs::read(animated).unwrap()
+    );
+}
+
+#[test]
+#[ignore = "requires a Vulkan adapter and writes game screenshots"]
 fn ocean_distance_sweep() {
     let output = Path::new(WORKSPACE_ROOT).join(
         std::env::var_os("OCEAN_CAPTURE_DIR")

@@ -26,6 +26,7 @@ use igor_renderer::ocean::{
     distance_rendering_enabled, Bathymetry, OceanAtmosphere, OceanRenderer, OceanView, ShelfFrame,
     DISTANT_ONLY_ALTITUDE,
 };
+use igor_renderer::planet_generation::{Planet, PlanetPoint};
 use world_core::{
     coordinates::{terrain_baked_uv, CUBE_CORRECTION},
     planet::{decode_height, HEIGHT_MAP_SIZE, OCEAN_ATLAS_PATH, RADIUS, WATER_SURFACE_ELEVATION},
@@ -68,6 +69,8 @@ struct OceanSources {
 struct Frame {
     camera: Option<Entity>,
     eye: DVec3,
+    radius: f64,
+    legacy: bool,
     time: f64,
     wind: DVec3,
     wave_up: DVec3,
@@ -78,20 +81,27 @@ struct Frame {
 }
 
 pub(super) fn install(app: &mut App) {
+    let Some(render_app) = install_render(app) else {
+        return;
+    };
+    render_app.add_systems(ExtractSchedule, extract);
+    app.init_resource::<OceanSources>()
+        .add_systems(Startup, request.after(WorldReady))
+        .add_systems(PostUpdate, stream.after(CameraMotion));
+}
+
+fn install_render(app: &mut App) -> Option<&mut SubApp> {
     // Diagnostic A/B: skip both ocean GPU work and its bathymetry streaming.
     // Other water/gameplay systems are installed independently.
     if std::env::var("IGOR_OCEAN_DISABLE").as_deref() == Ok("1") {
         info!("Colibri diagnostic: ocean renderer disabled");
-        return;
+        return None;
     }
     crate::cloud_light::install(app);
-    let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
-        return;
-    };
+    let render_app = app.get_sub_app_mut(RenderApp)?;
     render_app
         .init_resource::<Frame>()
         .init_resource::<RenderOcean>()
-        .add_systems(ExtractSchedule, extract)
         .add_systems(
             Core3d,
             (
@@ -105,9 +115,79 @@ pub(super) fn install(app: &mut App) {
                     .before(main_transparent_pass_3d),
             ),
         );
-    app.init_resource::<OceanSources>()
-        .add_systems(Startup, request.after(WorldReady))
-        .add_systems(PostUpdate, stream.after(CameraMotion));
+    Some(render_app)
+}
+
+/// Installs the shared Colibri ocean passes with the independent planet as their only surface source.
+pub struct OceanPlanetPlugin(
+    /// Immutable provider for this application instance.
+    pub Planet,
+);
+
+/// Identifies the ocean view and supplies its unrounded planet-fixed eye in meters.
+/// Its Bevy camera orientation must use the same planet-fixed axes.
+#[derive(Component)]
+pub struct OceanPlanetCamera(
+    /// Planet-centered Cartesian eye position in meters.
+    pub DVec3,
+);
+
+#[derive(Resource)]
+struct OceanPlanetSource {
+    radius: f64,
+    atlas: Arc<Atlas>,
+}
+
+impl Plugin for OceanPlanetPlugin {
+    fn build(&self, app: &mut App) {
+        let Some(render_app) = install_render(app) else {
+            return;
+        };
+        render_app.add_systems(ExtractSchedule, extract_ocean_planet);
+
+        // The spherical provider is constant. The existing atlas contract
+        // supports a single texel per face, including when a sample crosses faces.
+        let point = PlanetPoint::from_cartesian(igor_renderer::glam::DVec3::X).unwrap();
+        let sample = self.0.sample(point);
+        debug_assert!(sample.coast_distance_m.is_none());
+        let texel = [
+            (sample.bed_elevation_m - sample.water_elevation_m) as f32,
+            f32::from(u8::from(sample.marine)),
+        ];
+        app.insert_resource(OceanPlanetSource {
+            radius: self.0.sea_level_radius_m() + sample.water_elevation_m,
+            atlas: Arc::new(Atlas {
+                size: [3, 2],
+                texels: vec![texel; 6],
+            }),
+        });
+    }
+}
+
+fn extract_ocean_planet(
+    mut frame: ResMut<Frame>,
+    source: Extract<Res<OceanPlanetSource>>,
+    cameras: Extract<Query<(&OceanPlanetCamera, RenderEntity)>>,
+    time: Extract<Res<Time>>,
+    lights: Extract<Query<(&DirectionalLight, &GlobalTransform)>>,
+) {
+    frame.camera = None;
+    let Ok((camera, render_entity)) = cameras.single() else {
+        return;
+    };
+    *frame = Frame {
+        camera: Some(render_entity),
+        eye: camera.0,
+        radius: source.radius,
+        legacy: false,
+        time: time.elapsed_secs_f64(),
+        wind: DVec3::X,
+        wave_up: DVec3::Y,
+        sun: sun_direction(&lights),
+        strength: 1.0,
+        atlas: Some(Arc::clone(&source.atlas)),
+        shelf: None,
+    };
 }
 
 fn request(
@@ -352,17 +432,23 @@ fn extract(
     };
     frame.camera = Some(render_entity);
     frame.eye = grid.grid_position_double(cell, transform);
+    frame.radius = SEA_RADIUS;
+    frame.legacy = true;
     (frame.wind, frame.wave_up) = sources.wind.unwrap_or((DVec3::X, DVec3::Y));
     frame.time = time.elapsed_secs_f64();
     frame.strength = sources.strength.unwrap_or(1.0);
-    frame.sun = lights
+    frame.sun = sun_direction(&lights);
+    frame.atlas.clone_from(&sources.atlas);
+    frame.shelf.clone_from(&sources.shelf);
+}
+
+fn sun_direction(lights: &Query<(&DirectionalLight, &GlobalTransform)>) -> Vec3 {
+    lights
         .iter()
         .max_by(|(a, _), (b, _)| a.illuminance.total_cmp(&b.illuminance))
         .map_or(Vec3::new(-0.5, 0.8, 0.3).normalize(), |(_, transform)| {
             transform.back().as_vec3()
-        });
-    frame.atlas.clone_from(&sources.atlas);
-    frame.shelf.clone_from(&sources.shelf);
+        })
 }
 
 // The existing local solver covers a 32 m square and may retain its
@@ -466,7 +552,7 @@ fn draw<const DISTANT: bool>(
     if frame.camera != Some(view.entity()) {
         return;
     }
-    let altitude = frame.eye.length() - SEA_RADIUS;
+    let altitude = frame.eye.length() - frame.radius;
     let distance = distance_rendering_enabled();
     if DISTANT != (distance && altitude >= DISTANT_ONLY_ALTITUDE) {
         return;
@@ -474,7 +560,9 @@ fn draw<const DISTANT: bool>(
     // The early analytic surface participates in the same depth and aerial
     // perspective as opaque terrain. The local path still reads opaque depth
     // and color for shoreline coverage and refraction.
-    if !distance && altitude >= 12_000.0
+    if frame.legacy
+        && !distance
+        && altitude >= 12_000.0
         && std::env::var("IGOR_TERRAIN_POINTS").as_deref() != Ok("1")
     {
         return;
@@ -563,7 +651,7 @@ fn draw<const DISTANT: bool>(
     let rotation = view.world_from_view.rotation();
     let view = OceanView {
         eye: frame.eye.to_array(),
-        radius: SEA_RADIUS,
+        radius: frame.radius,
         forward: (rotation * Vec3::NEG_Z).to_array(),
         right: (rotation * Vec3::X).to_array(),
         up: (rotation * Vec3::Y).to_array(),
@@ -593,9 +681,7 @@ fn draw<const DISTANT: bool>(
     let encoder = ctx.command_encoder();
     let timer = diagnostics.time_span(encoder, "igor_ocean_prepare");
     renderer.set_cloud_light(crate::cloud_light::light(&cloud_field, &images));
-    // Each Colibri ocean stage gets its own GPU span inside
-    // `igor_ocean_prepare` (occlusion, samples, surf, breaker, surface).
-    let prepared = renderer.prepare_profiled(
+    let prepared = renderer.prepare_with_atmosphere(
         gpu,
         &queue,
         encoder,
@@ -604,11 +690,6 @@ fn draw<const DISTANT: bool>(
         color.main_texture_view(),
         &depth.attachment.texture.default_view,
         atmosphere,
-        |encoder, name, commands| {
-            let timer = diagnostics.time_span(encoder, name);
-            commands(encoder);
-            timer.end(encoder);
-        },
     );
     timer.end(encoder);
     if let Err(error) = prepared {

@@ -7614,6 +7614,7 @@ name = "world-client"
 version = "0.1.0"
 dependencies = [
  "bevy",
+ "igor_renderer",
  "prost",
  "prost-build",
  "reqwest",
