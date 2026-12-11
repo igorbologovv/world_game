@@ -713,10 +713,11 @@ fn visit_background(
         let offset = (DVec2::new(f64::from(x) + rng.unit64(), f64::from(y) + rng.unit64()))
             / f64::from(SAMPLE_GRID);
         let direction = key.direction(offset);
-        let Some(elevation) = heights.sample(direction) else {
+        let Some(surface) = heights.sample_surface(direction) else {
             continue;
         };
-        if !(1.35..3200.0).contains(&elevation)
+        let elevation = surface.elevation;
+        if choice >= surface.geology.rooting() || !(1.35..3200.0).contains(&elevation)
             || heights.open_water_at(direction, elevation).is_some()
         {
             continue;

@@ -239,7 +239,12 @@ fn tree_site(
     direction: DVec3,
     rng: &mut Random,
 ) -> Option<(f64, Species)> {
-    let ground = heights.sample(direction)?;
+    let surface = heights.sample_surface(direction)?;
+    let ground = surface.elevation;
+    let rooting = surface.geology.rooting();
+    if rooting < 1.0 && rng.unit() >= rooting * rooting {
+        return None;
+    }
     if !(3.5..=2600.0).contains(&ground) || heights.open_water_at(direction, ground).is_some() {
         return None;
     }

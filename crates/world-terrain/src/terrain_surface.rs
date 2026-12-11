@@ -1,14 +1,18 @@
 //! Indexed heightfield meshes with bounded quadtree refinement on the CPU.
-use std::{collections::{HashMap, HashSet},sync::Arc};
-use igor_renderer::terrain::{GroundVertex,Patch};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
+use igor_renderer::terrain::{GroundVertex, Patch};
 
 use bevy::{
     asset::RenderAssetUsages,
     camera::primitives::{Aabb, MeshAabb},
     light::NotShadowCaster,
     math::{DVec2, DVec3},
-    mesh::{Indices, PrimitiveTopology},
+    mesh::{Indices, MeshVertexAttribute, PrimitiveTopology},
     prelude::*,
+    render::render_resource::VertexFormat,
     tasks::{block_on, poll_once, AsyncComputeTaskPool, Task},
 };
 use world_core::{
@@ -20,7 +24,11 @@ use world_core::{
 
 use crate::{surface_water, TerrainMaterial};
 
+mod seams;
+
 const GRID: usize = 20;
+pub(super) const GEOLOGY_ATTRIBUTE: MeshVertexAttribute =
+    MeshVertexAttribute::new("TerrainGeology", 0xD11F_75E8, VertexFormat::Float32x3);
 const BASE_LEVEL: u8 = 1;
 // At the finest level, even the most stretched cube-face edges stay near
 // one meter per vertex. The global chunk and job budgets still apply.
@@ -69,10 +77,11 @@ struct LodViews {
 }
 
 impl LodViews {
-    fn error(self, tile: Tile, anchor: DVec3) -> f64 {
-        self.reserve.iter().flatten().fold(tile.error(self.main, anchor), |error, &view| {
-            error.max(tile.error(view, anchor))
-        })
+    fn error(self, tile: Tile, shape: TileShape) -> f64 {
+        self.reserve
+            .iter()
+            .flatten()
+            .fold(tile.error(self.main, shape), |error, &view| error.max(tile.error(view, shape)))
     }
 }
 
@@ -124,13 +133,23 @@ impl Tile {
 
     fn anchor(self, heights: &SurfaceHeights) -> DVec3 {
         let up = self.direction(DVec2::splat(0.5));
-        up * (RADIUS + heights.sample(up).unwrap_or(0.0))
+        let surface = heights.sample_render_surface(up, self.spacing()).unwrap_or_default();
+        up * (RADIUS + surface.elevation)
     }
 
-    fn error(self, view: LodView, anchor: DVec3) -> f64 {
+    fn spacing(self) -> f64 {
+        // The warped cube's widest vertex spacing, shared by every face.
+        RADIUS * self.unit() * 1.65 / GRID as f64
+    }
+
+    fn error(self, view: LodView, shape: TileShape) -> f64 {
+        let anchor = shape.anchor;
         let width = RADIUS * 1.65 * self.unit();
         let footprint = width * 0.42;
-        let visual = width / (view.eye.distance(anchor) - footprint).max(1.0);
+        let distance = (view.eye.distance(anchor) - footprint).max(1.0);
+        // Keep the distance heuristic for unobserved relief. Give measured
+        // bends priority without letting one cliff exhaust the tile budget.
+        let visual = width.max((160.0 * shape.deviation).min(2.4 * width)) / distance;
         if self.level < 12 || view.altitude >= DETAIL_ALTITUDE {
             return visual;
         }
@@ -143,9 +162,17 @@ impl Tile {
     }
 }
 
+#[derive(Clone, Copy)]
+struct TileShape {
+    anchor: DVec3,
+    deviation: f64,
+}
+
 struct Chunk {
     entity: Entity,
-    anchor: DVec3,
+    shape: TileShape,
+    border: seams::Border,
+    revision: u64,
     // A strong mesh handle must be explicitly released from Assets<Mesh>
     // when a tile is retired; despawning its entity alone is not enough.
     mesh: Handle<Mesh>,
@@ -188,7 +215,8 @@ impl Edit {
 
 struct PreparedTile {
     tile: Tile,
-    anchor: DVec3,
+    shape: TileShape,
+    border: seams::Border,
     bounds: Aabb,
     mesh: Mesh,
     points: Option<Arc<[GroundVertex]>>,
@@ -199,10 +227,16 @@ impl PreparedTile {
         let anchor = tile.anchor(heights);
         let mesh = build_mesh(tile, anchor, heights, water_materials);
         let bounds = mesh.get_aabb().expect("terrain chunks contain a full grid");
-        let points=if crate::point_surface::enabled(){point_grid(&mesh,anchor)}else{None};
+        let border = seams::Border::new(&mesh, anchor);
+        let shape = TileShape {
+            anchor,
+            deviation: mesh_deviation(&mesh).max(band_deviation(tile, &mesh, heights)),
+        };
+        let points = crate::point_surface::enabled().then(|| point_grid(&mesh, anchor));
         Self {
             tile,
-            anchor,
+            shape,
+            border,
             bounds,
             mesh,
             points,
@@ -220,9 +254,10 @@ pub(super) struct TerrainSurface {
     pub(super) material: Handle<TerrainMaterial>,
     water_materials: bool,
     leaves: HashMap<Tile, Chunk>,
-    // Active internal nodes retain the exact sampled center without keeping
-    // their mesh or resampling procedural elevation on every merge scan.
-    parents: HashMap<Tile, DVec3>,
+    // Retain the bounds proxy and deviation for merge scans after a
+    // parent's mesh has been retired.
+    parents: HashMap<Tile, TileShape>,
+    revision: u64,
     pending: Vec<TerrainJob>,
     construction_revision: u64,
     refresh: Vec<Tile>,
@@ -235,6 +270,7 @@ impl TerrainSurface {
             water_materials,
             leaves: HashMap::new(),
             parents: HashMap::new(),
+            revision: 0,
             pending: Vec::new(),
             construction_revision: 0,
             refresh: Vec::new(),
@@ -243,18 +279,23 @@ impl TerrainSurface {
 
     // The identical selection controls both mesh visibility and point submission.
     // No mesh is drawn under any selected point tile.
-    fn point_tile(tile:Tile,anchor:DVec3,eye:DVec3,range:f64)->bool{
-        // Coarse tiles are valid point sources as well. The bounding radius
-        // includes tiles straddling the cutoff; no gaps caused by a LOD index.
-        eye.distance(anchor)<=range+RADIUS*tile.unit()*1.65*0.75
+    fn point_tile(tile: Tile, anchor: DVec3, eye: DVec3, range: f64) -> bool {
+        // Include tiles straddling the cutoff at any LOD.
+        eye.distance(anchor) <= range + RADIUS * tile.unit() * 1.65 * 0.75
     }
-    pub(super) fn point_patches(&self,eye:DVec3,range:f64)->Vec<Patch>{
-        let mut out:Vec<_>=self.leaves.iter().filter_map(|(tile,chunk)|{
-            let vertices=chunk.points.as_ref()?;
-            Self::point_tile(*tile,chunk.anchor,eye,range).then(||(*tile,Patch{anchor:chunk.anchor.to_array(),grid:GRID,vertices:Arc::clone(vertices)}))
+
+    pub(super) fn point_patches(&self, eye: DVec3, range: f64) -> Vec<Patch> {
+        let mut patches: Vec<_> = self.leaves.iter().filter_map(|(&tile, chunk)| {
+            let vertices = chunk.points.as_ref()?;
+            let anchor = chunk.shape.anchor;
+            Self::point_tile(tile, anchor, eye, range).then(|| (tile, Patch {
+                anchor: anchor.to_array(),
+                grid: GRID,
+                vertices: Arc::clone(vertices),
+            }))
         }).collect();
-        out.sort_unstable_by_key(|(tile,_)|*tile);
-        out.into_iter().map(|(_,patch)|patch).collect()
+        patches.sort_unstable_by_key(|(tile, _)| *tile);
+        patches.into_iter().map(|(_, patch)| patch).collect()
     }
 
     fn request(&mut self, edit: Edit, heights: &SurfaceHeights) {
@@ -289,10 +330,10 @@ impl TerrainSurface {
         match edit {
             Edit::Roots => self.leaves.is_empty(),
             Edit::Split(tile) => self.leaves.get(&tile).is_some_and(|chunk| {
-                tile.level < BASE_LEVEL || view.error(tile, chunk.anchor) > SPLIT_ERROR
+                tile.level < BASE_LEVEL || view.error(tile, chunk.shape) > SPLIT_ERROR
             }),
-            Edit::Merge(tile) => self.parents.get(&tile).is_some_and(|&anchor| {
-                view.error(tile, anchor) < MERGE_ERROR
+            Edit::Merge(tile) => self.parents.get(&tile).is_some_and(|&shape| {
+                view.error(tile, shape) < MERGE_ERROR
                     && tile
                         .children()
                         .iter()
@@ -316,7 +357,7 @@ impl TerrainSurface {
                         .iter()
                         .any(|edit| {
                             let center = edit.center.normalize() * RADIUS;
-                            let leaf = chunk.anchor.normalize() * RADIUS;
+                            let leaf = chunk.shape.anchor.normalize() * RADIUS;
                             center.distance(leaf)
                                 < width + edit.half_width.max(edit.half_height) + edit.blend
                         })
@@ -348,8 +389,8 @@ impl TerrainSurface {
         let mut merges: Vec<_> =
             self.parents
                 .iter()
-                .filter_map(|(&tile, &anchor)| {
-                    let error = view.error(tile, anchor);
+                .filter_map(|(&tile, &shape)| {
+                    let error = view.error(tile, shape);
                     (tile.level >= BASE_LEVEL
                         && error < MERGE_ERROR
                         && tile.children().iter().all(|child| {
@@ -386,7 +427,7 @@ impl TerrainSurface {
                 if reserved.contains(&tile) || tile.level >= MAX_LEVEL {
                     return None;
                 }
-                let error = view.error(tile, chunk.anchor);
+                let error = view.error(tile, chunk.shape);
                 (tile.level < BASE_LEVEL || error > SPLIT_ERROR).then_some((error, tile))
             })
             .collect();
@@ -445,7 +486,8 @@ pub(super) fn stream(
         for prepared in tiles {
             let PreparedTile {
                 tile,
-                anchor,
+                shape,
+                border,
                 bounds,
                 mesh,
                 points,
@@ -453,8 +495,18 @@ pub(super) fn stream(
             if matches!(edit, Edit::Refresh(_)) {
                 terrain.retire(tile, &mut commands, &mut meshes);
             }
+            let anchor = shape.anchor;
             let (cell, translation) = frame.translation_to_grid(anchor);
+            terrain.revision += 1;
+            let revision = terrain.revision;
             let mesh = meshes.add(mesh);
+            let visibility = if points.is_some()
+                && TerrainSurface::point_tile(tile, anchor, eye, f64::from(crate::point_surface::range()))
+            {
+                Visibility::Hidden
+            } else {
+                Visibility::Inherited
+            };
             let entity = root
                 .spawn(
                     &mut commands,
@@ -465,7 +517,7 @@ pub(super) fn stream(
                         Transform::from_translation(translation),
                         bounds,
                         NotShadowCaster,
-                        if crate::point_surface::enabled() && points.is_some() && TerrainSurface::point_tile(tile,anchor,eye,crate::point_surface::range() as f64) {Visibility::Hidden}else{Visibility::Inherited},
+                        visibility,
                     ),
                 )
                 .id();
@@ -473,7 +525,9 @@ pub(super) fn stream(
                 tile,
                 Chunk {
                     entity,
-                    anchor,
+                    shape,
+                    border,
+                    revision,
                     mesh,
                     points,
                 },
@@ -483,7 +537,7 @@ pub(super) fn stream(
             Edit::Roots => {}
             Edit::Split(parent) => {
                 let parent_chunk = terrain.retire(parent, &mut commands, &mut meshes);
-                terrain.parents.insert(parent, parent_chunk.anchor);
+                terrain.parents.insert(parent, parent_chunk.shape);
             }
             Edit::Merge(parent) => {
                 for child in parent.children() {
@@ -494,11 +548,16 @@ pub(super) fn stream(
             Edit::Refresh(_) => {}
         }
     }
-    if crate::point_surface::enabled(){
-        let range=crate::point_surface::range() as f64;
-        for (tile,chunk) in &terrain.leaves{
-            let hide=chunk.points.is_some()&&TerrainSurface::point_tile(*tile,chunk.anchor,eye,range);
-            commands.entity(chunk.entity).insert(if hide{Visibility::Hidden}else{Visibility::Inherited});
+    if uploads < UPLOADS_PER_FRAME {
+        seams::stitch(&mut terrain, &mut meshes, &mut commands);
+    }
+    if crate::point_surface::enabled() {
+        let range = f64::from(crate::point_surface::range());
+        for (&tile, chunk) in &terrain.leaves {
+            let hide = chunk.points.is_some()
+                && TerrainSurface::point_tile(tile, chunk.shape.anchor, eye, range);
+            let visibility = if hide { Visibility::Hidden } else { Visibility::Inherited };
+            commands.entity(chunk.entity).insert(visibility);
         }
     }
     terrain.plan(view, &heights);
@@ -520,6 +579,7 @@ fn build_mesh(tile: Tile, anchor: DVec3, heights: &SurfaceHeights, water_materia
     let mut positions = Vec::with_capacity(stride * stride + 4 * GRID);
     let mut normals = Vec::with_capacity(positions.capacity());
     let mut locations = Vec::with_capacity(positions.capacity());
+    let mut geology = Vec::with_capacity(positions.capacity());
     let mut material_xy = Vec::new();
     let mut material_z_water = Vec::new();
     let material_origin = material_origin(anchor);
@@ -537,11 +597,20 @@ fn build_mesh(tile: Tile, anchor: DVec3, heights: &SurfaceHeights, water_materia
     }
     let mut indices = Vec::with_capacity((GRID * GRID + 4 * GRID) * 6);
     let spacing = RADIUS * tile.unit() / GRID as f64;
+    // The sample footprint is shared by every tile at this level, including
+    // cube face edges. The constant covers the warped cube's widest spacing.
+    let footprint = tile.spacing();
     let normal_step = spacing.max(0.8);
     for y in 0..=GRID {
         for x in 0..=GRID {
             let up = tile.direction(DVec2::new(x as f64, y as f64) / GRID as f64);
-            let height = heights.sample(up).unwrap_or(0.0);
+            let surface = heights.sample_render_surface(up, footprint).unwrap_or_default();
+            let height = surface.elevation;
+            geology.push([
+                surface.geology.rock_exposure,
+                surface.geology.talus,
+                surface.geology.bedding,
+            ]);
             let position = up * (RADIUS + height);
             positions.push((position - anchor).as_vec3().to_array());
             let planet = position.as_vec3();
@@ -569,7 +638,8 @@ fn build_mesh(tile: Tile, anchor: DVec3, heights: &SurfaceHeights, water_materia
             } else {
                 // Edge normals remain identical between same-level tiles.
                 let up = tile.direction(DVec2::new(x as f64, y as f64) / GRID as f64);
-                ground_normal(up, f64::from(locations[index][3]), normal_step, heights).as_vec3()
+                ground_normal(up, f64::from(locations[index][3]), normal_step, footprint, heights)
+                    .as_vec3()
             };
             normals.push(normal.to_array());
         }
@@ -585,22 +655,19 @@ fn build_mesh(tile: Tile, anchor: DVec3, heights: &SurfaceHeights, water_materia
     }
     // Each perimeter has an inward skirt to cover mismatched edge samples
     // while adjacent chunks are loading at different levels of detail.
-    let edge: Vec<_> = (0..GRID)
-        .chain((0..GRID).map(|y| y * stride + GRID))
-        .chain((0..GRID).map(|x| GRID * stride + GRID - x))
-        .chain((0..GRID).map(|y| (GRID - y) * stride))
-        .collect();
+    let edge = seams::indices();
     let skirt_start = positions.len() as u16;
-    let depth = spacing.max(1.25);
-    for (i, &a) in edge.iter().enumerate() {
-        let next = (i + 1) % edge.len();
-        let b = edge[next] as u16;
+    let depth = skirt_depth(tile);
+    for (i, a) in edge.clone().enumerate() {
+        let next = (i + 1) % seams::LEN;
+        let b = seams::grid_index(next) as u16;
         let low_a = skirt_start + i as u16;
         let low_b = skirt_start + next as u16;
         let position = Vec3::from_array(positions[a]).as_dvec3() + anchor;
         let lowered = position - position.normalize() * depth;
         positions.push((lowered - anchor).as_vec3().to_array());
         normals.push(normals[a]);
+        geology.push(geology[a]);
         // The spherical depth variant needs the same planet position in
         // the vertex payload as the mesh. Keep the skirt below its edge.
         let planet = lowered.as_vec3();
@@ -615,10 +682,11 @@ fn build_mesh(tile: Tile, anchor: DVec3, heights: &SurfaceHeights, water_materia
 
     let mut mesh = Mesh::new(
         PrimitiveTopology::TriangleList,
-        RenderAssetUsages::RENDER_WORLD,
+        RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
     );
     mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
     mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+    mesh.insert_attribute(GEOLOGY_ATTRIBUTE, geology);
     // Preserve a planet-local position across floating-origin shifts.
     mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, locations);
     if water_materials {
@@ -629,26 +697,103 @@ fn build_mesh(tile: Tile, anchor: DVec3, heights: &SurfaceHeights, water_materia
     mesh
 }
 
-// Preserve the original heightfield, normals, texture phase and water field.
-// Do not generate any points from the triangle skirts.
-fn point_grid(mesh:&Mesh,anchor:DVec3)->Option<Arc<[GroundVertex]>>{
-    use bevy::mesh::VertexAttributeValues as V;
-    let V::Float32x3(positions)=mesh.attribute(Mesh::ATTRIBUTE_POSITION)? else{return None;};
-    let V::Float32x3(normals)=mesh.attribute(Mesh::ATTRIBUTE_NORMAL)? else{return None;};
-    let V::Float32x4(locations)=mesh.attribute(Mesh::ATTRIBUTE_COLOR)? else{return None;};
-    let material=match (mesh.attribute(Mesh::ATTRIBUTE_UV_0),mesh.attribute(Mesh::ATTRIBUTE_UV_1)){
-        (Some(V::Float32x2(xy)),Some(V::Float32x2(zw)))=>Some((xy,zw)),_=>None,
-    };
-    let origin=material_origin(anchor);
-    let vertices:Vec<_>=(0..(GRID+1)*(GRID+1)).map(|i|{
-        let p=positions[i];let normal=normals[i];
-        let (local,water)=if let Some((xy,zw))=material{([xy[i][0],xy[i][1],zw[i][0],0.0],zw[i][1])}
-        else{let v=(anchor-origin+Vec3::from_array(p).as_dvec3()).as_vec3();([v.x,v.y,v.z,0.0],0.0)};
-        GroundVertex{position_height:[p[0],p[1],p[2],locations[i][3]],normal_water:[normal[0],normal[1],normal[2],water],local}
-    }).collect();
-    Some(vertices.into())
+fn skirt_depth(tile: Tile) -> f64 {
+    (RADIUS * tile.unit() / GRID as f64).max(1.25)
 }
-fn ground_normal(up: DVec3, height: f64, distance: f64, heights: &SurfaceHeights) -> DVec3 {
+
+fn mesh_deviation(mesh: &Mesh) -> f64 {
+    let bevy::mesh::VertexAttributeValues::Float32x4(locations) =
+        mesh.attribute(Mesh::ATTRIBUTE_COLOR).expect("terrain positions")
+    else {
+        unreachable!("terrain positions are Float32x4");
+    };
+    let stride = GRID + 1;
+    let height = |x: usize, y: usize| f64::from(locations[x + y * stride][3]);
+    let mut deviation: f64 = 0.0;
+    for y in 0..=GRID {
+        for x in 0..=GRID {
+            // Compare odd vertices with the triangles formed by the even grid.
+            let (a, b) = match (x % 2, y % 2) {
+                (1, 0) => (height(x - 1, y), height(x + 1, y)),
+                (0, 1) => (height(x, y - 1), height(x, y + 1)),
+                (1, 1) => (height(x - 1, y + 1), height(x + 1, y - 1)),
+                _ => continue,
+            };
+            deviation = deviation.max((height(x, y) - 0.5 * (a + b)).abs());
+        }
+    }
+    deviation
+}
+
+fn band_deviation(tile: Tile, mesh: &Mesh, heights: &SurfaceHeights) -> f64 {
+    let spacing = tile.spacing();
+    if !(1.0..9_720.0).contains(&spacing) {
+        return 0.0;
+    }
+    let Some(bevy::mesh::VertexAttributeValues::Float32x4(locations)) =
+        mesh.attribute(Mesh::ATTRIBUTE_COLOR)
+    else {
+        unreachable!("terrain positions are Float32x4");
+    };
+    let mut error: f64 = 0.0;
+    for y in [4, 10, 16] {
+        for x in [4, 10, 16] {
+            let up = tile.direction(DVec2::new(x as f64, y as f64) / GRID as f64);
+            let coarse = f64::from(locations[x + y * (GRID + 1)][3]);
+            if let Some(fine) = heights.sample_render_surface(up, spacing * 0.5) {
+                error = error.max((fine.elevation - coarse).abs());
+            }
+        }
+    }
+    error
+}
+
+fn point_grid(mesh: &Mesh, anchor: DVec3) -> Arc<[GroundVertex]> {
+    ground_vertices(mesh, anchor, 0..(GRID + 1).pow(2)).into()
+}
+
+fn ground_vertices(
+    mesh: &Mesh,
+    anchor: DVec3,
+    indices: impl IntoIterator<Item = usize>,
+) -> Vec<GroundVertex> {
+    use bevy::mesh::VertexAttributeValues as V;
+    let Some(V::Float32x3(positions)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) else {
+        unreachable!("terrain mesh positions");
+    };
+    let Some(V::Float32x3(normals)) = mesh.attribute(Mesh::ATTRIBUTE_NORMAL) else {
+        unreachable!("terrain mesh normals");
+    };
+    let Some(V::Float32x4(locations)) = mesh.attribute(Mesh::ATTRIBUTE_COLOR) else {
+        unreachable!("terrain mesh locations");
+    };
+    let Some(V::Float32x3(geology)) = mesh.attribute(GEOLOGY_ATTRIBUTE) else {
+        unreachable!("terrain mesh geology");
+    };
+    let material = match (mesh.attribute(Mesh::ATTRIBUTE_UV_0), mesh.attribute(Mesh::ATTRIBUTE_UV_1)) {
+        (Some(V::Float32x2(xy)), Some(V::Float32x2(zw))) => Some((xy, zw)),
+        _ => None,
+    };
+    let offset = anchor - material_origin(anchor);
+    indices.into_iter().map(|i| {
+        let p = positions[i];
+        let normal = normals[i];
+        let (local, water) = if let Some((xy, zw)) = material {
+            ([xy[i][0], xy[i][1], zw[i][0], 0.0], zw[i][1])
+        } else {
+            let v = (offset + Vec3::from_array(p).as_dvec3()).as_vec3();
+            ([v.x, v.y, v.z, 0.0], 0.0)
+        };
+        GroundVertex {
+            position_height: [p[0], p[1], p[2], locations[i][3]],
+            normal_water: [normal[0], normal[1], normal[2], water],
+            local,
+            geology: [geology[i][0], geology[i][1], geology[i][2], 0.0],
+        }
+    }).collect()
+}
+
+fn ground_normal(up: DVec3, height: f64, distance: f64, footprint: f64, heights: &SurfaceHeights) -> DVec3 {
     let reference = if up.y.abs() < 0.93 {
         DVec3::Y
     } else {
@@ -659,7 +804,7 @@ fn ground_normal(up: DVec3, height: f64, distance: f64, heights: &SurfaceHeights
     let step = distance / RADIUS;
     let sample = |tangent: DVec3| {
         let displaced = (up + tangent * step).normalize();
-        heights.sample(displaced).unwrap_or(height)
+        heights.sample_render_surface(displaced, footprint).map_or(height, |sample| sample.elevation)
     };
     let slope_x = (sample(east) - sample(-east)) / (2.0 * distance);
     let slope_y = (sample(north) - sample(-north)) / (2.0 * distance);
@@ -712,8 +857,8 @@ mod tests {
                 surface: center * RADIUS,
                 altitude,
             };
-            assert!(root.error(view(3.0 * RADIUS), center * RADIUS) < SPLIT_ERROR);
-            assert!(root.error(view(2.2), center * RADIUS) > SPLIT_ERROR);
+            assert!(root.error(view(3.0 * RADIUS), TileShape { anchor: center * RADIUS, deviation: 0.0 }) < SPLIT_ERROR);
+            assert!(root.error(view(2.2), TileShape { anchor: center * RADIUS, deviation: 0.0 }) > SPLIT_ERROR);
         }
     }
 
@@ -730,13 +875,13 @@ mod tests {
             surface: up * RADIUS,
             altitude: 2.2,
         };
-        assert!(tile.error(view, anchor) > SPLIT_ERROR);
+        assert!(tile.error(view, TileShape { anchor, deviation: 0.0 }) > SPLIT_ERROR);
         let orbit = LodView {
             eye: up * (RADIUS + 10_000.0),
             altitude: 9_600.0,
             ..view
         };
-        assert!(tile.error(orbit, anchor) < MERGE_ERROR);
+        assert!(tile.error(orbit, TileShape { anchor, deviation: 0.0 }) < MERGE_ERROR);
         let finest = tile.children()[0];
         let a = finest.direction(DVec2::ZERO);
         let b = finest.direction(DVec2::X / GRID as f64);
@@ -791,8 +936,8 @@ mod tests {
                 let b_index = row * 2 * (GRID + 1) + column * 2;
                 let (a_local, a_water) = attributes(&a, a_index);
                 let (b_local, b_water) = attributes(&b, b_index);
-                let absolute_a = material_origin(a.anchor) + a_local;
-                let absolute_b = material_origin(b.anchor) + b_local;
+                let absolute_a = material_origin(a.shape.anchor) + a_local;
+                let absolute_b = material_origin(b.shape.anchor) + b_local;
                 assert!(absolute_a.distance(absolute_b) < 0.0001);
                 for period in [2.0, 4.0, 8.0, 16.0] {
                     let delta = (a_local - b_local) / period;
@@ -826,13 +971,13 @@ mod tests {
             panic!("expected three-dimensional terrain vertices");
         };
         let mut relief: f64 = 0.0;
-        let first = (mesh.anchor + Vec3::from_array(positions[0]).as_dvec3()).length();
+        let first = (mesh.shape.anchor + Vec3::from_array(positions[0]).as_dvec3()).length();
         for y in 0..=GRID {
             for x in 0..=GRID {
                 let local = DVec2::new(x as f64, y as f64) / GRID as f64;
                 let up = tile.direction(local);
                 let actual =
-                    mesh.anchor + Vec3::from_array(positions[y * (GRID + 1) + x]).as_dvec3();
+                    mesh.shape.anchor + Vec3::from_array(positions[y * (GRID + 1) + x]).as_dvec3();
                 let ground = heights.sample(up).unwrap();
                 assert!(actual.distance(up * (RADIUS + ground)) < 1e-5);
                 relief = relief.max((actual.length() - first).abs());

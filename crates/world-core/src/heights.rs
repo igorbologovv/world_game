@@ -17,7 +17,7 @@ use crate::{
         decode_height, HEIGHT_MAP_SIZE, HEIGHT_SOURCE_PATH, LAKE_MASK_PATH, OCEAN_ATLAS_PATH,
         RADIUS, RIVER_ATLAS_PATH, WATER_SURFACE_ELEVATION,
     },
-    terrain_detail::{self, Basin, BASIN_CELL},
+    terrain_detail::{self, Basin, Geology, BASIN_CELL},
 };
 
 type HeightFace = image::ImageBuffer<image::Luma<u16>, Vec<u16>>;
@@ -56,13 +56,13 @@ struct TerrainInput {
     lake: f64,
 }
 
-impl TerrainInput {
-    fn elevation(self, direction: DVec3) -> f64 {
-        if self.base <= 1.5 {
-            return self.base;
-        }
-        (self.base + terrain_detail::detail(direction, self.base, self.river, self.lake)).max(1.5)
-    }
+/// Elevation and geology evaluated together from the same surface.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TerrainSample {
+    /// Elevation in meters above the reference sphere.
+    pub elevation: f64,
+    /// Bedrock and sediment at this point on the surface.
+    pub geology: Geology,
 }
 
 impl SurfaceHeights {
@@ -119,14 +119,48 @@ impl SurfaceHeights {
 
     /// Sample elevation in meters above the reference sphere along a radial direction.
     pub fn sample(&self, direction: DVec3) -> Option<f64> {
+        self.sample_surface(direction).map(|surface| surface.elevation)
+    }
+
+    /// Sample full-resolution elevation and surface geology for gameplay and placement.
+    pub fn sample_surface(&self, direction: DVec3) -> Option<TerrainSample> {
+        self.sample_render_surface(direction, 0.0)
+    }
+
+    /// Sample the same surface for a mesh with the given vertex spacing in meters.
+    /// Geological bands below the grid's resolution are widened and faded.
+    /// Use [Self::sample_surface] for physical queries independent of render LOD.
+    pub fn sample_render_surface(&self, direction: DVec3, spacing: f64) -> Option<TerrainSample> {
         let (face, uv) = face_uv(direction)?;
         let faces = self.faces.as_ref()?;
         if faces[0].width() != HEIGHT_MAP_SIZE {
-            return Some(self.apply_construction(direction, sample_height(&faces[face], uv)));
+            return Some(TerrainSample {
+                elevation: self.apply_construction(direction, sample_height(&faces[face], uv)),
+                geology: Geology::default(),
+            });
         }
         let up = direction.normalize();
+        let spacing = spacing.max(0.0);
         let input = self.terrain_input(direction, face, uv, faces);
-        let mut height = input.elevation(up);
+        let ocean = if (6.0..155.0).contains(&input.base) && spacing < 900.0 {
+            self.coastal_geology_weight(up, face, uv)
+        } else {
+            0.0
+        };
+        let (detail, geology) = terrain_detail::surface(
+            up,
+            input.base,
+            input.river,
+            input.lake,
+            ocean,
+            spacing,
+        );
+        let ground = if input.base > 1.5 {
+            (input.base + detail).max(1.5)
+        } else {
+            input.base
+        };
+        let mut height = ground;
         let lake = self.lake_level(up, face, uv);
         if let Some(stage) = lake {
             height = terrain_detail::sediment_shelf(up, input.base, height, stage, false);
@@ -135,15 +169,21 @@ impl SurfaceHeights {
             && self.ocean_near(face, uv)
         {
             height = terrain_detail::sediment_shelf(
-                up,
-                input.base,
-                height,
-                WATER_SURFACE_ELEVATION,
-                true,
+                up, input.base, height, WATER_SURFACE_ELEVATION, true,
             );
         }
         height = self.inland.grade_ground(up, height, lake);
-        Some(self.apply_construction(up, height))
+        let elevation = self.apply_construction(up, height);
+        let geology = if geology.rock_exposure > 0.0 || geology.talus > 0.0 {
+            // Baked beds and authored grading can expose sediment over the
+            // procedural rock. Fade its coverage where they replace the bed.
+            let sediment = (height - ground).abs() + (elevation - height).abs();
+            let dry = lake.map_or(1.0, |stage| smoothstep(0.0, 4.0, elevation - stage));
+            geology.masked(dry * (1.0 - smoothstep(0.4, 4.0, sediment)))
+        } else {
+            geology
+        };
+        Some(TerrainSample { elevation, geology })
     }
 
     fn apply_construction(&self, up: DVec3, height: f64) -> f64 {
@@ -300,8 +340,27 @@ impl SurfaceHeights {
     }
 
     fn ocean_near(&self, face: usize, uv: DVec2) -> bool {
+        self.ocean_coverage(face, uv) >= 0.025
+    }
+
+    fn coastal_geology_weight(&self, up: DVec3, face: usize, uv: DVec2) -> f64 {
+        // Blend the atlas across faces before selecting headlands. Older
+        // worlds without an ocean atlas have no verified marine headlands.
+        if self.ocean.is_none() {
+            return 0.0;
+        }
+        let mut coverage = self.ocean_coverage(face, uv);
+        if uv.min(DVec2::ONE - uv).min_element() < FACE_BLEND_WIDTH {
+            for (neighbor, uv, weight) in seam_neighbors(up, face) {
+                coverage = coverage.max(self.ocean_coverage(neighbor, uv) * weight);
+            }
+        }
+        smoothstep(0.002, 0.13, coverage)
+    }
+
+    fn ocean_coverage(&self, face: usize, uv: DVec2) -> f64 {
         let Some(mask) = &self.ocean else {
-            return self.inland.lakes.is_empty();
+            return f64::from(u8::from(self.inland.lakes.is_empty()));
         };
         let side = mask.width() / 3;
         let source = height_source_uv(uv, DVec2::splat(f64::from(side)));
@@ -313,7 +372,7 @@ impl SurfaceHeights {
             f64::from(u8::from(
                 mask.get_pixel(x + x_offset, y + y_offset).0[0] >= 238,
             ))
-        }) >= 0.025
+        })
     }
 
     fn terrain_input(

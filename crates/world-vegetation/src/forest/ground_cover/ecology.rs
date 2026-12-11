@@ -206,11 +206,13 @@ fn weighted(weights: &[f32], rng: &mut Random) -> Option<usize> {
     last
 }
 
-fn land(heights: &SurfaceHeights, up: DVec3) -> Option<(f64, f32, Vec3)> {
+fn land(heights: &SurfaceHeights, up: DVec3) -> Option<(f64, f32, Vec3, f32)> {
     if heights.construction_clears(up) {
         return None;
     }
-    let elevation = heights.sample(up)?;
+    let surface = heights.sample_surface(up)?;
+    let elevation = surface.elevation;
+    let rooting = surface.geology.rooting();
     if !(WATER_SURFACE_ELEVATION + 0.28..=3300.0).contains(&elevation)
         || heights.open_water_at(up, elevation).is_some()
     {
@@ -224,11 +226,11 @@ fn land(heights: &SurfaceHeights, up: DVec3) -> Option<(f64, f32, Vec3)> {
     };
     let (e, n) = (rise(east)?, rise(north)?);
     let grade = e.hypot(n) as f32;
-    if grade > 0.98 {
+    if grade > 0.98 || rooting <= 0.05 {
         return None;
     }
     let normal = (up - (east * e + north * n) * 0.24).normalize().as_vec3();
-    Some((elevation, grade, normal))
+    Some((elevation, grade, normal, rooting))
 }
 
 fn coastal_strength(heights: &SurfaceHeights, up: DVec3, elevation: f64) -> f32 {
@@ -395,9 +397,10 @@ fn cover_color(index: usize, bloom: f32) -> Vec3 {
 }
 
 pub(super) fn expected(heights: &SurfaceHeights, up: DVec3, footprint: f64) -> Vec4 {
-    let Some(elevation) = heights.sample(up) else {
+    let Some(surface) = heights.sample_surface(up) else {
         return Vec4::ZERO;
     };
+    let elevation = surface.elevation;
     if !(1.38..3300.0).contains(&elevation)
         || heights.open_water_at(up, elevation).is_some()
         || heights.construction_clears(up)
@@ -445,7 +448,7 @@ pub(super) fn expected(heights: &SurfaceHeights, up: DVec3, footprint: f64) -> V
         * smoothstep(0.09, 0.35, habitat.temperature)
         * (1.0 - smoothstep(0.28, 0.79, grade))
         * (1.0 - smoothstep(2680.0, 3300.0, habitat.elevation));
-    let cover = grass * (0.6 + 0.4 * plant);
+    let cover = grass * (0.6 + 0.4 * plant) * surface.geology.rooting();
     Vec3::new(0.13, 0.18, 0.052)
         .lerp(mean, plant * 0.88)
         .extend(1.0)
@@ -485,14 +488,14 @@ pub(super) fn layout(key: Patch, heights: &SurfaceHeights, origin: DVec3) -> Vec
         let cell = DVec2::new((cluster % 3) as f64, (cluster / 3) as f64);
         let jitter = 0.16 + 0.68 * DVec2::new(rng.unit64(), rng.unit64());
         let center = key.direction((cell + jitter) / DVec2::new(3.0, 2.0));
-        let Some((elevation, grade, _)) = land(heights, center) else {
+        let Some((elevation, grade, _, rooting)) = land(heights, center) else {
             continue;
         };
         let habitat = habitat(heights, center, elevation, grade, coast);
         let clumping = forest_field(center * (RADIUS / 7.0), 0xbd85_2acc) as f32;
         let density = (0.47 + 0.46 * habitat.moisture + 0.19 * habitat.coast + 0.45 * clumping
             - 0.36 * grade)
-            * (0.35 + 0.65 * smoothstep(0.10, 0.36, habitat.temperature));
+            * (0.35 + 0.65 * smoothstep(0.10, 0.36, habitat.temperature)) * rooting;
         if rng.unit() > density || habitat.temperature < 0.09 {
             continue;
         }
@@ -522,9 +525,12 @@ pub(super) fn layout(key: Patch, heights: &SurfaceHeights, origin: DVec3) -> Vec
             if Patch::at(direction) != key {
                 continue;
             }
-            let Some((elevation, grade, normal)) = land(heights, direction) else {
+            let Some((elevation, grade, normal, rooting)) = land(heights, direction) else {
                 continue;
             };
+            if rooting < 1.0 && rng.unit() >= rooting {
+                continue;
+            }
             let first = if rng.unit() < 0.59 {
                 primary
             } else {
@@ -684,7 +690,7 @@ mod tests {
                 assert!(sites.len() <= MAX_SITES);
                 for site in &sites {
                     let direction = site.position.normalize();
-                    let (height, grade, _) = land(&heights, direction).unwrap();
+                    let (height, grade, _, _) = land(&heights, direction).unwrap();
                     assert_eq!(Patch::at(direction), patch);
                     assert!((site.position.length() - RADIUS - height).abs() < 1e-7);
                     let species = SPECIES[site.species];

@@ -1,6 +1,8 @@
 import super::terrain_coordinates::{macro_noise, filtered_noise, Projection, SurfaceSample, triplanar_projections, terrain_sampler};
 import super::terrain_materials::{biome_ground, biome_enabled, blend_surface};
-import bevy_pbr::render::forward_io::VertexOutput;
+import bevy_pbr::render::forward_io::{Vertex, decompress_vertex};
+import bevy_pbr::render::mesh_functions::{get_world_from_local, mesh_position_local_to_world, mesh_normal_local_to_world};
+import bevy_pbr::render::view_transformations::position_world_to_clip;
 import bevy_pbr::render::mesh_view_bindings::{lights, view};
 import bevy_pbr::render::pbr_types::{PbrInput, pbr_input_new, STANDARD_MATERIAL_FLAGS_FOG_ENABLED_BIT};
 import bevy_pbr::render::pbr_functions::{calculate_view, apply_pbr_lighting, main_pass_post_lighting_processing};
@@ -556,6 +558,36 @@ fn colibri_ground_lighting(color:vec3<f32>,normal:vec3<f32>,direction:vec3<f32>,
  let spec=vec3<f32>(0.025)*shine*daylight*diffuse*(1.0-r);
  return max((color*(ambient+direct)+spec)*exposure,vec3<f32>(0.0));
 }
+struct TerrainVertex {
+    @builtin(position) position: vec4<f32>,
+    @location(0) world_position: vec4<f32>,
+    @location(1) world_normal: vec3<f32>,
+    @if(VERTEX_UVS_B)
+    @location(2) uv: vec2<f32>,
+    @if(VERTEX_UVS_B)
+    @location(3) uv_b: vec2<f32>,
+    @location(5) color: vec4<f32>,
+    @location(8) geology: vec3<f32>,
+}
+
+@vertex
+fn vertex(input: Vertex, @location(8) geology: vec3<f32>) -> TerrainVertex {
+    let mesh = decompress_vertex(input, input.instance_index);
+    let world = get_world_from_local(mesh.instance_index);
+    var out: TerrainVertex;
+    out.world_position = mesh_position_local_to_world(world, vec4<f32>(mesh.position, 1.0));
+    out.position = position_world_to_clip(out.world_position.xyz);
+    out.world_normal = mesh_normal_local_to_world(mesh.normal, mesh.instance_index);
+    out.color = mesh.color;
+    out.geology = geology;
+    @if(VERTEX_UVS_B)
+    {
+        out.uv = mesh.uv;
+        out.uv_b = mesh.uv_b;
+    }
+    return out;
+}
+
 struct TerrainFragmentOutput {
     @location(0) color: vec4<f32>,
     @if(ANALYTIC_OCEAN_TERRAIN)
@@ -563,7 +595,7 @@ struct TerrainFragmentOutput {
 }
 
 @if(ANALYTIC_OCEAN_TERRAIN)
-fn spherical_land_depth(input: VertexOutput, height: f32) -> f32 {
+fn spherical_land_depth(input: TerrainVertex, height: f32) -> f32 {
     let to_ground = input.world_position.xyz - view.world_position.xyz;
     let eye = input.color.xyz - to_ground;
     let range = length(to_ground);
@@ -585,7 +617,7 @@ fn spherical_land_depth(input: VertexOutput, height: f32) -> f32 {
 }
 
 @fragment
-fn fragment(input: VertexOutput) -> TerrainFragmentOutput {
+fn fragment(input: TerrainVertex) -> TerrainFragmentOutput {
     let position = input.color.xyz;
     let height = input.color.w;
     @if(ANALYTIC_OCEAN_TERRAIN)
@@ -621,7 +653,15 @@ fn fragment(input: VertexOutput) -> TerrainFragmentOutput {
     let biome = biome_surface(height, slope, direction, variation);
     // F9 diagnostics are composited after terrain PBR lighting, and
     // never replace the actual grass/soil/rock directly under the camera.
+    let geology = saturate(input.geology);
     var weights = biome.weights;
+    // Keep bedrock and scree visible when the local material arrays fade out.
+    let mineral_cover = max(geology.x, 0.86 * geology.y);
+    let replacement = mineral_cover * (weights[0] + weights[1] + weights[2]);
+    weights[0] *= 1.0 - mineral_cover;
+    weights[1] *= 1.0 - mineral_cover;
+    weights[2] *= 1.0 - mineral_cover;
+    weights[3] += replacement;
     let forest_distance = distance(input.world_position.xyz, view.world_position.xyz);
     var surface = SurfaceSample(vec3<f32>(0.0), vec3<f32>(0.0), 0.0);
     var occlusion = 1.0;
@@ -644,7 +684,7 @@ fn fragment(input: VertexOutput) -> TerrainFragmentOutput {
             let clearing_edge = smoothstep(clearing.w * 0.78, clearing.w + 1.0,
                 distance(direction, clearing.xyz) * planet_radius);
             let ground = biome_ground(local, origin, local_dx, local_dy, direction, surface_normal,
-                height, slope, input.uv_b.y, biome.moisture, biome.temperature, clearing_edge,
+                height, slope, input.uv_b.y, geology, biome.moisture, biome.temperature, clearing_edge,
                 planet_radius, forest_distance, point_transition.z > 0.5);
             surface = ground.surface;
             occlusion = ground.occlusion;
@@ -752,7 +792,7 @@ fn fragment(input: VertexOutput) -> TerrainFragmentOutput {
             low = low_vegetation(direction, pixel);
         }
         let exposed = smoothstep(1.1, 2.2, height) * (1.0 - smoothstep(0.50, 0.81, slope))
-            * (1.0 - smoothstep(3000.0, 3400.0, height)) * (1.0 - weights[4]);
+            * (1.0 - smoothstep(3000.0, 3400.0, height)) * (1.0 - weights[4]) * (1.0 - geology.x);
         let cover = low.a * transition * native_surface * exposed;
         if cover > 0.001 {
             let relief_weight = 1.0 - smoothstep(0.7, 5.2, pixel);
@@ -788,6 +828,10 @@ fn fragment(input: VertexOutput) -> TerrainFragmentOutput {
         let crown_influence = 1.0 - pow(1.0 - canopy.a, crown_depth);
         canopy_coverage = soil * exposed_land * crown_influence;
     }
+
+    let weathering = mix(vec3<f32>(0.71, 0.74, 0.79), vec3<f32>(1.23, 1.15, 1.06), geology.z);
+    surface.color *= mix(vec3<f32>(1.0), weathering, geology.x * (1.0 - weights[4]));
+    surface.roughness = mix(surface.roughness, 0.88, 0.62 * geology.y * (1.0 - weights[4]));
 
     var shaded_normal = surface_normal;
     if normal_detail > 0.0 {

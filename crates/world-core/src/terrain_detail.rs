@@ -9,6 +9,9 @@ use bevy_math::{DVec3, IVec3, Vec3};
 
 use crate::planet::RADIUS;
 
+mod geology;
+pub use geology::Geology;
+
 pub(crate) const BASIN_CELL: f64 = 112.0;
 
 #[derive(Clone, Copy)]
@@ -70,17 +73,29 @@ impl Basin {
 /// mountain ridges, foothills, valleys and small terrain features are
 /// reconstructed continuously in physical meters (not from the atlas pixels).
 /// The evaluated height is identical on both sides of a terrain chunk seam.
+#[cfg(test)]
 pub(crate) fn detail(
     direction: DVec3,
     base_height: f64,
     river_coverage: f64,
     lake_coverage: f64,
 ) -> f64 {
+    surface(direction.normalize(), base_height, river_coverage, lake_coverage, 0.0, 0.0).0
+}
+
+pub(crate) fn surface(
+    direction: DVec3,
+    base_height: f64,
+    river_coverage: f64,
+    lake_coverage: f64,
+    ocean: f64,
+    spacing: f64,
+) -> (f64, Geology) {
     let river = 1.0 - smoothstep(22.0, 200.0, river_coverage);
     if base_height <= 1.5 || river == 0.0 {
-        return 0.0;
+        return (0.0, Geology::default());
     }
-    let up = direction.normalize();
+    let up = direction;
     let point = up * RADIUS;
     // Entire frequency bands are absent at the coast and above their fade
     // ranges. Skip their hashes while keeping the same weights and samples.
@@ -103,17 +118,12 @@ pub(crate) fn detail(
     } else {
         0.0
     };
+    let lithology = geology::district_noise(point);
     let highland = smoothstep(55.0, 240.0, base_height);
-    let local = if highland > 0.0 {
-        let region = smoothstep(-0.32, 0.13, value_noise(point / 94_000.0, 0x47D9_A3B1));
-        if region > 0.0 {
-            let spur = (1.0 - value_noise(point / 9_000.0, 0xF812_9C54).abs()).powi(3);
-            let crags = (1.0 - value_noise(point / 2_800.0, 0x33F0_5E6A).abs()).powi(4);
-            let ravines = (1.0 - value_noise(point / 1_050.0, 0xC78D_2A19).abs()).powi(3);
-            region * (spur * 1_420.0 + crags * 360.0 + ravines * 75.0) * highland * river
-        } else {
-            0.0
-        }
+    let regional = geology::district(lithology);
+    let spurs = if highland * regional > 0.0 {
+        let spur = (1.0 - value_noise(point / 9_000.0, 0xF812_9C54).abs()).powi(3);
+        regional * spur * 1_420.0 * highland * river
     } else {
         0.0
     };
@@ -135,14 +145,15 @@ pub(crate) fn detail(
     } else {
         0.0
     };
-    let legacy = broad + local + (coastal_hills + dunes) * river;
+    let legacy = broad + spurs + (coastal_hills + dunes) * river;
     let land =
         smoothstep(1.5, 13.0, base_height) * river * (1.0 - smoothstep(0.0, 0.55, lake_coverage));
-    if land > 0.0 {
-        legacy + land * biome_relief(up, point, base_height + legacy, river_coverage)
-    } else {
-        legacy
+    if land == 0.0 {
+        return (legacy, Geology::default());
     }
+    let biome = biome_relief(up, point, base_height + legacy, river_coverage);
+    let geology = geology::evaluate(up, point, base_height, ocean, land, lithology, spacing);
+    (legacy + land * biome + geology.height, geology.surface)
 }
 
 /// Upper bound of procedural relief over a box on the reference sphere.
@@ -169,11 +180,9 @@ pub(crate) fn detail_ceiling(lo: DVec3, hi: DVec3, base: f64) -> f64 {
     } else {
         0.0
     };
-    let local = if highland > 0.0 {
-        let region = smoothstep(-0.32, 0.13, peak(94_000.0, 0x47D9_A3B1));
-        region * (1_420.0 * ridge(9_000.0, 0xF812_9C54, 3)
-            + 360.0 * ridge(2_800.0, 0x33F0_5E6A, 4)
-            + 75.0 * ridge(1_050.0, 0xC78D_2A19, 3)) * highland
+    let lithology = peak(94_000.0, geology::DISTRICT_SEED);
+    let spurs = if highland > 0.0 {
+        geology::district(lithology) * 1_420.0 * ridge(9_000.0, 0xF812_9C54, 3) * highland
     } else {
         0.0
     };
@@ -183,7 +192,7 @@ pub(crate) fn detail_ceiling(lo: DVec3, hi: DVec3, base: f64) -> f64 {
     // Both wetness masks and the river modifier can only attenuate
     // positive relief. Bound the small biome terms by their amplitudes.
     let biome = 34.0 * smoothstep(1.5, 13.0, base);
-    broad + local + dunes + coastal + biome
+    broad + spurs + dunes + coastal + biome + geology::ceiling(base, lithology)
 }
 
 fn noise_range(lo: DVec3, hi: DVec3, seed: u64) -> (f64, f64) {

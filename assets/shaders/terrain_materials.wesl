@@ -50,7 +50,7 @@ fn rank(candidates: ptr<function, array<Candidate, 4>>, candidate: Candidate) {
 
 fn habitat_scores(
     direction: vec3<f32>, elevation: f32, grade: f32, moisture: f32, temperature: f32,
-    water: f32, patch_field: f32, pocket: f32, litter: f32, clearing: f32, radius: f32,
+    water: f32, geology: vec3<f32>, patch_field: f32, pocket: f32, litter: f32, clearing: f32, radius: f32,
 ) -> array<f32, 17> {
     // The vegetation stream uses these climate bands, 260 m grove field, and
     // tree-line elevation. The material fields below vary the floor of a grove.
@@ -65,7 +65,7 @@ fn habitat_scores(
         * (1.0 - smoothstep(0.58, 0.64, moisture));
     let forest = saturate(max(max(tropical * 0.98, temperate * 0.94), max(boreal * 0.87, savanna * 0.34))
         * grove * 1.30) * clearing * smoothstep(3.5, 11.0, elevation)
-        * (1.0 - smoothstep(2200.0, 2600.0, elevation)) * (1.0 - smoothstep(0.37, 0.65, grade));
+        * (1.0 - smoothstep(2200.0, 2600.0, elevation)) * (1.0 - smoothstep(0.37, 0.65, grade)) * (1.0 - geology.x);
     let pine = clamp(max(boreal * 0.95, temperate * 0.29) - tropical * 0.50, 0.0, 1.0);
     let broadleaf = forest * (1.0 - 0.78 * pine);
     let coast = smoothstep(0.04, 0.85, water) * (1.0 - smoothstep(0.37, 0.66, grade));
@@ -81,9 +81,9 @@ fn habitat_scores(
         * (1.0 - 0.91 * coast);
     let arid = (1.0 - smoothstep(0.21, 0.49, damp)) * smoothstep(0.33, 0.72, temperature);
     let alpine = smoothstep(1400.0, 3000.0, elevation + (0.47 - temperature) * 1250.0 + patch_field * 290.0);
-    let mineral = smoothstep(0.16, 0.74, grade + patch_field * 0.20 + alpine * 0.22);
+    let mineral = max(geology.x, smoothstep(0.16, 0.74, grade + patch_field * 0.20 + alpine * 0.22));
     let low_cover = (1.0 - 0.81 * forest) * (1.0 - 0.80 * wetland) * (1.0 - 0.84 * coast);
-    let organic = (1.0 - 0.82 * mineral) * (1.0 - 0.91 * coast) * (1.0 - 0.61 * submerged);
+    let organic = (1.0 - 0.82 * mineral) * (1.0 - 0.76 * geology.y) * (1.0 - 0.91 * coast) * (1.0 - 0.61 * submerged);
     let wet_leaf = smoothstep(0.36, 0.78, damp);
     let dry_cover = (1.0 - arid * 0.82) * (1.0 - alpine * 0.81);
 
@@ -107,14 +107,15 @@ fn habitat_scores(
         organic * wetland * (0.63 + 0.54 * fresh - 0.59 * patch_field - 0.92 * litter),
         organic * (arid * lowland + fresh * (1.0 - wet_leaf)) * (0.51 + 0.74 * pocket + 0.40 * litter),
         // Talus and sorted gravel, sand and clay-rich exposed soil.
-        (0.13 + 0.57 * mineral + 0.20 * coast + 1.05 * washed) * (1.0 - 0.62 * forest)
+        (0.13 + 0.57 * mineral + 0.20 * coast + 1.05 * washed + 1.60 * geology.y) * (1.0 - 0.62 * forest)
             * (1.0 + 0.82 * patch_field + 0.33 * litter),
         (arid * 0.88 + coast * 0.72 + 0.55 * washed) * (1.0 - 0.80 * mineral)
             * (0.77 + 0.79 * pocket - 0.40 * patch_field),
         (arid * 0.66 + mineral * 0.24 + (1.0 - forest) * (1.0 - damp) * 0.31)
             * (1.0 - coast * 0.85) * (1.0 - 0.73 * pocket - 0.54 * litter),
         // Bedrock, cold stony ground, and shore sediment.
-        mineral * (0.42 + 0.85 * mineral + 0.33 * alpine - 0.53 * patch_field),
+        mineral * (0.42 + 0.85 * mineral + 0.33 * alpine - 0.53 * patch_field)
+            + 1.95 * geology.x * (1.0 - 0.70 * geology.y),
         alpine * (1.08 - 0.52 * mineral + 0.55 * litter + 0.43 * pocket),
         coast * (1.10 - 0.59 * pocket + 0.53 * patch_field),
     );
@@ -183,7 +184,7 @@ fn material_texture(
 
 fn biome_ground(
     position: vec3<f32>, origin: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>,
-    direction: vec3<f32>, normal: vec3<f32>, height: f32, grade: f32, water: f32,
+    direction: vec3<f32>, normal: vec3<f32>, height: f32, grade: f32, water: f32, geology: vec3<f32>,
     moisture: f32, temperature: f32, clearing: f32, radius: f32, distance: f32, point_mode: bool,
 ) -> BiomeGround {
     let projected = max(length(dx), length(dy));
@@ -193,7 +194,7 @@ fn biome_ground(
     let pocket = pocket_field * (1.0 - smoothstep(0.9, 4.0, projected));
     let litter = litter_field * (1.0 - smoothstep(0.25, 1.4, projected));
     let variety = material_noise(origin, position, 16.0, vec3<f32>(-13.0, 6.0, 28.0));
-    let scores = habitat_scores(direction, height, grade, moisture, temperature, water,
+    let scores = habitat_scores(direction, height, grade, moisture, temperature, water, geology,
         patch_field, pocket, litter, clearing, radius);
 
     var candidates = array(Candidate(0, -1.0), Candidate(0, -1.0), Candidate(0, -1.0), Candidate(0, -1.0));

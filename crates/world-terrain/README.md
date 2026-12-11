@@ -1,5 +1,8 @@
 # World terrain
 
+The [planetary geology model](../../docs/PLANETARY_GEOLOGY.md) describes the
+shared terrain field, its landforms, and the geometry and LOD integration.
+
 ## Biome surface materials
 
 The terrain uses two 512 × 512 variants per material family. The shader derives

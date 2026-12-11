@@ -157,7 +157,11 @@ fn habitat(heights: &SurfaceHeights, up: DVec3, trees: &[DVec3]) -> Option<(f64,
     if heights.construction_clears(up) {
         return None;
     }
-    let elevation = heights.sample(up)?;
+    let surface = heights.sample_surface(up)?;
+    let elevation = surface.elevation;
+    if surface.geology.rooting() < 0.43 {
+        return None;
+    }
     if !(2.7..=1950.0).contains(&elevation) || heights.open_water_at(up, elevation).is_some() {
         return None;
     }

@@ -294,6 +294,10 @@ impl From<&TerrainMaterial> for TerrainPipelineKey {
 }
 
 impl Material for TerrainMaterial {
+    fn vertex_shader() -> ShaderRef {
+        "shaders/spherical.wesl".into()
+    }
+
     fn fragment_shader() -> ShaderRef {
         "shaders/spherical.wesl".into()
     }
@@ -301,9 +305,11 @@ impl Material for TerrainMaterial {
     fn specialize(
         _pipeline: &MaterialPipeline,
         descriptor: &mut RenderPipelineDescriptor,
-        _layout: &bevy::mesh::MeshVertexBufferLayoutRef,
+        layout: &bevy::mesh::MeshVertexBufferLayoutRef,
         key: MaterialPipelineKey<Self>,
     ) -> Result<(), SpecializedMeshPipelineError> {
+        let geology = layout.0.get_layout(&[terrain_surface::GEOLOGY_ATTRIBUTE.at_shader_location(8)])?;
+        descriptor.vertex.buffers[0].attributes.extend(geology.attributes);
         if key.bind_group_data.analytic_ocean {
             if let Some(fragment) = &mut descriptor.fragment {
                 fragment.shader_defs.push("ANALYTIC_OCEAN_TERRAIN".into());
