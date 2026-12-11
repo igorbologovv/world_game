@@ -593,7 +593,9 @@ fn draw<const DISTANT: bool>(
     let encoder = ctx.command_encoder();
     let timer = diagnostics.time_span(encoder, "igor_ocean_prepare");
     renderer.set_cloud_light(crate::cloud_light::light(&cloud_field, &images));
-    let prepared = renderer.prepare_with_atmosphere(
+    // Each Colibri ocean stage gets its own GPU span inside
+    // `igor_ocean_prepare` (occlusion, samples, surf, breaker, surface).
+    let prepared = renderer.prepare_profiled(
         gpu,
         &queue,
         encoder,
@@ -602,6 +604,11 @@ fn draw<const DISTANT: bool>(
         color.main_texture_view(),
         &depth.attachment.texture.default_view,
         atmosphere,
+        |encoder, name, commands| {
+            let timer = diagnostics.time_span(encoder, name);
+            commands(encoder);
+            timer.end(encoder);
+        },
     );
     timer.end(encoder);
     if let Err(error) = prepared {
