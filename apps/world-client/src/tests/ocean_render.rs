@@ -19,9 +19,104 @@ use super::*;
 
 #[test]
 #[ignore = "requires a Vulkan adapter and writes game screenshots"]
+fn geography_orbit_sweep() {
+    use crate::ocean_planet::{self, GeographyOrbit};
+    use std::time::Instant;
+    use world_water::OceanPlanetCamera;
+
+    let output = std::env::var_os("OCEAN_CAPTURE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(WORKSPACE_ROOT).join("target/geography-orbits"));
+    fs::create_dir_all(&output).unwrap();
+    let seed = std::env::var("GEOGRAPHY_SEED").unwrap_or_else(|_| "42".into());
+    let launch = ocean_planet::Launch::parse(
+        ["geography".into(), "--seed".into(), seed.clone()].into_iter(),
+    )
+    .unwrap();
+    let (mut app, target) = new_planet_app(launch);
+    let paths = [
+        "render/igor_terrain_visibility/elapsed_gpu",
+        "render/igor_terrain_material/elapsed_gpu",
+        "render/igor_ocean_prepare/elapsed_gpu",
+        "render/igor_ocean_draw/elapsed_gpu",
+    ];
+    let timings = |app: &App, path: &str| {
+        app.world()
+            .resource::<DiagnosticsStore>()
+            .iter()
+            .find(|diagnostic| diagnostic.path().as_str() == path)
+            .and_then(|diagnostic| diagnostic.measurement())
+            .map(|sample| (sample.time, sample.value))
+    };
+    let startup = Instant::now();
+    while paths.iter().any(|path| timings(&app, path).is_none()) {
+        assert!(
+            startup.elapsed() < Duration::from_secs(30),
+            "terrain or ocean never reached the renderer"
+        );
+        render_frame(&mut app);
+    }
+    println!(
+        "geography time to first terrain+ocean measurement {:.1} ms",
+        startup.elapsed().as_secs_f64() * 1000.0
+    );
+
+    for (name, latitude_deg, longitude_deg) in [
+        ("east", 15.0, 60.0),
+        ("west", -30.0, -112.0),
+        ("north", 90.0, 0.0),
+    ] {
+        app.insert_resource(GeographyOrbit {
+            latitude_deg,
+            longitude_deg,
+        });
+        for _ in 0..40 {
+            render_frame(&mut app);
+        }
+        let mut last = paths.map(|path| timings(&app, path).map(|(time, _)| time));
+        let mut measurements = paths.map(|_| Vec::new());
+        let mut cpu_frame_and_wait = Vec::new();
+        for _ in 0..36 {
+            let start = Instant::now();
+            render_frame(&mut app);
+            cpu_frame_and_wait.push(start.elapsed().as_secs_f64() * 1_000.0);
+            for (index, path) in paths.iter().enumerate() {
+                if let Some((time, ms)) =
+                    timings(&app, path).filter(|(time, _)| Some(*time) != last[index])
+                {
+                    last[index] = Some(time);
+                    measurements[index].push(ms);
+                }
+            }
+        }
+        let median = |samples: &mut Vec<f64>| {
+            assert!(
+                samples.len() >= 30,
+                "missing production pass samples for {name}"
+            );
+            samples.sort_by(f64::total_cmp);
+            samples[samples.len() / 2]
+        };
+        println!("geography-ms,{seed},{name},terrain_prepare/terrain_draw/ocean_prepare/ocean_draw={:?},frame_and_gpu_wait={:.4}", measurements.each_mut().map(median), median(&mut cpu_frame_and_wait));
+        capture(
+            &mut app,
+            &target,
+            output.join(format!("geography-{seed}-{name}.png")),
+        );
+        let camera_eye = app
+            .world_mut()
+            .query::<&OceanPlanetCamera>()
+            .single(app.world())
+            .unwrap()
+            .0;
+        assert!((camera_eye.length() - 9_889_501.1).abs() < 1e-8);
+    }
+}
+
+#[test]
+#[ignore = "requires a Vulkan adapter and writes game screenshots"]
 fn ocean_planet_sweep() {
     use crate::ocean_planet::{self, Pose};
-    use world_water::OceanPlanetCamera;
 
     let output = std::env::var_os("OCEAN_CAPTURE_DIR")
         .map(PathBuf::from)
@@ -30,46 +125,7 @@ fn ocean_planet_sweep() {
     let launch =
         ocean_planet::Launch::parse(["ocean", "--seed", "42"].map(str::to_owned).into_iter())
             .unwrap();
-    let mut app = App::new();
-    app.add_plugins(
-        DefaultPlugins
-            .build()
-            .disable::<WinitPlugin>()
-            .disable::<PipelinedRenderingPlugin>()
-            .set(WindowPlugin {
-                primary_window: None,
-                exit_condition: ExitCondition::DontExit,
-                ..default()
-            }),
-    );
-    app.add_plugins(RenderDiagnosticsPlugin);
-    ocean_planet::install(&mut app, launch);
-    app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO));
-    while app.plugins_state() == PluginsState::Adding {
-        bevy::tasks::tick_global_task_pools_on_main_thread();
-        std::thread::yield_now();
-    }
-    app.finish();
-    app.cleanup();
-
-    let target = app
-        .world_mut()
-        .resource_mut::<Assets<Image>>()
-        .add(Image::new_target_texture(
-            1920,
-            1080,
-            TextureFormat::Rgba8UnormSrgb,
-            None,
-        ));
-    let image = target.clone();
-    app.add_systems(
-        PostStartup,
-        move |mut commands: Commands, camera: Single<Entity, With<OceanPlanetCamera>>| {
-            commands
-                .entity(*camera)
-                .insert(RenderTarget::Image(image.clone().into()));
-        },
-    );
+    let (mut app, target) = new_planet_app(launch);
     let paths = [
         "render/igor_ocean_prepare/elapsed_gpu",
         "render/igor_ocean_draw/elapsed_gpu",
@@ -143,6 +199,52 @@ fn ocean_planet_sweep() {
         fs::read(output.join("surface.png")).unwrap(),
         fs::read(animated).unwrap()
     );
+}
+
+fn new_planet_app(launch: crate::ocean_planet::Launch) -> (App, Handle<Image>) {
+    use crate::ocean_planet;
+    use world_water::OceanPlanetCamera;
+    let mut app = App::new();
+    app.add_plugins(
+        DefaultPlugins
+            .build()
+            .disable::<WinitPlugin>()
+            .disable::<PipelinedRenderingPlugin>()
+            .set(WindowPlugin {
+                primary_window: None,
+                exit_condition: ExitCondition::DontExit,
+                ..default()
+            }),
+    );
+    app.add_plugins(RenderDiagnosticsPlugin);
+    ocean_planet::install(&mut app, launch);
+    app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO));
+    while app.plugins_state() == PluginsState::Adding {
+        bevy::tasks::tick_global_task_pools_on_main_thread();
+        std::thread::yield_now();
+    }
+    app.finish();
+    app.cleanup();
+
+    let target = app
+        .world_mut()
+        .resource_mut::<Assets<Image>>()
+        .add(Image::new_target_texture(
+            1920,
+            1080,
+            TextureFormat::Rgba8UnormSrgb,
+            None,
+        ));
+    let image = target.clone();
+    app.add_systems(
+        PostStartup,
+        move |mut commands: Commands, camera: Single<Entity, With<OceanPlanetCamera>>| {
+            commands
+                .entity(*camera)
+                .insert(RenderTarget::Image(image.clone().into()));
+        },
+    );
+    (app, target)
 }
 
 #[test]

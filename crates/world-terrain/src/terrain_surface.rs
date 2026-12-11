@@ -20,7 +20,7 @@ use world_core::{
 
 use crate::{surface_water, TerrainMaterial};
 
-const GRID: usize = 20;
+pub(super) const GRID: usize = 20;
 const BASE_LEVEL: u8 = 1;
 // At the finest level, even the most stretched cube-face edges stay near
 // one meter per vertex. The global chunk and job budgets still apply.
@@ -77,7 +77,7 @@ impl LodViews {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-struct Tile {
+pub(super) struct Tile {
     face: usize,
     level: u8,
     x: u32,
@@ -85,7 +85,7 @@ struct Tile {
 }
 
 impl Tile {
-    fn root(face: usize) -> Self {
+    pub(super) fn root(face: usize) -> Self {
         Self {
             face,
             level: 0,
@@ -104,7 +104,7 @@ impl Tile {
         })
     }
 
-    fn children(self) -> [Self; 4] {
+    pub(super) fn children(self) -> [Self; 4] {
         [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(x, y)| Self {
             level: self.level + 1,
             x: self.x * 2 + x,
@@ -117,7 +117,7 @@ impl Tile {
         1.0 / f64::from(1_u32 << self.level)
     }
 
-    fn direction(self, local: DVec2) -> DVec3 {
+    pub(super) fn direction(self, local: DVec2) -> DVec3 {
         let start = DVec2::new(f64::from(self.x), f64::from(self.y));
         cube_direction(self.face, (start + local) * self.unit())
     }

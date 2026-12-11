@@ -9,20 +9,40 @@ use bevy::{
 };
 use igor_renderer::{PipelineKey,terrain::{Patch,TerrainTextures,TerrainView},terrain_gpu::TerrainRenderer};
 use world_core::{planet::RADIUS,runtime::{GridCell,OpaquePointRendering,ReferenceFrames,WorldCamera}};
-use crate::{TerrainMaterial,terrain_surface::TerrainSurface};
+use crate::{orbital_geography, TerrainMaterial,terrain_surface::TerrainSurface};
 pub(super) fn enabled()->bool{std::env::var("IGOR_TERRAIN_POINTS").as_deref()==Ok("1")}
 fn number(name:&str,default:f32,min:f32,max:f32)->f32{
  std::env::var(name).ok().and_then(|v|v.parse::<f32>().ok()).filter(|v|v.is_finite()).unwrap_or(default).clamp(min,max)
 }
 pub(super) fn range()->f32{number("IGOR_TERRAIN_POINT_RANGE",2000.0,8.0,20000.0)}
 #[derive(Resource,Default)]
-struct Frame{camera:Option<Entity>,eye:DVec3,patches:Vec<Patch>,material:Option<TerrainMaterial>,sun:Vec3,debug:bool}
+pub(super) struct Frame {
+ pub camera: Option<Entity>,
+ pub eye: DVec3,
+ pub radius: f32,
+ pub patches: Vec<Patch>,
+ pub material: Option<TerrainMaterial>,
+ pub sun: Vec3,
+ pub debug: bool,
+}
 pub(super) fn install(app:&mut App){
  if !enabled(){return;}
- if let Some(render)=app.get_sub_app_mut(RenderApp){
-  render.init_resource::<Frame>().add_systems(ExtractSchedule,extract).add_systems(
-   Core3d,draw.in_set(Core3dSystems::MainPass).after(main_opaque_pass_3d).before(OpaquePointRendering).before(main_transparent_pass_3d));
+ if let Some(render) = install_draw(app) {
+  render.add_systems(ExtractSchedule, extract);
  }
+}
+
+pub(super) fn install_orbit(app: &mut App) -> bool {
+ let Some(render) = install_draw(app) else { return false; };
+ render.add_systems(ExtractSchedule, orbital_geography::extract);
+ true
+}
+
+fn install_draw(app: &mut App) -> Option<&mut SubApp> {
+ let render = app.get_sub_app_mut(RenderApp)?;
+ render.init_resource::<Frame>().add_systems(
+   Core3d,draw.in_set(Core3dSystems::MainPass).after(main_opaque_pass_3d).before(OpaquePointRendering).before(main_transparent_pass_3d));
+ Some(render)
 }
 fn extract(mut frame:ResMut<Frame>,
  terrain:Extract<Option<Res<TerrainSurface>>>,materials:Extract<Res<Assets<TerrainMaterial>>>,
@@ -34,6 +54,7 @@ fn extract(mut frame:ResMut<Frame>,
  let Ok((entity,render_entity,cell,transform))=cameras.single() else{return;};
  let Some(grid)=frames.parent_frame(entity) else{return;};
  frame.eye=grid.grid_position_double(cell,transform);
+ frame.radius = RADIUS as f32;
  frame.debug=std::env::var("IGOR_TERRAIN_POINT_DEBUG").as_deref()==Ok("1");
  frame.patches=terrain.point_patches(frame.eye,f64::from(range()));
  frame.material=Some(material.clone());frame.camera=Some(render_entity);
@@ -64,7 +85,7 @@ fn draw(view:ViewQuery<(&ExtractedCamera,&ExtractedView,&ViewTarget,&ViewDepthSt
  if state.renderer.is_none(){
   match TerrainRenderer::new(gpu){Ok(r)=>state.renderer=Some(r),Err(e)=>{warn!("Colibri terrain disabled (no mesh fallback): {e}");state.failed=true;return;}}
  }
- let v=TerrainView{eye:frame.eye.to_array(),radius:RADIUS as f32,clip:clip.to_cols_array_2d(),
+ let v=TerrainView{eye:frame.eye.to_array(),radius:frame.radius,clip:clip.to_cols_array_2d(),
   right:(rotation*Vec3::X).to_array(),up:(rotation*Vec3::Y).to_array(),forward:(rotation*Vec3::NEG_Z).to_array(),
   sun:frame.sun.to_array(),exposure:camera.exposure/(Exposure{ev100:13.0}).exposure(),size:size.to_array(),
   clearing:m.canopy_layout.clearing.to_array(),biome:m.biome_enabled!=0,detail:m.detail_enabled!=0,debug:frame.debug};

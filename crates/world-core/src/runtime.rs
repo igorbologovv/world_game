@@ -158,6 +158,14 @@ pub struct CameraMotion;
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, SystemSet)]
 pub struct OpaquePointRendering;
 
+/// Identifies an independent planetary inspection camera. Its Bevy orientation
+/// uses planet-fixed axes while its render-space origin may be camera-relative.
+#[derive(Component)]
+pub struct PlanetFixedCamera(
+    /// Planet-centered Cartesian eye position in meters.
+    pub bevy::math::DVec3,
+);
+
 /// Installs the floating origin and publishes shared planetary data in `WorldReady`.
 ///
 /// Disable Bevy's default `TransformPlugin` when using this plugin.

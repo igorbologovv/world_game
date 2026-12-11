@@ -124,18 +124,13 @@ pub struct OceanPlanetPlugin(
     pub Planet,
 );
 
-/// Identifies the ocean view and supplies its unrounded planet-fixed eye in meters.
-/// Its Bevy camera orientation must use the same planet-fixed axes.
-#[derive(Component)]
-pub struct OceanPlanetCamera(
-    /// Planet-centered Cartesian eye position in meters.
-    pub DVec3,
-);
+pub use world_core::runtime::PlanetFixedCamera as OceanPlanetCamera;
 
 #[derive(Resource)]
 struct OceanPlanetSource {
     radius: f64,
-    atlas: Arc<Atlas>,
+    atlas: Option<Arc<Atlas>>,
+    task: Option<Task<Arc<Atlas>>>,
 }
 
 impl Plugin for OceanPlanetPlugin {
@@ -145,23 +140,67 @@ impl Plugin for OceanPlanetPlugin {
         };
         render_app.add_systems(ExtractSchedule, extract_ocean_planet);
 
-        // The spherical provider is constant. The existing atlas contract
-        // supports a single texel per face, including when a sample crosses faces.
-        let point = PlanetPoint::from_cartesian(igor_renderer::glam::DVec3::X).unwrap();
-        let sample = self.0.sample(point);
-        debug_assert!(sample.coast_distance_m.is_none());
-        let texel = [
-            (sample.bed_elevation_m - sample.water_elevation_m) as f32,
-            f32::from(u8::from(sample.marine)),
-        ];
-        app.insert_resource(OceanPlanetSource {
-            radius: self.0.sea_level_radius_m() + sample.water_elevation_m,
-            atlas: Arc::new(Atlas {
-                size: [3, 2],
-                texels: vec![texel; 6],
-            }),
-        });
+        let provider = self.0.clone();
+        let radius = provider.sea_level_radius_m();
+        let mut source = OceanPlanetSource {
+            radius,
+            atlas: None,
+            task: None,
+        };
+        if provider.geography().is_some() {
+            source.task = Some(AsyncComputeTaskPool::get().spawn(async move {
+                let start = std::time::Instant::now();
+                let atlas = globe_atlas(&provider, 384);
+                info!(
+                    "Colibri geography ocean atlas: {:.1} ms CPU, {} bytes",
+                    start.elapsed().as_secs_f64() * 1e3,
+                    atlas.texels.len() * 8
+                );
+                Arc::new(atlas)
+            }));
+            app.add_systems(Update, finish_ocean_planet_atlas);
+        } else {
+            source.atlas = Some(Arc::new(globe_atlas(&provider, 1)));
+        }
+        app.insert_resource(source);
     }
+}
+
+fn finish_ocean_planet_atlas(mut source: ResMut<OceanPlanetSource>) {
+    if let Some(atlas) = source
+        .task
+        .as_mut()
+        .and_then(|task| block_on(poll_once(task)))
+    {
+        source.atlas = Some(atlas);
+        source.task = None;
+    }
+}
+
+fn globe_atlas(planet: &Planet, side: u32) -> Atlas {
+    // Sample at the production atlas's shader texel centers. The source
+    // projection is shared with the orbital terrain tiles.
+    let size = [3 * side, 2 * side];
+    let atlas_offset = terrain_baked_uv(DVec2::ZERO).x - 0.5 / f64::from(HEIGHT_MAP_SIZE);
+    let mut texels = Vec::with_capacity((size[0] * size[1]) as usize);
+    for y in 0..size[1] {
+        for x in 0..size[0] {
+            let face = (3 * (y / side) + x / side) as usize;
+            let uv = (DVec2::new(f64::from(x % side), f64::from(y % side)) + 0.5) / f64::from(side)
+                + atlas_offset;
+            let direction = world_core::coordinates::cube_direction(face, uv);
+            let point = PlanetPoint::from_cartesian(igor_renderer::glam::DVec3::from_array(
+                direction.to_array(),
+            ))
+            .unwrap();
+            let sample = planet.sample(point);
+            texels.push([
+                (sample.bed_elevation_m - sample.water_elevation_m) as f32,
+                f32::from(u8::from(sample.marine)),
+            ]);
+        }
+    }
+    Atlas { size, texels }
 }
 
 fn extract_ocean_planet(
@@ -185,7 +224,7 @@ fn extract_ocean_planet(
         wave_up: DVec3::Y,
         sun: sun_direction(&lights),
         strength: 1.0,
-        atlas: Some(Arc::clone(&source.atlas)),
+        atlas: source.atlas.clone(),
         shelf: None,
     };
 }

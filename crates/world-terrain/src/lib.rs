@@ -7,6 +7,7 @@ mod surface_materials;
 mod surface_water;
 mod terrain_surface;
 mod point_surface;
+mod orbital_geography;
 
 use bevy::{
     image::{
@@ -22,6 +23,7 @@ use bevy::{
 };
 pub use celestial::{PresentationSun, sun_direction_at};
 pub use terrain_surface::TerrainResidency;
+pub use orbital_geography::OrbitalGeographyPlugin;
 pub use clouds::{CloudTreeDiagnostics, CloudTreeReport, PopulationReport};
 use surface_materials::SurfaceTextures;
 use world_core::{
@@ -142,6 +144,10 @@ impl TerrainMaterial {
             .load_builder()
             .with_settings(|settings: &mut ImageLoaderSettings| settings.is_srgb = false)
             .load("textures/terrain/normal-roughness.ktx2");
+        Self::from_base_layers(albedo, normal_roughness)
+    }
+
+    fn from_base_layers(albedo: Handle<Image>, normal_roughness: Handle<Image>) -> Self {
         Self {
             // Valid array bindings let the base terrain render during detail loading.
             detail_albedo: albedo.clone(),

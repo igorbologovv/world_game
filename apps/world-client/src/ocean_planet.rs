@@ -1,4 +1,4 @@
-//! Phase 1 composition for inspecting the independent planet in World Client.
+//! Inspection views for the independent ocean and geography providers.
 
 use bevy::{
     camera::Exposure,
@@ -9,11 +9,38 @@ use bevy::{
     prelude::*,
     render::render_resource::TextureUsages,
 };
-use igor_renderer::planet_generation::{Planet, PlanetConfig};
+use igor_renderer::planet_generation::{GeographyConfig, Planet, PlanetConfig};
+use world_terrain::OrbitalGeographyPlugin;
 use world_water::{OceanPlanetCamera, OceanPlanetPlugin};
 
-pub(super) const USAGE: &str =
-    "Usage: world-client --planet ocean [--seed N] [--depth-m M] [--view surface|flight|orbit]";
+pub(super) const USAGE: &str = "Usage: world-client --planet ocean [--seed N] [--depth-m M] [--view surface|flight|orbit]\n\
+                               world-client --planet geography [--seed N] [--depth-m M] [--view orbit] \
+                               [--latitude-deg DEG] [--longitude-deg DEG] [--land-scale S] \
+                               [--coast-roughness S] [--archipelagos N]";
+
+#[derive(Clone, Copy, Resource)]
+pub(super) struct GeographyOrbit {
+    pub latitude_deg: f64,
+    pub longitude_deg: f64,
+}
+
+impl GeographyOrbit {
+    fn axes(self) -> (DVec3, DVec3, DVec3) {
+        let (sin_lat, cos_lat) = self.latitude_deg.to_radians().sin_cos();
+        let (sin_lon, cos_lon) = self.longitude_deg.to_radians().sin_cos();
+        let radial = DVec3::new(cos_lat * cos_lon, sin_lat, cos_lat * sin_lon);
+        let east = DVec3::new(-sin_lon, 0.0, cos_lon);
+        (radial, east, east.cross(radial))
+    }
+}
+
+fn sun_transform(orbit: Option<&GeographyOrbit>) -> Transform {
+    let sun = orbit.map_or(Vec3::new(0.2, 0.64, 0.74), |orbit| {
+        let (radial, east, north) = orbit.axes();
+        (0.79 * radial - 0.29 * east + 0.52 * north).as_vec3()
+    });
+    Transform::IDENTITY.looking_to(-sun, Vec3::Y)
+}
 
 #[derive(Clone, Copy, Resource)]
 pub(super) struct Pose {
@@ -35,7 +62,14 @@ impl Pose {
         tilt_deg: -90.0,
     };
 
-    fn camera(self, radius: f64) -> (OceanPlanetCamera, Transform) {
+    fn camera(self, radius: f64, orbit: Option<&GeographyOrbit>) -> (OceanPlanetCamera, Transform) {
+        if let Some(orbit) = orbit {
+            let (radial, _, north) = orbit.axes();
+            return (
+                OceanPlanetCamera(radial * (radius + self.altitude_m)),
+                Transform::IDENTITY.looking_to(-radial.as_vec3(), north.as_vec3()),
+            );
+        }
         // Same planet-fixed location and bearing at every scale.
         let radial = DVec3::new(0.8, 0.48, 0.36).normalize();
         let bearing = DVec3::new(0.3, 0.50, 0.85);
@@ -53,15 +87,27 @@ impl Pose {
 pub(super) struct Launch {
     pub planet: Planet,
     pub pose: Pose,
+    pub orbit: Option<GeographyOrbit>,
 }
 
 impl Launch {
     pub(super) fn parse(mut args: impl Iterator<Item = String>) -> Result<Self, String> {
-        if args.next().as_deref() != Some("ocean") {
-            return Err("Expected --planet ocean".into());
-        }
+        let geography_enabled = match args.next().as_deref() {
+            Some("ocean") => false,
+            Some("geography") => true,
+            _ => return Err("Expected --planet ocean or --planet geography".into()),
+        };
         let mut config = PlanetConfig::default();
-        let mut pose = Pose::SURFACE;
+        let mut geography = GeographyConfig::default();
+        let mut orbit = GeographyOrbit {
+            latitude_deg: 15.0,
+            longitude_deg: 0.0,
+        };
+        let mut pose = if geography_enabled {
+            Pose::ORBIT
+        } else {
+            Pose::SURFACE
+        };
         while let Some(flag) = args.next() {
             let value = args
                 .next()
@@ -71,25 +117,65 @@ impl Launch {
                 "--depth-m" => config.depth_m = value.parse().map_err(|_| "Invalid depth")?,
                 "--view" => {
                     pose = match value.as_str() {
-                        "surface" => Pose::SURFACE,
-                        "flight" => Pose::FLIGHT,
+                        "surface" if !geography_enabled => Pose::SURFACE,
+                        "flight" if !geography_enabled => Pose::FLIGHT,
                         "orbit" => Pose::ORBIT,
-                        _ => return Err(format!("Unknown ocean view {value}")),
+                        _ => {
+                            return Err(format!("Unsupported view {value} for the selected planet"))
+                        }
                     };
                 }
-                _ => return Err(format!("Unknown ocean option {flag}")),
+                "--latitude-deg" if geography_enabled => {
+                    orbit.latitude_deg = value.parse().map_err(|_| "Invalid latitude")?
+                }
+                "--longitude-deg" if geography_enabled => {
+                    orbit.longitude_deg = value.parse().map_err(|_| "Invalid longitude")?
+                }
+                "--land-scale" if geography_enabled => {
+                    geography.land_scale = value.parse().map_err(|_| "Invalid land scale")?
+                }
+                "--coast-roughness" if geography_enabled => {
+                    geography.coast_roughness =
+                        value.parse().map_err(|_| "Invalid coast roughness")?
+                }
+                "--archipelagos" if geography_enabled => {
+                    geography.archipelagos =
+                        value.parse().map_err(|_| "Invalid archipelago count")?
+                }
+                _ => return Err(format!("Unknown planet option {flag}")),
             }
         }
-        let planet = Planet::new(config).map_err(|error| error.to_string())?;
-        Ok(Self { planet, pose })
+        let mut planet = Planet::new(config).map_err(|error| error.to_string())?;
+        if geography_enabled {
+            if !(-90.0..=90.0).contains(&orbit.latitude_deg)
+                || !(-180.0..=180.0).contains(&orbit.longitude_deg)
+            {
+                return Err(
+                    "Orbit latitude must be in [-90, 90] and longitude in [-180, 180]".into(),
+                );
+            }
+            planet = planet
+                .with_geography(geography)
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(Self {
+            planet,
+            pose,
+            orbit: geography_enabled.then_some(orbit),
+        })
     }
 }
 
 pub(super) fn run(launch: Launch) {
     let mut app = App::new();
+    let title = if launch.orbit.is_some() {
+        "Colibri | Global Geography (Arrow keys to orbit)"
+    } else {
+        "Colibri | Ocean Planet (F1 Surface · F2 Flight · F3 Orbit)"
+    };
     app.add_plugins(DefaultPlugins.set(WindowPlugin {
         primary_window: Some(Window {
-            title: "Colibri | Ocean Planet (F1 Surface · F2 Flight · F3 Orbit)".into(),
+            title: title.into(),
             ..default()
         }),
         ..default()
@@ -113,6 +199,10 @@ pub(super) fn install(app: &mut App, launch: Launch) {
         "Colibri ocean planet: {}, mean sea level {radius} m",
         launch.planet.output_namespace()
     );
+    if let Some(orbit) = launch.orbit {
+        app.insert_resource(orbit)
+            .add_plugins(OrbitalGeographyPlugin(launch.planet.clone()));
+    }
     app.insert_resource(SeaLevel(radius))
         .insert_resource(launch.pose)
         .add_plugins(OceanPlanetPlugin(launch.planet))
@@ -125,8 +215,9 @@ fn setup(
     mut mediums: ResMut<Assets<ScatteringMedium>>,
     radius: Res<SeaLevel>,
     pose: Res<Pose>,
+    orbit: Option<Res<GeographyOrbit>>,
 ) {
-    let (eye, transform) = pose.camera(radius.0);
+    let (eye, transform) = pose.camera(radius.0, orbit.as_deref());
     let medium = mediums.add(ScatteringMedium::earth(256, 256));
     commands.spawn((
         Atmosphere {
@@ -142,7 +233,7 @@ fn setup(
             illuminance: 100_000.0,
             ..default()
         },
-        Transform::IDENTITY.looking_to(Vec3::new(-0.2, -0.64, -0.74), Vec3::Y),
+        sun_transform(orbit.as_deref()),
     ));
     commands.spawn((
         Camera3d {
@@ -164,7 +255,25 @@ fn setup(
     ));
 }
 
-fn presets(keys: Res<ButtonInput<KeyCode>>, mut pose: ResMut<Pose>) {
+fn presets(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut pose: ResMut<Pose>,
+    orbit: Option<ResMut<GeographyOrbit>>,
+    time: Res<Time>,
+) {
+    if let Some(mut orbit) = orbit {
+        let step = time.delta_secs_f64() * 35.0;
+        let lon = f64::from(u8::from(keys.pressed(KeyCode::ArrowRight)))
+            - f64::from(u8::from(keys.pressed(KeyCode::ArrowLeft)));
+        let lat = f64::from(u8::from(keys.pressed(KeyCode::ArrowUp)))
+            - f64::from(u8::from(keys.pressed(KeyCode::ArrowDown)));
+        if step > 0.0 && (lon != 0.0 || lat != 0.0) {
+            orbit.longitude_deg =
+                (orbit.longitude_deg + step * lon + 180.0).rem_euclid(360.0) - 180.0;
+            orbit.latitude_deg = (orbit.latitude_deg + step * lat).clamp(-90.0, 90.0);
+        }
+        return;
+    }
     for (key, preset) in [
         (KeyCode::F1, Pose::SURFACE),
         (KeyCode::F2, Pose::FLIGHT),
@@ -182,14 +291,26 @@ fn update_camera(
     radius: Res<SeaLevel>,
     mut camera: Single<(&mut OceanPlanetCamera, &mut Transform)>,
     mut atmosphere: Single<&mut Transform, (With<Atmosphere>, Without<OceanPlanetCamera>)>,
+    orbit: Option<Res<GeographyOrbit>>,
+    mut sun: Single<
+        &mut Transform,
+        (
+            With<DirectionalLight>,
+            Without<Atmosphere>,
+            Without<OceanPlanetCamera>,
+        ),
+    >,
 ) {
-    if pose.is_changed() {
-        let (eye, transform) = pose.camera(radius.0);
+    if pose.is_changed() || orbit.as_ref().is_some_and(|orbit| orbit.is_changed()) {
+        let (eye, transform) = pose.camera(radius.0, orbit.as_deref());
         // Keep render-space at the camera origin. The ocean uses the full f64
         // planet-fixed eye and the atmospheric center follows the render frame.
         atmosphere.translation = -eye.0.as_vec3();
         *camera.0 = eye;
         *camera.1 = transform;
+        if orbit.is_some() {
+            **sun = sun_transform(orbit.as_deref());
+        }
     }
 }
 
@@ -217,5 +338,23 @@ mod tests {
         assert!(parse("ocean --depth-m 0").is_err());
         assert!(parse("ocean --view seabed").is_err());
         assert!(parse("ocean --spawn palm-coast").is_err());
+    }
+
+    #[test]
+    fn geography_launch_keeps_orbit_and_surface_controls_separate() {
+        let parse = |args: &str| Launch::parse(args.split_whitespace().map(str::to_owned));
+        let launch =
+            parse("geography --seed 19 --latitude-deg 90 --longitude-deg -180 --archipelagos 8")
+                .unwrap();
+        assert_eq!(launch.planet.generation_version(), 2);
+        assert_eq!(launch.planet.geography().unwrap().counts().archipelagos, 8);
+        let orbit = launch.orbit.unwrap();
+        assert_eq!(orbit.latitude_deg, 90.0);
+        assert_eq!(launch.pose.altitude_m, Pose::ORBIT.altitude_m);
+        assert!(parse("geography --view surface").is_err());
+        assert!(parse("geography --latitude-deg NaN").is_err());
+        assert!(parse("geography --land-scale 5").is_err());
+        assert!(parse("ocean --archipelagos 8").is_err());
+        assert_eq!(parse("ocean").unwrap().planet.generation_version(), 1);
     }
 }
