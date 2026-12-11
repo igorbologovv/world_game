@@ -1216,6 +1216,48 @@ impl Population {
     pub(crate) fn update(&mut self, eye: &Eye, t: f64, terrain: &dyn Fn(DVec3, f64) -> (f64, f64)) -> Vec<CloudInstance> {
         let clock = std::time::Instant::now();
         self.frame += 1;
+        let (mut out, mut stats) = self.collect(eye, t, terrain, true);
+        // Keep the clouds that are largest on screen within the budget.
+        if out.len() > self.budget {
+            stats.budget_dropped = out.len() - self.budget;
+            out.select_nth_unstable_by(self.budget, |a, b| b.projected.total_cmp(&a.projected));
+            out.truncate(self.budget);
+        }
+        // Bound the caches: drop cells unused for a while.
+        if self.cells.len() > 60_000 {
+            let frame = self.frame;
+            self.cells.retain(|_, c| c.last_used + 120 > frame);
+        }
+        if self.terrain.len() > 200_000 {
+            self.terrain.clear();
+        }
+        stats.cells_cached = self.cells.len();
+        stats.min_ground_clearance = out.iter().map(|c| c.ground_clearance).min_by(f64::total_cmp);
+        for agl in out.iter().filter_map(|c| c.flat_cumulus_agl) {
+            let range = stats.flat_cumulus_agl.get_or_insert([agl, agl]);
+            *range = [range[0].min(agl), range[1].max(agl)];
+        }
+        stats.cpu_ms = clock.elapsed().as_secs_f32() * 1000.0;
+        self.stats = stats;
+        out.into_iter().map(|c| c.instance).collect()
+    }
+
+    /// Every instance that can shade the ground around the camera this
+    /// frame, inside or outside the view: the same clouds, placement and
+    /// presence as [`update`](Self::update) (presence depends only on the
+    /// eye distance), without frustum culling or the budget. Shadows of
+    /// clouds behind the camera then fall on visible ground, and clouds
+    /// keep their shadows while the camera turns. Returns the instances and
+    /// the CPU time in milliseconds. Call after `update` in the same frame.
+    pub(crate) fn casters(&mut self, eye: &Eye, t: f64, terrain: &dyn Fn(DVec3, f64) -> (f64, f64)) -> (Vec<CloudInstance>, f32) {
+        let clock = std::time::Instant::now();
+        let (out, _) = self.collect(eye, t, terrain, false);
+        (out.into_iter().map(|c| c.instance).collect(), clock.elapsed().as_secs_f32() * 1000.0)
+    }
+
+    /// Clouds of every tier in range of the eye; `cull` restricts them to
+    /// the view frustum.
+    fn collect(&mut self, eye: &Eye, t: f64, terrain: &dyn Fn(DVec3, f64) -> (f64, f64), cull: bool) -> (Vec<PlacedCloud>, PopulationStats) {
         let shared = self.establish(eye.position);
         let layers = shared.layers;
         let mut stats = PopulationStats::default();
@@ -1267,7 +1309,7 @@ impl Population {
                         // Cell visibility: frustum and horizon of a bounding sphere.
                         let world = rotation * (dir * layer_r);
                         let rel = world - eye.position;
-                        if !eye.sees(rel, margin) {
+                        if cull && !eye.sees(rel, margin) {
                             continue;
                         }
                         let top = layer_r + margin;
@@ -1281,7 +1323,7 @@ impl Population {
                         layouts.clear();
                         shared.cell_clouds(&key, tier, &cell, cluster, t, &mut layouts);
                         for l in &layouts {
-                            if let Some(inst) = self.place(eye, tier, l, rotation, &layer, tier_presence, terrain) {
+                            if let Some(inst) = self.place(eye, tier, l, rotation, &layer, tier_presence, terrain, cull) {
                                 stats.per_tier[index] += 1;
                                 if l.heading.is_some() {
                                     stats.bridges += 1;
@@ -1293,29 +1335,7 @@ impl Population {
                 }
             }
         }
-        // Keep the clouds that are largest on screen within the budget.
-        if out.len() > self.budget {
-            stats.budget_dropped = out.len() - self.budget;
-            out.select_nth_unstable_by(self.budget, |a, b| b.projected.total_cmp(&a.projected));
-            out.truncate(self.budget);
-        }
-        // Bound the caches: drop cells unused for a while.
-        if self.cells.len() > 60_000 {
-            let frame = self.frame;
-            self.cells.retain(|_, c| c.last_used + 120 > frame);
-        }
-        if self.terrain.len() > 200_000 {
-            self.terrain.clear();
-        }
-        stats.cells_cached = self.cells.len();
-        stats.min_ground_clearance = out.iter().map(|c| c.ground_clearance).min_by(f64::total_cmp);
-        for agl in out.iter().filter_map(|c| c.flat_cumulus_agl) {
-            let range = stats.flat_cumulus_agl.get_or_insert([agl, agl]);
-            *range = [range[0].min(agl), range[1].max(agl)];
-        }
-        stats.cpu_ms = clock.elapsed().as_secs_f32() * 1000.0;
-        self.stats = stats;
-        out.into_iter().map(|c| c.instance).collect()
+        (out, stats)
     }
 
     /// Place a cloud of the hierarchy for the camera at time `t`, with its
@@ -1331,6 +1351,7 @@ impl Population {
         layer: &Layer,
         tier_presence: f64,
         terrain: &dyn Fn(DVec3, f64) -> (f64, f64),
+        cull: bool,
     ) -> Option<PlacedCloud> {
         if l.life * tier_presence <= 0.003 {
             return None;
@@ -1341,7 +1362,7 @@ impl Population {
         let radius = bounds.size().as_dvec3().length() * (0.5 * l.scale);
         let nominal = world_dir * (RADIUS + l.agl) - eye.position;
         let tier_range = tier.instance_range(self.far_field);
-        if nominal.length() > tier_range + HIGH_GROUND_MARGIN + radius || !eye.sees(nominal, HIGH_GROUND_MARGIN + radius * 2.0) {
+        if nominal.length() > tier_range + HIGH_GROUND_MARGIN + radius || (cull && !eye.sees(nominal, HIGH_GROUND_MARGIN + radius * 2.0)) {
             return None;
         }
         // Local +Y up, local +X downwind (the archetypes' wind axis) with a
@@ -1361,7 +1382,7 @@ impl Population {
         let anchor = world_dir * anchor_radius;
         let center = DVec3::from_array(bounds.center().as_dvec3().to_array());
         let rel = anchor + basis * (center * l.scale) - eye.position;
-        if !eye.sees(rel, radius) {
+        if cull && !eye.sees(rel, radius) {
             return None;
         }
         // Clouds only a few pixels across would draw as dots: fade them out

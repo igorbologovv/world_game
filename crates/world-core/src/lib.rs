@@ -14,4 +14,6 @@ pub use inland_water::{LakeTile, RiverReach, WaterKind, WaterSample};
 #[cfg(feature = "runtime")]
 pub mod canopy;
 #[cfg(feature = "runtime")]
+pub mod cloud_light;
+#[cfg(feature = "runtime")]
 pub mod runtime;

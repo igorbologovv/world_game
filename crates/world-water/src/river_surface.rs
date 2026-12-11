@@ -37,6 +37,31 @@ pub(super) struct RiverMaterial {
     #[texture(0)]
     #[sampler(1)]
     pub(super) ripples: Handle<Image>,
+    // Colibri's cloud sunlight (world_core::cloud_light), bound once by
+    // `bind_cloud_light`; without it the fallbacks light as without clouds.
+    #[texture(2, dimension = "2d_array")]
+    #[sampler(3)]
+    pub(super) cloud_map: Option<Handle<Image>>,
+    #[texture(4, dimension = "2d_array")]
+    pub(super) cloud_irradiance: Option<Handle<Image>>,
+    #[texture(5, sample_type = "float", filterable = false)]
+    pub(super) cloud_layout: Option<Handle<Image>>,
+}
+
+/// Bind Colibri's cloud sunlight to the inland water material once.
+fn bind_cloud_light(
+    field: Option<Res<world_core::cloud_light::CloudSunlight>>,
+    material: Option<Res<InlandMaterial>>,
+    mut materials: ResMut<Assets<RiverMaterial>>,
+) {
+    let (Some(field), Some(material)) = (field, material) else { return };
+    if materials.get(&material.0).is_some_and(|m| m.cloud_layout.as_ref() != Some(&field.layout_texture)) {
+        if let Some(mut m) = materials.get_mut(&material.0) {
+            m.cloud_map = Some(field.map.clone());
+            m.cloud_irradiance = Some(field.irradiance.clone());
+            m.cloud_layout = Some(field.layout_texture.clone());
+        }
+    }
 }
 
 impl Material for RiverMaterial {
@@ -85,7 +110,8 @@ struct InlandPatches {
 pub(super) fn install(app: &mut App) {
     app.init_resource::<InlandPatches>()
         .add_systems(Startup, request.after(WorldReady))
-        .add_systems(Update, stream.after(WorldMovement));
+        .add_systems(Update, stream.after(WorldMovement))
+        .add_systems(PostUpdate, bind_cloud_light.after(world_core::cloud_light::CloudSunlightSystems));
 }
 
 fn request(
@@ -111,7 +137,7 @@ fn request(
             });
         })
         .load("textures/water/freshwater.ktx2");
-    commands.insert_resource(InlandMaterial(materials.add(RiverMaterial { ripples })));
+    commands.insert_resource(InlandMaterial(materials.add(RiverMaterial { ripples, cloud_map: None, cloud_irradiance: None, cloud_layout: None })));
 
     let heights = heights.clone();
     patches.catalog_task = Some(AsyncComputeTaskPool::get().spawn(async move {

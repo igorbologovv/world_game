@@ -4,6 +4,8 @@ import bevy_pbr::render::forward_io::VertexOutput;
 import bevy_pbr::render::mesh_view_bindings::{lights, view};
 import bevy_pbr::render::pbr_types::{PbrInput, pbr_input_new, STANDARD_MATERIAL_FLAGS_FOG_ENABLED_BIT};
 import bevy_pbr::render::pbr_functions::{calculate_view, apply_pbr_lighting, main_pass_post_lighting_processing};
+import super::cloud_sunlight::{cloud_light, cloud_pbr_lighting};
+import super::colibri_cloud_light::cloud_light_layout;
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(0)
 var terrain_albedo: texture_2d_array<f32>;
@@ -67,6 +69,14 @@ struct GroundCoverLayout {
 var<uniform> ground_cover_layout: GroundCoverLayout;
 @group(constants::MATERIAL_BIND_GROUP) @binding(25)
 var ground_cover_relief: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(26)
+var cloud_map: texture_2d_array<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(27)
+var cloud_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(28)
+var cloud_irradiance: texture_2d_array<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(29)
+var cloud_layout_texels: texture_2d<f32>;
 
 struct CoverSample {
     value: vec4<f32>,
@@ -827,7 +837,15 @@ fn fragment(input: VertexOutput) -> TerrainFragmentOutput {
         pbr_input.material.reflectance = mix(pbr_input.material.reflectance, vec3<f32>(0.16), cover);
         pbr_input.N = normalize(mix(shaded_normal, forest_normal, cover));
     }
-    let lit = apply_pbr_lighting(pbr_input);
+    // Shared cloud sunlight: direct sun through the clouds toward it, skylight
+    // through the clouds overhead, and the sunlight they scatter down.
+    let cloud_layout = cloud_light_layout(cloud_layout_texels);
+    var cloud = cloud_light(cloud_map, cloud_irradiance, cloud_sampler, cloud_layout, input.world_position.xyz);
+    if cloud_layout.axis_x.w > 1.5 {
+        // IGOR_CLOUD_LIGHT_DEBUG=2: no direct sun anywhere.
+        cloud.direct = 0.0;
+    }
+    let lit = cloud_pbr_lighting(pbr_input, cloud, cloud_layout);
     var final_color = main_pass_post_lighting_processing(pbr_input, lit);
     if point_transition.z > 0.5 {
         // The distant mesh never underlays point tiles. Match its illumination
@@ -884,8 +902,9 @@ fn fragment(input: VertexOutput) -> TerrainFragmentOutput {
             + vec3<f32>(0.78, 0.57, 0.34) * sun_glow * 0.32;
         let half_vector = (sun + toward_eye) / max(length(sun + toward_eye), 0.000001);
         let glint = pow(max(dot(direction, half_vector), 0.0), 96.0) * 0.32;
-        let water = (mix(body * (0.50 + 0.50 * ndl), sky, fresnel)
-            + vec3<f32>(1.0, 0.86, 0.70) * glint)
+        // Clouds hide the sun from the water body and its glint.
+        let water = (mix(body * (0.50 + 0.50 * ndl * cloud.direct), sky, fresnel)
+            + vec3<f32>(1.0, 0.86, 0.70) * glint * cloud.direct)
             * point_transition.y * mix(0.055, 1.0, daylight);
         final_color = mix(final_color, vec4<f32>(water, 1.0), orbit_blend);
     }
@@ -903,6 +922,10 @@ fn fragment(input: VertexOutput) -> TerrainFragmentOutput {
         }
         let diagnostic_blend = smoothstep(650.0, 1450.0, forest_distance);
         final_color = mix(final_color, vec4<f32>(debug_color, 1.0), diagnostic_blend);
+    }
+    if cloud_layout.axis_x.w > 0.5 && cloud_layout.axis_x.w < 1.5 {
+        // IGOR_CLOUD_LIGHT_DEBUG=1: the field itself.
+        final_color = vec4<f32>(cloud.direct, cloud.sky, 4.0 * cloud.scattered, 1.0);
     }
     var output: TerrainFragmentOutput;
     output.color = final_color;

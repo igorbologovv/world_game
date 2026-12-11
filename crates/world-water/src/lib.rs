@@ -1,6 +1,7 @@
 #![warn(missing_docs)]
 //! Igor point ocean and independent inland water surfaces.
 
+mod cloud_light;
 mod ocean;
 mod river_surface;
 mod wetlands;

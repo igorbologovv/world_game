@@ -26,6 +26,7 @@ pub use clouds::{CloudTreeDiagnostics, CloudTreeReport, PopulationReport};
 use surface_materials::SurfaceTextures;
 use world_core::{
     canopy::{CanopyLayout, ForestCanopy, GroundCoverAtlas, GroundCoverLayout},
+    cloud_light::{CloudSunlight, CloudSunlightSystems},
     planet::{RADIUS, WATER_SURFACE_ELEVATION},
     runtime::{GridCell, PlanetRoot, ReferenceFrames, WorldCamera, WorldMovement, WorldReady},
 };
@@ -53,6 +54,7 @@ impl Plugin for TerrainPlugin {
             .add_systems(Update, update_canopy)
             .add_systems(Update, update_ground_cover)
             .add_systems(Update, sync_point_exposure)
+            .add_systems(PostUpdate, update_cloud_sunlight.after(CloudSunlightSystems))
             .add_systems(Update, terrain_surface::stream.after(WorldMovement));
     }
 }
@@ -108,6 +110,16 @@ struct TerrainMaterial {
     ground_cover_layout: GroundCoverLayout,
     #[texture(25)]
     ground_cover_relief: Option<Handle<Image>>,
+    // Shared planetary cloud sunlight (world_core::cloud_light).
+    #[texture(26, dimension = "2d_array")]
+    #[sampler(27)]
+    cloud_map: Option<Handle<Image>>,
+    #[texture(28, dimension = "2d_array")]
+    cloud_irradiance: Option<Handle<Image>>,
+    /// Colibri's layout texture (six `Rgba32Float` texels); the 1x1
+    /// fallback reads as an inactive field.
+    #[texture(29, sample_type = "float", filterable = false)]
+    cloud_layout: Option<Handle<Image>>,
 }
 
 impl TerrainMaterial {
@@ -161,6 +173,28 @@ impl TerrainMaterial {
             ground_cover_globe: None,
             ground_cover_layout: GroundCoverLayout::default(),
             ground_cover_relief: None,
+            cloud_map: None,
+            cloud_irradiance: None,
+            cloud_layout: None,
+        }
+    }
+}
+
+/// Copy this frame's cloud sunlight layout (and once, the textures) into
+/// the terrain material.
+fn update_cloud_sunlight(
+    field: Option<Res<CloudSunlight>>,
+    terrain: Option<Res<terrain_surface::TerrainSurface>>,
+    mut materials: ResMut<Assets<TerrainMaterial>>,
+) {
+    let (Some(field), Some(terrain)) = (field, terrain) else { return };
+    // The handles are bound once; Colibri rewrites the textures every frame.
+    let stale = materials.get(&terrain.material).is_some_and(|m| m.cloud_layout.as_ref() != Some(&field.layout_texture));
+    if stale {
+        if let Some(mut material) = materials.get_mut(&terrain.material) {
+            material.cloud_layout = Some(field.layout_texture.clone());
+            material.cloud_map = Some(field.map.clone());
+            material.cloud_irradiance = Some(field.irradiance.clone());
         }
     }
 }

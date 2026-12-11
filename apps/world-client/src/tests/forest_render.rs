@@ -633,7 +633,7 @@ fn verify_shared_depth(app: &mut App, target: &Handle<Image>, eye: DVec3, focus:
     app.world_mut().entity_mut(occluder).despawn();
 }
 
-fn wait_for_forest(app: &mut App) {
+pub(super) fn wait_for_forest(app: &mut App) {
     let start = Instant::now();
     render_frame(app);
     while !forest_drawn(app) {
@@ -784,7 +784,7 @@ fn capture(app: &mut App, target: &Handle<Image>, output: &std::path::Path, labe
     assert!(path.metadata().unwrap().len() > 1_000, "{path:?}");
 }
 
-fn set_camera(world: &mut World, up: DVec3, height: f64, tilt: f64) {
+pub(super) fn set_camera(world: &mut World, up: DVec3, height: f64, tilt: f64) {
     let ground = world.resource::<SurfaceHeights>().sample(up).unwrap();
     let root = world.resource::<PlanetRoot>().entity();
     let (cell, translation) = world

@@ -35,6 +35,7 @@ pub(super) fn install(app: &mut App) {
         .add_systems(Startup, spawn.after(WorldReady))
         .add_systems(Update, select_renderer);
     volumetric::install(app);
+    tree::insert_sunlight(app);
     if tree {
         tree::install(app);
     }

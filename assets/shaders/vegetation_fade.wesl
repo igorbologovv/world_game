@@ -6,9 +6,17 @@ import bevy_pbr::render::forward_io::{VertexOutput, FragmentOutput};
 import bevy_pbr::render::mesh_view_bindings::view;
 import bevy_pbr::render::pbr_types::STANDARD_MATERIAL_FLAGS_UNLIT_BIT;
 import bevy_pbr::render::pbr_fragment::pbr_input_from_standard_material;
-import bevy_pbr::render::pbr_functions::{alpha_discard, apply_pbr_lighting, main_pass_post_lighting_processing};
+import bevy_pbr::render::pbr_functions::{alpha_discard, main_pass_post_lighting_processing};
+import super::cloud_sunlight::{cloud_light, cloud_pbr_lighting};
+import super::colibri_cloud_light::cloud_light_layout;
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(100) var<uniform> coverage: vec4<f32>;
+
+// Colibri's cloud sunlight (world_core::cloud_light), bound once.
+@group(constants::MATERIAL_BIND_GROUP) @binding(110) var cloud_map: texture_2d_array<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(111) var cloud_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(112) var cloud_irradiance: texture_2d_array<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(113) var cloud_layout_texels: texture_2d<f32>;
 @if(TREE_CROWN)
 @group(constants::MATERIAL_BIND_GROUP) @binding(101) var<uniform> crown_frame: vec2<f32>;
 
@@ -40,7 +48,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             }
             shade_broadleaf(&pbr, point, sun, 1.0);
         }
-        color = apply_pbr_lighting(pbr);
+        let field = cloud_light_layout(cloud_layout_texels);
+        let light = cloud_light(cloud_map, cloud_irradiance, cloud_sampler, field, in.world_position.xyz);
+        color = cloud_pbr_lighting(pbr, light, field);
     }
     return FragmentOutput(main_pass_post_lighting_processing(pbr, color));
 }

@@ -1,6 +1,7 @@
 //! Shared vegetation models, material integration, and biome placement rules.
 pub(crate) mod canopy;
 mod presentation;
+mod cloud_light;
 mod debug;
 mod fern;
 mod ground_cover;
@@ -51,12 +52,34 @@ type FoliageMaterial = ExtendedMaterial<StandardMaterial, Wind>;
 struct Wind {
     #[uniform(100)]
     coverage: Vec4,
+    // Colibri's cloud sunlight (world_core::cloud_light), bound once by
+    // `cloud_light::bind`; without it the fallbacks light as without clouds.
+    #[texture(110, dimension = "2d_array")]
+    #[sampler(111)]
+    cloud_map: Option<Handle<Image>>,
+    #[texture(112, dimension = "2d_array")]
+    cloud_irradiance: Option<Handle<Image>>,
+    #[texture(113, sample_type = "float", filterable = false)]
+    cloud_layout: Option<Handle<Image>>,
 }
+
+impl cloud_light::CloudLit for Wind {
+    fn cloud_handles(&mut self) -> [&mut Option<Handle<Image>>; 3] {
+        [&mut self.cloud_map, &mut self.cloud_irradiance, &mut self.cloud_layout]
+    }
+    fn cloud_layout(&self) -> Option<&Handle<Image>> {
+        self.cloud_layout.as_ref()
+    }
+}
+
 
 impl Default for Wind {
     fn default() -> Self {
         Self {
             coverage: Vec4::new(0.0, 1.0, 0.0, 0.0),
+            cloud_map: None,
+            cloud_irradiance: None,
+            cloud_layout: None,
         }
     }
 }
@@ -149,6 +172,10 @@ impl Plugin for ProceduralForestPlugin {
         ))
         .init_resource::<VegetationSettings>()
         .init_resource::<streaming::ForestStream>()
+        .add_systems(
+            PostUpdate,
+            (cloud_light::bind::<Wind>, cloud_light::bind::<lod::BarkFade>).after(world_core::cloud_light::CloudSunlightSystems),
+        )
         .add_systems(Startup, debug::spawn)
         .add_systems(Update, streaming::stream.after(WorldMovement))
         .add_systems(Update, debug::update.after(fern::FernStreaming));

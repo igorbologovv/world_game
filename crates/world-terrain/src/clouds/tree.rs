@@ -34,6 +34,9 @@
 //! `resolution=full`, `multiscatter=0`, and `transition=0`.
 
 mod population;
+mod sunlight;
+
+pub(super) use sunlight::insert_resource as insert_sunlight;
 
 use std::sync::{Arc, Mutex};
 
@@ -116,6 +119,13 @@ pub struct CloudTreeReport {
     pub population: PopulationReport,
     /// Renderer statistics of the last drawn frame.
     pub renderer: CloudStats,
+    /// Shared cloud sunlight field of the last baked frame.
+    pub sunlight: Option<igor_renderer::cloud_tree::SunlightStats>,
+    /// Instances in range of the camera that shade the ground, inside or
+    /// outside the view (the sunlight field's casters).
+    pub casters: usize,
+    /// CPU time of placing those casters in milliseconds.
+    pub caster_ms: f32,
 }
 
 /// Public copy of the population counters.
@@ -175,6 +185,8 @@ struct TreePopulation {
     population: Population,
     prototypes: Arc<Vec<Arc<CloudField>>>,
     instances: Vec<CloudInstance>,
+    /// Every instance in range, for the sunlight field.
+    casters: Vec<CloudInstance>,
     last_log: f64,
     terrain_revision: Option<u64>,
     /// Latest far field and its orientation this frame.
@@ -199,8 +211,9 @@ pub(super) fn install(app: &mut App) {
     let diagnostics = CloudTreeDiagnostics::default();
     app.insert_resource(config)
         .insert_resource(diagnostics.clone())
-        .insert_resource(TreePopulation { population, prototypes, instances: Vec::new(), last_log: 0.0, terrain_revision: None, far: None, far_orientation: igor_renderer::glam::Quat::IDENTITY })
+        .insert_resource(TreePopulation { population, prototypes, instances: Vec::new(), casters: Vec::new(), last_log: 0.0, terrain_revision: None, far: None, far_orientation: igor_renderer::glam::Quat::IDENTITY })
         .add_systems(PostUpdate, populate.after(CameraMotion));
+    sunlight::install(app);
     if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
         render_app
             .insert_resource(diagnostics)
@@ -225,6 +238,7 @@ fn populate(
     mut state: ResMut<TreePopulation>,
 ) {
     state.instances.clear();
+    state.casters.clear();
     state.far = None;
     if *mode != CloudMode::Tree {
         diagnostics.0.lock().expect("cloud diagnostics").instances = 0;
@@ -262,6 +276,10 @@ fn populate(
         state.terrain_revision = revision;
     }
     state.instances = state.population.update(&eye, t, &sample);
+    let mut caster_ms = 0.0;
+    if sunlight::enabled() {
+        (state.casters, caster_ms) = state.population.casters(&eye, t, &sample);
+    }
     let water = world_core::planet::WATER_SURFACE_ELEVATION;
     let terrain = heights.as_deref().cloned();
     let ground: GroundFn = Arc::new(move |dir| terrain.as_ref().and_then(|h| h.sample(dir)).unwrap_or(water).max(water));
@@ -277,12 +295,15 @@ fn populate(
         let mut shared = diagnostics.0.lock().expect("cloud diagnostics");
         shared.instances = state.instances.len();
         shared.population = report;
-        shared.renderer
+        shared.casters = state.casters.len();
+        shared.caster_ms = caster_ms;
+        *shared
     };
     let now = time.elapsed_secs_f64();
     if config.stats && now - state.last_log >= 2.0 {
         state.last_log = now;
-        log_report(eye.position.length() - RADIUS, state.instances.len(), &report, &renderer);
+        log_report(eye.position.length() - RADIUS, state.instances.len(), &report, &renderer.renderer);
+        info!("Cloud sunlight: {}", sunlight::describe(renderer.sunlight, renderer.casters, renderer.caster_ms));
     }
 }
 

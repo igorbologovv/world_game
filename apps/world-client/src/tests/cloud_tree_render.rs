@@ -81,6 +81,11 @@ fn cloud_tree_planetary_sweep() {
             .set(WindowPlugin { primary_window: None, exit_condition: ExitCondition::DontExit, ..default() }),
     );
     install_world(&mut app, assets, PALM_COAST_REGION);
+    // `CLOUD_GPU_PASSES=1` reports Bevy's per-pass GPU times for each pose.
+    let gpu_passes = std::env::var("CLOUD_GPU_PASSES").as_deref() == Ok("1");
+    if gpu_passes {
+        app.add_plugins(bevy::render::diagnostic::RenderDiagnosticsPlugin);
+    }
     let sun_seconds = std::env::var("CLOUD_SUN_SECONDS").ok().map(|s| s.parse::<f64>().expect("CLOUD_SUN_SECONDS"));
     let sun_step = std::env::var("CLOUD_SUN_STEP").ok().map_or(0.0, |s| s.parse::<f64>().expect("CLOUD_SUN_STEP"));
     assert!(sun_step == 0.0 || sun_seconds.is_some(), "CLOUD_SUN_STEP needs CLOUD_SUN_SECONDS");
@@ -114,7 +119,7 @@ fn cloud_tree_planetary_sweep() {
     // The shoreline is about 9.2 km from the Palm Coast spawn toward its
     // look target; beyond it is open ocean.
     let case = std::env::var("CLOUD_CASE").ok();
-    let cases: [(&str, f64, f64, f64, Option<f64>); 9] = [
+    let cases: [(&str, f64, f64, f64, Option<f64>); 10] = [
         ("01-ground", 0.0, 40.0, 0.16, None),
         ("02-ground-horizon", 0.0, 40.0, 0.04, None),
         ("03-ocean", 15_000.0, 25.0, 0.07, None),
@@ -124,6 +129,8 @@ fn cloud_tree_planetary_sweep() {
         ("07-high-altitude", 0.0, 34_000.0, -0.5, None),
         ("08-near-space", 0.0, 400_000.0, -0.75, None),
         ("09-orbit", 0.0, 11_000_000.0, -1.0, None),
+        // Cloud shadows on the land below (lighting validation).
+        ("10-top-down", 0.0, 12_000.0, -1.0, None),
     ];
     let mut table = Vec::new();
     for (name, distance, altitude, tilt, sun) in cases {
@@ -210,6 +217,24 @@ fn cloud_tree_planetary_sweep() {
         );
         println!("{line}");
         table.push(line);
+        let light = r.sunlight.map_or("cloud sunlight off".to_owned(), |l| {
+            format!("cloud sunlight: casters {} entries {} max depth {:.2} bake CPU {:.2} ms GPU {:.3} ms | caster collection {:.2} ms", l.casters, l.entries, l.max_depth, l.cpu_ms, l.gpu_ms.unwrap_or(f32::NAN), r.caster_ms)
+        });
+        println!("{name:18} | {light}");
+        table.push(format!("{name:18} | {light}"));
+        if gpu_passes {
+            let store = app.world().resource::<bevy::diagnostic::DiagnosticsStore>();
+            let mut passes: Vec<_> = store
+                .iter()
+                .filter(|d| d.path().as_str().ends_with("/elapsed_gpu"))
+                .filter_map(|d| Some((d.path().as_str().trim_start_matches("render/").trim_end_matches("/elapsed_gpu").to_owned(), d.average()?)))
+                .collect();
+            passes.sort_by(|a, b| a.0.cmp(&b.0));
+            let total: f64 = passes.iter().filter(|(p, _)| !p.contains('/')).map(|(_, ms)| ms).sum();
+            let line = format!("{name:18} | GPU passes total {total:.2} ms | {}", passes.iter().map(|(p, ms)| format!("{p} {ms:.3}")).collect::<Vec<_>>().join(", "));
+            println!("{line}");
+            table.push(line);
+        }
         let clearance = format!("{name:18} | terrain clearance {:?} m | flat cumulus AGL {:?} m", r.population.min_ground_clearance, r.population.flat_cumulus_agl);
         println!("{clearance}");
         table.push(clearance);
@@ -222,6 +247,28 @@ fn cloud_tree_planetary_sweep() {
                 capture(&mut app, &target, output.join(format!("{name}-sun-{frame:02}.png")));
             }
         } else {
+            capture(&mut app, &target, output.join(format!("{name}.png")));
+        }
+    }
+
+    if case.as_deref() == Some("woodland") {
+        // Cloud sunlight on the forest, ground cover and terrain of the
+        // boreal valley used by the forest captures.
+        let woodland = bevy::math::DVec3::new(-0.36285174347169147, 0.8249897523299634, 0.43327880263186114);
+        for (name, height, tilt) in [("woodland-grazing", 320.0, 0.16), ("woodland-handoff", 1_700.0, 0.78), ("woodland-ground", 2.2, 0.025)] {
+            super::forest_render::set_camera(app.world_mut(), woodland, height, tilt);
+            if height < 5.0 {
+                super::forest_render::wait_for_forest(&mut app);
+            }
+            settle(&mut app);
+            for _ in 0..60 {
+                render_frame(&mut app);
+            }
+            let r = report(&app);
+            let light = r.sunlight.map_or("off".to_owned(), |l| format!("casters {} max depth {:.1} GPU {:.3} ms", l.casters, l.max_depth, l.gpu_ms.unwrap_or(f32::NAN)));
+            let line = format!("{name} | instances {} | cloud sunlight {light} | span {:.2} ms", r.instances, r.renderer.gpu.map_or(0.0, |g| g.span_ms));
+            println!("{line}");
+            table.push(line);
             capture(&mut app, &target, output.join(format!("{name}.png")));
         }
     }

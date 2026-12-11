@@ -84,6 +84,7 @@ pub(super) fn install(app: &mut App) {
         info!("Colibri diagnostic: ocean renderer disabled");
         return;
     }
+    crate::cloud_light::install(app);
     let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
         return;
     };
@@ -459,6 +460,8 @@ fn draw<const DISTANT: bool>(
     queue: Res<RenderQueue>,
     mut ctx: RenderContext,
     mut state: ResMut<RenderOcean>,
+    cloud_field: Res<crate::cloud_light::RenderCloudSunlight>,
+    images: Res<bevy::render::render_asset::RenderAssets<bevy::render::texture::GpuImage>>,
 ) {
     if frame.camera != Some(view.entity()) {
         return;
@@ -589,6 +592,7 @@ fn draw<const DISTANT: bool>(
     let diagnostics = recorder.as_deref();
     let encoder = ctx.command_encoder();
     let timer = diagnostics.time_span(encoder, "igor_ocean_prepare");
+    renderer.set_cloud_light(crate::cloud_light::light(&cloud_field, &images));
     let prepared = renderer.prepare_with_atmosphere(
         gpu,
         &queue,

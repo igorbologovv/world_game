@@ -109,6 +109,7 @@ impl Plugin for FernPlugin {
         app.init_resource::<FernSettings>()
             .init_resource::<FernWorld>()
             .add_plugins(MaterialPlugin::<BatchMaterial> { ..default() })
+            .add_systems(PostUpdate, super::cloud_light::bind::<BatchFade>.after(world_core::cloud_light::CloudSunlightSystems))
             .add_systems(Startup, assets::request)
             .add_systems(
                 Update,
@@ -128,7 +129,26 @@ type Mask = (u8, u8);
 struct BatchFade {
     #[uniform(100)]
     masks: MaskArray,
+    // Colibri's cloud sunlight (world_core::cloud_light), bound once by
+    // `cloud_light::bind`; without it the fallbacks light as without clouds.
+    #[texture(110, dimension = "2d_array")]
+    #[sampler(111)]
+    cloud_map: Option<Handle<Image>>,
+    #[texture(112, dimension = "2d_array")]
+    cloud_irradiance: Option<Handle<Image>>,
+    #[texture(113, sample_type = "float", filterable = false)]
+    cloud_layout: Option<Handle<Image>>,
 }
+
+impl super::cloud_light::CloudLit for BatchFade {
+    fn cloud_handles(&mut self) -> [&mut Option<Handle<Image>>; 3] {
+        [&mut self.cloud_map, &mut self.cloud_irradiance, &mut self.cloud_layout]
+    }
+    fn cloud_layout(&self) -> Option<&Handle<Image>> {
+        self.cloud_layout.as_ref()
+    }
+}
+
 
 impl MaterialExtension for BatchFade {
     fn fragment_shader() -> ShaderRef {
@@ -335,6 +355,9 @@ fn make_chunk(
         base: models.card_material.clone(),
         extension: BatchFade {
             masks: [Vec4::ZERO; MAX_PLANTS / 2],
+            cloud_map: None,
+            cloud_irradiance: None,
+            cloud_layout: None,
         },
     });
     let entity = root

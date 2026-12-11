@@ -24,6 +24,7 @@ pub(super) fn geometry(mesh:&MeshBuilder,spacing:f32,max_points:usize)->Arc<Plan
 struct Frame{camera:Option<Entity>,eye:DVec3,patches:Vec<PlantPatch>,clusters:Vec<PlantPatch>,sun:Vec3,time:f32,debug:bool}
 pub(super) fn install(app:&mut App){
  if !enabled()&&!insects::bees_enabled()&&!insects::dragonflies_enabled()&&!birds::enabled(){return;}
+ super::cloud_light::install(app);
  if let Some(render)=app.get_sub_app_mut(RenderApp){
   render.init_resource::<Frame>().add_systems(ExtractSchedule,extract).add_systems(
    Core3d,draw.in_set(Core3dSystems::MainPass).after(main_opaque_pass_3d).after(OpaquePointRendering).before(main_transparent_pass_3d));
@@ -64,7 +65,8 @@ fn extract(mut frame:ResMut<Frame>,
 #[derive(Default)]
 struct State{renderer:Option<PlantRenderer>,failed:bool,last_report:Option<std::time::Instant>,last_error:Option<std::time::Instant>}
 fn draw(view:ViewQuery<(&ExtractedCamera,&ExtractedView,&ViewTarget,&ViewDepthStencilTexture,&Msaa,Option<&TemporalJitter>,Option<&MainPassResolutionOverride>)>,
- frame:Res<Frame>,device:Res<RenderDevice>,queue:Res<RenderQueue>,mut ctx:RenderContext,mut state:Local<State>){
+ frame:Res<Frame>,device:Res<RenderDevice>,queue:Res<RenderQueue>,mut ctx:RenderContext,mut state:Local<State>,
+ cloud_field:Res<super::cloud_light::RenderCloudSunlight>,images:Res<bevy::render::render_asset::RenderAssets<bevy::render::texture::GpuImage>>){
  if frame.camera!=Some(view.entity())||(frame.patches.is_empty()&&frame.clusters.is_empty())||state.failed{return;}
  let (camera,view,color,depth,msaa,jitter,resolution)=view.into_inner();
  let viewport=Viewport::from_viewport_and_override(camera.viewport.as_ref(),resolution);
@@ -87,6 +89,7 @@ fn draw(view:ViewQuery<(&ExtractedCamera,&ExtractedView,&ViewTarget,&ViewDepthSt
  let recorder=ctx.diagnostic_recorder();let diagnostics=recorder.as_deref();
  let state=&mut *state;
  let renderer=state.renderer.as_mut().unwrap();
+ renderer.set_cloud_light(super::cloud_light::light(&cloud_field,&images));
  let encoder=ctx.command_encoder();
  let timer=diagnostics.time_span(encoder,"igor_plant_prepare");
  let ground=(!frame.clusters.is_empty()).then(|| {

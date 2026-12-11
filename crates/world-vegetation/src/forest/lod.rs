@@ -112,7 +112,26 @@ pub(super) fn smoothstep(start: f32, end: f32, value: f32) -> f32 {
 pub(super) struct BarkFade {
     #[uniform(100)]
     coverage: Vec4,
+    // Colibri's cloud sunlight (world_core::cloud_light), bound once by
+    // `cloud_light::bind`; without it the fallbacks light as without clouds.
+    #[texture(110, dimension = "2d_array")]
+    #[sampler(111)]
+    cloud_map: Option<Handle<Image>>,
+    #[texture(112, dimension = "2d_array")]
+    cloud_irradiance: Option<Handle<Image>>,
+    #[texture(113, sample_type = "float", filterable = false)]
+    cloud_layout: Option<Handle<Image>>,
 }
+
+impl super::cloud_light::CloudLit for BarkFade {
+    fn cloud_handles(&mut self) -> [&mut Option<Handle<Image>>; 3] {
+        [&mut self.cloud_map, &mut self.cloud_irradiance, &mut self.cloud_layout]
+    }
+    fn cloud_layout(&self) -> Option<&Handle<Image>> {
+        self.cloud_layout.as_ref()
+    }
+}
+
 
 impl MaterialExtension for BarkFade {
     fn fragment_shader() -> ShaderRef {
@@ -128,6 +147,9 @@ pub(super) fn dither_material(base: StandardMaterial, low: u8, high: u8) -> Bark
         base,
         extension: BarkFade {
             coverage: Vec4::new(coverage(low), coverage(high), 0.0, 0.0),
+            cloud_map: None,
+            cloud_irradiance: None,
+            cloud_layout: None,
         },
     }
 }

@@ -83,6 +83,7 @@ fn clear_native(
 }
 pub(super) fn install(app: &mut App) {
     app.init_resource::<ForestRenderStats>();
+    super::cloud_light::install(app);
     if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
         render_app
             .init_resource::<ForestFrame>()
@@ -550,6 +551,8 @@ fn draw_forest(
     device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
     frame: Res<ForestFrame>,
+    cloud_field: Res<super::cloud_light::RenderCloudSunlight>,
+    images: Res<bevy::render::render_asset::RenderAssets<bevy::render::texture::GpuImage>>,
 ) {
     if Some(view.entity()) != frame.camera {
         return;
@@ -614,6 +617,7 @@ fn draw_forest(
             }
         }
         if let Some(point)=state.point.as_mut() {
+            point.set_cloud_light(super::cloud_light::light(&cloud_field,&images));
             // Choose the reference axes independently of frustum culling.
             // The point planner applies the viewport and includes sun-space casters.
             let (&first_key,first)=frame.chunks.iter().min_by(|(_,a),(_,b)|{

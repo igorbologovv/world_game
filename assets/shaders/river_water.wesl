@@ -2,11 +2,17 @@ import bevy_pbr::render::forward_io::{Vertex, decompress_vertex};
 import bevy_pbr::render::mesh_functions::get_world_from_local;
 import bevy_pbr::render::mesh_view_bindings as bindings;
 import bevy_pbr::render::view_transformations::position_world_to_clip;
+import super::colibri_cloud_light::{cloud_light_layout, cloud_light_sample, cloud_downwelling};
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(0)
 var ripple_texture: texture_2d<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(1)
 var ripple_sampler: sampler;
+// Colibri's cloud sunlight (world_core::cloud_light).
+@group(constants::MATERIAL_BIND_GROUP) @binding(2) var cloud_map: texture_2d_array<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(3) var cloud_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(4) var cloud_irradiance: texture_2d_array<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(5) var cloud_layout_texels: texture_2d<f32>;
 
 struct InlandVertex {
     @builtin(position) clip: vec4<f32>,
@@ -109,20 +115,24 @@ fn fragment(mesh: InlandVertex) -> @location(0) vec4<f32> {
         sun_color = (*light).color.rgb * bindings::view.exposure;
         sun_up = dot(up, sun);
     }
+    // Clouds take the direct sun from the glint and dim the light the
+    // water body scatters (sky, direct and cloud-scattered sun).
+    let cloud = cloud_light_sample(cloud_map, cloud_irradiance, cloud_sampler, cloud_light_layout(cloud_layout_texels), mesh.world);
+    let downwelling = cloud_downwelling(cloud);
     let daylight = mix(0.11, 1.0, smoothstep(-0.12, 0.63, sun_up));
     let reflection = reflect(-eye, surface);
     let sky_height = smoothstep(0.0, 0.91, dot(reflection, up));
     let sky_horizon = mix(vec3<f32>(0.26, 0.38, 0.43), vec3<f32>(0.21, 0.28, 0.23), select(0.0, 1.0, wetland));
     let sky = mix(sky_horizon, vec3<f32>(0.067, 0.173, 0.33), sky_height) * daylight;
     let glint = pow(max(dot(reflection, sun), 0.0), select(190.0, 350.0, wetland));
-    let sunlit = min(sun_color * glint * smoothstep(0.0, 0.14, sun_up) * 0.14, vec3<f32>(2.2));
+    let sunlit = min(sun_color * glint * smoothstep(0.0, 0.14, sun_up) * 0.14, vec3<f32>(2.2)) * cloud.direct;
 
     let opacity = clamp(1.0 - (1.0 - fresnel) * clarity, 0.0, 1.0);
     // Standard alpha compositing leaves the real terrain visible through the
     // shallows, including the wet gravel, mud, rocks and vegetation on the bed.
-    let scatter = body * daylight * (1.0 - clarity);
+    let scatter = body * daylight * downwelling * (1.0 - clarity);
     let reflected = (sky * fresnel + sunlit * (0.12 + 0.88 * fresnel));
     let color = (scatter + reflected) / max(opacity, 0.045);
-    let whitewater = vec3<f32>(0.56, 0.66, 0.61) * daylight;
+    let whitewater = vec3<f32>(0.56, 0.66, 0.61) * daylight * downwelling;
     return vec4<f32>(mix(color, whitewater, foam), coverage * mix(opacity, 0.94, foam));
 }
