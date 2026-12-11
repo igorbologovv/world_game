@@ -44,6 +44,8 @@ const SHELF_STEPS: [f32; 2] = [2.0, 16.0];
 struct Atlas {
     size: [u32; 2],
     texels: Vec<[f32; 2]>,
+    // Native topology remains separate from the resampled depth atlas.
+    marine_domain: Option<([u32; 2], Vec<f32>)>,
 }
 
 struct Shelf {
@@ -200,7 +202,11 @@ fn globe_atlas(planet: &Planet, side: u32) -> Atlas {
             ]);
         }
     }
-    Atlas { size, texels }
+    let marine_domain = planet.geography().map(|geography| {
+        let (size, field) = geography.marine_lattice();
+        (size, field.to_vec())
+    });
+    Atlas { size, texels, marine_domain }
 }
 
 fn extract_ocean_planet(
@@ -270,6 +276,7 @@ fn load_atlas(path: &Path, heights: &SurfaceHeights) -> Option<Atlas> {
     Some(Atlas {
         size: [mask.width(), mask.height()],
         texels,
+        marine_domain: None,
     })
 }
 
@@ -635,14 +642,18 @@ fn draw<const DISTANT: bool>(
     let mut state_shelf = state.shelf.take();
     let mut water_distance = state.water_distance.take();
     let renderer = state.renderer.get_or_insert_with(|| {
-        OceanRenderer::new(
+        let mut renderer = OceanRenderer::new(
             gpu,
             &queue,
             Bathymetry {
                 size: atlas.size,
                 texels: &atlas.texels,
             },
-        )
+        );
+        if let Some((size, field)) = &atlas.marine_domain {
+            renderer.set_marine_domain(gpu, &queue, *size, field);
+        }
+        renderer
     });
     if let Some(shelf) = frame.shelf.as_ref().filter(|_| !DISTANT) {
         if state_shelf
