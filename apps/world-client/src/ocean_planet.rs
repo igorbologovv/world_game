@@ -14,7 +14,7 @@ use world_terrain::OrbitalGeographyPlugin;
 use world_water::{OceanPlanetCamera, OceanPlanetPlugin};
 
 pub(super) const USAGE: &str = "Usage: world-client --planet ocean [--seed N] [--depth-m M] [--view surface|flight|orbit]\n\
-                               world-client --planet geography [--seed N] [--depth-m M] [--view orbit] \
+                               world-client --planet geography [--seed N] [--depth-m M] [--view orbit|continental|regional] \
                                [--latitude-deg DEG] [--longitude-deg DEG] [--land-scale S] \
                                [--coast-roughness S] [--archipelagos N]";
 
@@ -59,6 +59,14 @@ impl Pose {
     };
     pub(super) const ORBIT: Self = Self {
         altitude_m: 6_500_000.0,
+        tilt_deg: -90.0,
+    };
+    const CONTINENTAL: Self = Self {
+        altitude_m: 2_250_000.0,
+        tilt_deg: -90.0,
+    };
+    const REGIONAL: Self = Self {
+        altitude_m: 1_150_000.0,
         tilt_deg: -90.0,
     };
 
@@ -120,6 +128,8 @@ impl Launch {
                         "surface" if !geography_enabled => Pose::SURFACE,
                         "flight" if !geography_enabled => Pose::FLIGHT,
                         "orbit" => Pose::ORBIT,
+                        "continental" if geography_enabled => Pose::CONTINENTAL,
+                        "regional" if geography_enabled => Pose::REGIONAL,
                         _ => {
                             return Err(format!("Unsupported view {value} for the selected planet"))
                         }
@@ -201,7 +211,10 @@ pub(super) fn install(app: &mut App, launch: Launch) {
     );
     if let Some(orbit) = launch.orbit {
         app.insert_resource(orbit)
-            .add_plugins(OrbitalGeographyPlugin(launch.planet.clone()));
+            .add_plugins(OrbitalGeographyPlugin::new(
+                launch.planet.clone(),
+                launch.pose.altitude_m,
+            ));
     }
     app.insert_resource(SeaLevel(radius))
         .insert_resource(launch.pose)
@@ -346,12 +359,27 @@ mod tests {
         let launch =
             parse("geography --seed 19 --latitude-deg 90 --longitude-deg -180 --archipelagos 8")
                 .unwrap();
-        assert_eq!(launch.planet.generation_version(), 2);
+        assert_eq!(
+            launch.planet.generation_version(),
+            igor_renderer::planet_generation::GENERATION_VERSION
+        );
         assert_eq!(launch.planet.geography().unwrap().counts().archipelagos, 8);
         let orbit = launch.orbit.unwrap();
         assert_eq!(orbit.latitude_deg, 90.0);
         assert_eq!(launch.pose.altitude_m, Pose::ORBIT.altitude_m);
+        assert_eq!(
+            parse("geography --view continental")
+                .unwrap()
+                .pose
+                .altitude_m,
+            2_250_000.0
+        );
+        assert_eq!(
+            parse("geography --view regional").unwrap().pose.altitude_m,
+            1_150_000.0
+        );
         assert!(parse("geography --view surface").is_err());
+        assert!(parse("ocean --view regional").is_err());
         assert!(parse("geography --latitude-deg NaN").is_err());
         assert!(parse("geography --land-scale 5").is_err());
         assert!(parse("ocean --archipelagos 8").is_err());

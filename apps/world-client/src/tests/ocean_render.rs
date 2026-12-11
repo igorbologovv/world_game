@@ -29,10 +29,19 @@ fn geography_orbit_sweep() {
         .unwrap_or_else(|| Path::new(WORKSPACE_ROOT).join("target/geography-orbits"));
     fs::create_dir_all(&output).unwrap();
     let seed = std::env::var("GEOGRAPHY_SEED").unwrap_or_else(|_| "42".into());
+    let view = std::env::var("GEOGRAPHY_VIEW").unwrap_or_else(|_| "orbit".into());
     let launch = ocean_planet::Launch::parse(
-        ["geography".into(), "--seed".into(), seed.clone()].into_iter(),
+        [
+            "geography".into(),
+            "--seed".into(),
+            seed.clone(),
+            "--view".into(),
+            view.clone(),
+        ]
+        .into_iter(),
     )
     .unwrap();
+    let eye_radius = launch.planet.sea_level_radius_m() + launch.pose.altitude_m;
     let (mut app, target) = new_planet_app(launch);
     let paths = [
         "render/igor_terrain_visibility/elapsed_gpu",
@@ -40,68 +49,55 @@ fn geography_orbit_sweep() {
         "render/igor_ocean_prepare/elapsed_gpu",
         "render/igor_ocean_draw/elapsed_gpu",
     ];
-    let timings = |app: &App, path: &str| {
-        app.world()
-            .resource::<DiagnosticsStore>()
-            .iter()
-            .find(|diagnostic| diagnostic.path().as_str() == path)
-            .and_then(|diagnostic| diagnostic.measurement())
-            .map(|sample| (sample.time, sample.value))
+    let measurements = |app: &App| {
+        let diagnostics = app.world().resource::<DiagnosticsStore>();
+        paths.map(|path| {
+            diagnostics
+                .iter()
+                .find(|diagnostic| diagnostic.path().as_str() == path)
+                .and_then(|diagnostic| diagnostic.measurement())
+                .map(|sample| sample.time)
+        })
     };
-    let startup = Instant::now();
-    while paths.iter().any(|path| timings(&app, path).is_none()) {
-        assert!(
-            startup.elapsed() < Duration::from_secs(30),
-            "terrain or ocean never reached the renderer"
-        );
-        render_frame(&mut app);
-    }
-    println!(
-        "geography time to first terrain+ocean measurement {:.1} ms",
-        startup.elapsed().as_secs_f64() * 1000.0
-    );
-
-    for (name, latitude_deg, longitude_deg) in [
-        ("east", 15.0, 60.0),
-        ("west", -30.0, -112.0),
-        ("north", 90.0, 0.0),
-    ] {
+    let views = if let Ok(coordinates) = std::env::var("GEOGRAPHY_CENTER") {
+        let (latitude, longitude) = coordinates.split_once(',').expect("use LAT,LON");
+        vec![(
+            "custom",
+            latitude.parse().unwrap(),
+            longitude.parse().unwrap(),
+        )]
+    } else {
+        vec![
+            ("east", 15.0, 60.0),
+            ("west", -30.0, -112.0),
+            ("north", 90.0, 0.0),
+        ]
+    };
+    for (name, latitude_deg, longitude_deg) in views {
+        let previous = measurements(&app);
         app.insert_resource(GeographyOrbit {
             latitude_deg,
             longitude_deg,
         });
-        for _ in 0..40 {
-            render_frame(&mut app);
-        }
-        let mut last = paths.map(|path| timings(&app, path).map(|(time, _)| time));
-        let mut measurements = paths.map(|_| Vec::new());
-        let mut cpu_frame_and_wait = Vec::new();
-        for _ in 0..36 {
-            let start = Instant::now();
-            render_frame(&mut app);
-            cpu_frame_and_wait.push(start.elapsed().as_secs_f64() * 1_000.0);
-            for (index, path) in paths.iter().enumerate() {
-                if let Some((time, ms)) =
-                    timings(&app, path).filter(|(time, _)| Some(*time) != last[index])
-                {
-                    last[index] = Some(time);
-                    measurements[index].push(ms);
-                }
-            }
-        }
-        let median = |samples: &mut Vec<f64>| {
+        let start = Instant::now();
+        while measurements(&app)
+            .iter()
+            .zip(previous)
+            .any(|(&current, previous)| current.is_none() || current == previous)
+        {
             assert!(
-                samples.len() >= 30,
-                "missing production pass samples for {name}"
+                start.elapsed() < Duration::from_secs(30),
+                "terrain or ocean never reached the renderer"
             );
-            samples.sort_by(f64::total_cmp);
-            samples[samples.len() / 2]
-        };
-        println!("geography-ms,{seed},{name},terrain_prepare/terrain_draw/ocean_prepare/ocean_draw={:?},frame_and_gpu_wait={:.4}", measurements.each_mut().map(median), median(&mut cpu_frame_and_wait));
+            render_frame(&mut app);
+        }
+        for _ in 0..8 {
+            render_frame(&mut app);
+        }
         capture(
             &mut app,
             &target,
-            output.join(format!("geography-{seed}-{name}.png")),
+            output.join(format!("geography-{seed}-{view}-{name}.png")),
         );
         let camera_eye = app
             .world_mut()
@@ -109,7 +105,7 @@ fn geography_orbit_sweep() {
             .single(app.world())
             .unwrap()
             .0;
-        assert!((camera_eye.length() - 9_889_501.1).abs() < 1e-8);
+        assert!((camera_eye.length() - eye_radius).abs() < 1e-8);
     }
 }
 

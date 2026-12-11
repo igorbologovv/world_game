@@ -21,19 +21,30 @@ use igor_renderer::{
     planet_generation::{Planet, PlanetPoint},
     terrain::{GroundVertex, Patch},
 };
-use std::time::Instant;
 use world_core::runtime::PlanetFixedCamera;
 
 // Fixed orbital sampling prevents mismatched edge tessellation. The shared
 // Colibri pass still culls projected regions and chooses visibility work per pixel.
 const ORBITAL_LEVEL: usize = 4;
-const MIN_ORBITAL_ALTITUDE: f64 = 2_000_000.0;
+const REGIONAL_LEVEL: usize = 5;
 
 /// Installs the existing Colibri terrain point pass with independent orbital tiles.
-pub struct OrbitalGeographyPlugin(
-    /// Prepared geography provider. It shares descriptors with the ocean adapter.
-    pub Planet,
-);
+pub struct OrbitalGeographyPlugin {
+    planet: Planet,
+    level: usize,
+}
+
+impl OrbitalGeographyPlugin {
+    /// Use the prepared provider and select a seam-matched tile grid for this altitude.
+    pub fn new(planet: Planet, altitude_m: f64) -> Self {
+        let level = if altitude_m < 3_000_000.0 {
+            REGIONAL_LEVEL
+        } else {
+            ORBITAL_LEVEL
+        };
+        Self { planet, level }
+    }
+}
 
 #[derive(Resource)]
 pub(super) struct OrbitalTerrain {
@@ -41,35 +52,26 @@ pub(super) struct OrbitalTerrain {
     patches: Vec<Patch>,
     material: Option<TerrainMaterial>,
     radius: f64,
+    horizon_margin: f64,
 }
 
 impl Plugin for OrbitalGeographyPlugin {
     fn build(&self, app: &mut App) {
-        if self.0.geography().is_none() || !point_surface::install_orbit(app) {
+        if self.planet.geography().is_none() || !point_surface::install_orbit(app) {
             return;
         }
-        let planet = self.0.clone();
+        let planet = self.planet.clone();
+        let level = self.level;
         let radius = planet.sea_level_radius_m();
-        let job = AsyncComputeTaskPool::get().spawn(async move {
-            let start = Instant::now();
-            let patches = build_tiles(&planet);
-            let vertices = patches
-                .iter()
-                .map(|patch| patch.vertices.len())
-                .sum::<usize>();
-            info!(
-                "Colibri geography terrain tiles: {:.1} ms CPU, {} tiles, {} bytes of vertices",
-                start.elapsed().as_secs_f64() * 1e3,
-                patches.len(),
-                vertices * size_of::<GroundVertex>(),
-            );
-            patches
-        });
+        let job = AsyncComputeTaskPool::get().spawn(async move { build_tiles(&planet, level) });
         app.insert_resource(OrbitalTerrain {
             job: Some(job),
             patches: Vec::new(),
             material: None,
             radius,
+            // A level-4 cube tile spans less than 0.13 radians. Level 5
+            // halves the angular footprint, including along face boundaries.
+            horizon_margin: if level == ORBITAL_LEVEL { 0.15 } else { 0.08 },
         })
         .add_systems(Startup, load_material)
         .add_systems(Update, collect_tiles);
@@ -116,9 +118,9 @@ fn collect_tiles(mut terrain: ResMut<OrbitalTerrain>) {
     }
 }
 
-fn build_tiles(planet: &Planet) -> Vec<Patch> {
+fn build_tiles(planet: &Planet, level: usize) -> Vec<Patch> {
     let mut tiles: Vec<_> = (0..6).map(Tile::root).collect();
-    for _ in 0..ORBITAL_LEVEL {
+    for _ in 0..level {
         tiles = tiles.into_iter().flat_map(Tile::children).collect();
     }
     let radius = planet.sea_level_radius_m();
@@ -169,13 +171,11 @@ pub(super) fn extract(
     };
     let eye = camera.0;
     let eye_radius = eye.length();
-    if eye_radius - terrain.radius < MIN_ORBITAL_ALTITUDE {
+    if eye_radius <= terrain.radius {
         return;
     }
     let axis = eye / eye_radius;
-    // Conservative horizon test. A level-4 cube tile spans less than 0.13
-    // radians and the low platform relief fits inside the remaining margin.
-    let horizon = terrain.radius / eye_radius - 0.15;
+    let horizon = terrain.radius / eye_radius - terrain.horizon_margin;
     frame.patches.extend(
         terrain
             .patches
