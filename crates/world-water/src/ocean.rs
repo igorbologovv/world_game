@@ -46,6 +46,7 @@ struct Atlas {
     texels: Vec<[f32; 2]>,
     // Native topology remains separate from the resampled depth atlas.
     marine_domain: Option<([u32; 2], Vec<f32>)>,
+    baked_ocean: Option<igor_renderer::ocean::BakedOcean>,
 }
 
 struct Shelf {
@@ -206,7 +207,10 @@ fn globe_atlas(planet: &Planet, side: u32) -> Atlas {
         let (size, field) = geography.marine_lattice();
         (size, field.to_vec())
     });
-    Atlas { size, texels, marine_domain }
+    let baked_ocean = marine_domain.as_ref().map(|(size, field)| {
+        igor_renderer::ocean::BakedOcean::from_marine_lattice(*size, field)
+    });
+    Atlas { size, texels, marine_domain, baked_ocean }
 }
 
 fn extract_ocean_planet(
@@ -277,6 +281,7 @@ fn load_atlas(path: &Path, heights: &SurfaceHeights) -> Option<Atlas> {
         size: [mask.width(), mask.height()],
         texels,
         marine_domain: None,
+        baked_ocean: None,
     })
 }
 
@@ -652,6 +657,9 @@ fn draw<const DISTANT: bool>(
         );
         if let Some((size, field)) = &atlas.marine_domain {
             renderer.set_marine_domain(gpu, &queue, *size, field);
+        }
+        if let Some(baked) = &atlas.baked_ocean {
+            renderer.set_baked_ocean(gpu, baked);
         }
         renderer
     });
