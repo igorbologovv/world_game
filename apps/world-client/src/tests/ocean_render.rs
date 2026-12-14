@@ -109,8 +109,18 @@ fn geography_orbit_sweep() {
             {
                 press_key(&mut app, KeyCode::F4, Key::F4);
                 let path = output.join(format!("{prefix}-{}.png", mode.label()));
-                capture(&mut app, &target, path.clone());
-                let current = fs::read(path).unwrap();
+                let start = Instant::now();
+                let current = loop {
+                    capture(&mut app, &target, path.clone());
+                    let current = fs::read(&path).unwrap();
+                    if mode != GeologyDebugMode::Bedrock || current != normal_bytes {
+                        break current;
+                    }
+                    assert!(
+                        start.elapsed() < Duration::from_secs(30),
+                        "bedrock material tiles never reached the renderer"
+                    );
+                };
                 assert!(last != current, "F4 failed to change the terrain to {}", mode.label());
                 if mode == GeologyDebugMode::Normal {
                     assert!(current == normal_bytes, "F4 did not restore normal terrain");

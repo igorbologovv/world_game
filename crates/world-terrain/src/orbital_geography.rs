@@ -20,7 +20,7 @@ use bevy::{
 use igor_renderer::{
     planet_generation::{Planet, PlanetPoint},
     terrain::{GroundVertex, Patch},
-    terrain_gpu::{write_geology_debug, GeologyDebugMode},
+    terrain_gpu::{write_bedrock_debug, write_geology_debug, GeologyDebugMode},
 };
 use world_core::runtime::PlanetFixedCamera;
 
@@ -49,8 +49,12 @@ impl OrbitalGeographyPlugin {
 
 #[derive(Resource)]
 pub(super) struct OrbitalTerrain {
+    planet: Planet,
+    level: usize,
     job: Option<Task<Vec<Patch>>>,
     patches: Vec<Patch>,
+    bedrock_job: Option<Task<Vec<Patch>>>,
+    bedrock_patches: Option<Vec<Patch>>,
     material: Option<TerrainMaterial>,
     radius: f64,
     horizon_margin: f64,
@@ -65,10 +69,15 @@ impl Plugin for OrbitalGeographyPlugin {
         let planet = self.planet.clone();
         let level = self.level;
         let radius = planet.sea_level_radius_m();
-        let job = AsyncComputeTaskPool::get().spawn(async move { build_tiles(&planet, level) });
+        let job =
+            AsyncComputeTaskPool::get().spawn(async move { build_tiles(&planet, level, false) });
         app.insert_resource(OrbitalTerrain {
+            planet: self.planet.clone(),
+            level,
             job: Some(job),
             patches: Vec::new(),
+            bedrock_job: None,
+            bedrock_patches: None,
             material: None,
             radius,
             // A level-4 cube tile spans less than 0.13 radians. Level 5
@@ -119,16 +128,34 @@ fn collect_tiles(mut terrain: ResMut<OrbitalTerrain>) {
         terrain.patches = patches;
         terrain.job = None;
     }
+    if let Some(patches) = terrain
+        .bedrock_job
+        .as_mut()
+        .and_then(|job| block_on(poll_once(job)))
+    {
+        terrain.bedrock_patches = Some(patches);
+        terrain.bedrock_job = None;
+    }
 }
 
 fn cycle_geology_debug(keys: Res<ButtonInput<KeyCode>>, mut terrain: ResMut<OrbitalTerrain>) {
     if keys.just_pressed(KeyCode::F4) {
         terrain.geology_debug = terrain.geology_debug.next();
         info!("Geology view: {}", terrain.geology_debug.label());
+        if terrain.geology_debug == GeologyDebugMode::Bedrock
+            && terrain.bedrock_patches.is_none()
+            && terrain.bedrock_job.is_none()
+        {
+            let planet = terrain.planet.clone();
+            let level = terrain.level;
+            terrain.bedrock_job = Some(
+                AsyncComputeTaskPool::get().spawn(async move { build_tiles(&planet, level, true) }),
+            );
+        }
     }
 }
 
-fn build_tiles(planet: &Planet, level: usize) -> Vec<Patch> {
+fn build_tiles(planet: &Planet, level: usize, bedrock: bool) -> Vec<Patch> {
     let mut tiles: Vec<_> = (0..6).map(Tile::root).collect();
     for _ in 0..level {
         tiles = tiles.into_iter().flat_map(Tile::children).collect();
@@ -142,6 +169,7 @@ fn build_tiles(planet: &Planet, level: usize) -> Vec<Patch> {
         .filter_map(|tile| {
             let anchor = tile.direction(DVec2::splat(0.5)) * radius;
             let mut vertices = Vec::with_capacity((GRID + 1).pow(2));
+            let mut bedrock_points = bedrock.then(|| Vec::with_capacity(vertices.capacity()));
             let mut has_land = false;
             for y in 0..=GRID {
                 for x in 0..=GRID {
@@ -151,7 +179,11 @@ fn build_tiles(planet: &Planet, level: usize) -> Vec<Patch> {
                         igor_renderer::glam::DVec3::from_array(direction.to_array()),
                     )
                     .unwrap();
-                    let (sample, geology) = planet.sample_with_geology(point, footprint_m);
+                    let (sample, geology) = if bedrock {
+                        (planet.sample(point), None)
+                    } else {
+                        planet.sample_with_geology(point, footprint_m)
+                    };
                     let height = sample.bed_elevation_m;
                     has_land |= !sample.marine;
                     let position = (direction * (radius + height) - anchor).as_vec3();
@@ -160,13 +192,25 @@ fn build_tiles(planet: &Planet, level: usize) -> Vec<Patch> {
                         normal_water: direction.as_vec3().extend(0.0).to_array(),
                         local: position.extend(0.0).to_array(),
                     };
-                    if let Some(geology) = geology {
+                    if let Some(points) = &mut bedrock_points {
+                        points.push(point.at_radius(radius + height));
+                    } else if let Some(geology) = geology {
                         write_geology_debug(&mut vertex, geology);
                     }
                     vertices.push(vertex);
                 }
             }
-            has_land.then(|| Patch {
+            if !has_land {
+                return None;
+            }
+            if let Some(points) = bedrock_points {
+                for (vertex, point) in vertices.iter_mut().zip(points) {
+                    if let Some(sample) = planet.sample_bedrock(point, footprint_m, true) {
+                        write_bedrock_debug(vertex, sample);
+                    }
+                }
+            }
+            Some(Patch {
                 anchor: anchor.to_array(),
                 grid: GRID,
                 vertices: vertices.into(),
@@ -193,9 +237,18 @@ pub(super) fn extract(
     }
     let axis = eye / eye_radius;
     let horizon = terrain.radius / eye_radius - terrain.horizon_margin;
-    frame.patches.extend(
+    let (patches, mode) = if terrain.geology_debug == GeologyDebugMode::Bedrock {
         terrain
-            .patches
+            .bedrock_patches
+            .as_ref()
+            .map_or((&terrain.patches, GeologyDebugMode::Normal), |patches| {
+                (patches, GeologyDebugMode::Bedrock)
+            })
+    } else {
+        (&terrain.patches, terrain.geology_debug)
+    };
+    frame.patches.extend(
+        patches
             .iter()
             .filter(|patch| DVec3::from_array(patch.anchor).dot(axis) >= terrain.radius * horizon)
             .cloned(),
@@ -203,7 +256,7 @@ pub(super) fn extract(
     frame.camera = Some(render_entity);
     frame.eye = eye;
     frame.radius = terrain.radius as f32;
-    frame.geology_debug = terrain.geology_debug;
+    frame.geology_debug = mode;
     frame.material.clone_from(&terrain.material);
     frame.sun = lights
         .iter()
