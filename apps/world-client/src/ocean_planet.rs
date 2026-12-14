@@ -179,7 +179,7 @@ impl Launch {
 pub(super) fn run(launch: Launch) {
     let mut app = App::new();
     let title = if launch.orbit.is_some() {
-        "Colibri | Global Geography (Arrow keys to orbit)"
+        "Colibri | Global Geography (Arrow keys to orbit · F4 Geology)"
     } else {
         "Colibri | Ocean Planet (F1 Surface · F2 Flight · F3 Orbit)"
     };

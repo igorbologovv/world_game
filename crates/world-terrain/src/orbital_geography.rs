@@ -20,6 +20,7 @@ use bevy::{
 use igor_renderer::{
     planet_generation::{Planet, PlanetPoint},
     terrain::{GroundVertex, Patch},
+    terrain_gpu::{write_geology_debug, GeologyDebugMode},
 };
 use world_core::runtime::PlanetFixedCamera;
 
@@ -53,6 +54,7 @@ pub(super) struct OrbitalTerrain {
     material: Option<TerrainMaterial>,
     radius: f64,
     horizon_margin: f64,
+    geology_debug: GeologyDebugMode,
 }
 
 impl Plugin for OrbitalGeographyPlugin {
@@ -72,9 +74,10 @@ impl Plugin for OrbitalGeographyPlugin {
             // A level-4 cube tile spans less than 0.13 radians. Level 5
             // halves the angular footprint, including along face boundaries.
             horizon_margin: if level == ORBITAL_LEVEL { 0.15 } else { 0.08 },
+            geology_debug: GeologyDebugMode::Normal,
         })
         .add_systems(Startup, load_material)
-        .add_systems(Update, collect_tiles);
+        .add_systems(Update, (collect_tiles, cycle_geology_debug));
     }
 }
 
@@ -118,12 +121,22 @@ fn collect_tiles(mut terrain: ResMut<OrbitalTerrain>) {
     }
 }
 
+fn cycle_geology_debug(keys: Res<ButtonInput<KeyCode>>, mut terrain: ResMut<OrbitalTerrain>) {
+    if keys.just_pressed(KeyCode::F4) {
+        terrain.geology_debug = terrain.geology_debug.next();
+        info!("Geology view: {}", terrain.geology_debug.label());
+    }
+}
+
 fn build_tiles(planet: &Planet, level: usize) -> Vec<Patch> {
     let mut tiles: Vec<_> = (0..6).map(Tile::root).collect();
     for _ in 0..level {
         tiles = tiles.into_iter().flat_map(Tile::children).collect();
     }
     let radius = planet.sea_level_radius_m();
+    // A conservative nominal cell footprint for the existing cube-sphere
+    // grids. Shared vertices use the same footprint across tile/face edges.
+    let footprint_m = 2.0 * radius / ((1 << level) * GRID) as f64;
     tiles
         .into_iter()
         .filter_map(|tile| {
@@ -138,15 +151,19 @@ fn build_tiles(planet: &Planet, level: usize) -> Vec<Patch> {
                         igor_renderer::glam::DVec3::from_array(direction.to_array()),
                     )
                     .unwrap();
-                    let sample = planet.sample(point);
+                    let (sample, geology) = planet.sample_with_geology(point, footprint_m);
                     let height = sample.bed_elevation_m;
                     has_land |= !sample.marine;
                     let position = (direction * (radius + height) - anchor).as_vec3();
-                    vertices.push(GroundVertex {
+                    let mut vertex = GroundVertex {
                         position_height: position.extend(height as f32).to_array(),
                         normal_water: direction.as_vec3().extend(0.0).to_array(),
                         local: position.extend(0.0).to_array(),
-                    });
+                    };
+                    if let Some(geology) = geology {
+                        write_geology_debug(&mut vertex, geology);
+                    }
+                    vertices.push(vertex);
                 }
             }
             has_land.then(|| Patch {
@@ -186,6 +203,7 @@ pub(super) fn extract(
     frame.camera = Some(render_entity);
     frame.eye = eye;
     frame.radius = terrain.radius as f32;
+    frame.geology_debug = terrain.geology_debug;
     frame.material.clone_from(&terrain.material);
     frame.sun = lights
         .iter()

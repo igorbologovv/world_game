@@ -14,7 +14,7 @@ use bevy::{
 };
 use world_terrain::PresentationSun;
 
-use super::cloud_render::{capture, render_frame, set_camera};
+use super::cloud_render::{capture, press_key, render_frame, set_camera};
 use super::*;
 
 #[test]
@@ -30,6 +30,7 @@ fn geography_orbit_sweep() {
     fs::create_dir_all(&output).unwrap();
     let seed = std::env::var("GEOGRAPHY_SEED").unwrap_or_else(|_| "42".into());
     let view = std::env::var("GEOGRAPHY_VIEW").unwrap_or_else(|_| "orbit".into());
+    let geology = std::env::var("GEOGRAPHY_CAPTURE_GEOLOGY").as_deref() == Ok("1");
     let launch = ocean_planet::Launch::parse(
         [
             "geography".into(),
@@ -94,11 +95,29 @@ fn geography_orbit_sweep() {
         for _ in 0..8 {
             render_frame(&mut app);
         }
-        capture(
-            &mut app,
-            &target,
-            output.join(format!("geography-{seed}-{view}-{name}.png")),
-        );
+        let prefix = format!("geography-{seed}-{view}-{name}");
+        let normal = output.join(format!("{prefix}.png"));
+        capture(&mut app, &target, normal.clone());
+        if geology {
+            use igor_renderer::terrain_gpu::GeologyDebugMode;
+            let normal_bytes = fs::read(&normal).unwrap();
+            let mut last = normal_bytes.clone();
+            for mode in GeologyDebugMode::CYCLE
+                .into_iter()
+                .skip(1)
+                .chain([GeologyDebugMode::Normal])
+            {
+                press_key(&mut app, KeyCode::F4, Key::F4);
+                let path = output.join(format!("{prefix}-{}.png", mode.label()));
+                capture(&mut app, &target, path.clone());
+                let current = fs::read(path).unwrap();
+                assert!(last != current, "F4 failed to change the terrain to {}", mode.label());
+                if mode == GeologyDebugMode::Normal {
+                    assert!(current == normal_bytes, "F4 did not restore normal terrain");
+                }
+                last = current;
+            }
+        }
         let camera_eye = app
             .world_mut()
             .query::<&OceanPlanetCamera>()
