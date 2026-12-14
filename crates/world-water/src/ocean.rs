@@ -196,7 +196,9 @@ fn globe_atlas(planet: &Planet, side: u32) -> Atlas {
                 direction.to_array(),
             ))
             .unwrap();
-            let sample = planet.sample(point);
+            // Keep the original bottom values on both sides of the shore.
+            // Inland uplift must not leak into interpolated water depths.
+            let sample = planet.sample_baseline(point);
             texels.push([
                 (sample.bed_elevation_m - sample.water_elevation_m) as f32,
                 f32::from(u8::from(sample.marine)),

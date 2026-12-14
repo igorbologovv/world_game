@@ -113,12 +113,16 @@ fn geography_orbit_sweep() {
                 let current = loop {
                     capture(&mut app, &target, path.clone());
                     let current = fs::read(&path).unwrap();
-                    if mode != GeologyDebugMode::Bedrock || current != normal_bytes {
+                    if !matches!(
+                        mode,
+                        GeologyDebugMode::Bedrock | GeologyDebugMode::Uplift | GeologyDebugMode::Relief
+                    ) || current != normal_bytes {
                         break current;
                     }
                     assert!(
                         start.elapsed() < Duration::from_secs(30),
-                        "bedrock material tiles never reached the renderer"
+                        "{} tiles never reached the renderer",
+                        mode.label()
                     );
                 };
                 assert!(last != current, "F4 failed to change the terrain to {}", mode.label());

@@ -20,7 +20,9 @@ use bevy::{
 use igor_renderer::{
     planet_generation::{Planet, PlanetPoint},
     terrain::{GroundVertex, Patch},
-    terrain_gpu::{write_bedrock_debug, write_geology_debug, GeologyDebugMode},
+    terrain_gpu::{
+        write_bedrock_debug, write_geology_debug, write_macrorelief_debug, GeologyDebugMode,
+    },
 };
 use world_core::runtime::PlanetFixedCamera;
 
@@ -51,14 +53,45 @@ impl OrbitalGeographyPlugin {
 pub(super) struct OrbitalTerrain {
     planet: Planet,
     level: usize,
-    job: Option<Task<Vec<Patch>>>,
-    patches: Vec<Patch>,
-    bedrock_job: Option<Task<Vec<Patch>>>,
-    bedrock_patches: Option<Vec<Patch>>,
+    geology: TileSet,
+    bedrock: TileSet,
+    macrorelief: TileSet,
     material: Option<TerrainMaterial>,
     radius: f64,
     horizon_margin: f64,
     geology_debug: GeologyDebugMode,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TilePayload {
+    Geology,
+    Bedrock,
+    Macrorelief,
+}
+
+#[derive(Default)]
+struct TileSet {
+    job: Option<Task<Vec<Patch>>>,
+    patches: Option<Vec<Patch>>,
+}
+
+impl TileSet {
+    fn prepare(&mut self, planet: &Planet, level: usize, payload: TilePayload) {
+        if self.patches.is_none() && self.job.is_none() {
+            let planet = planet.clone();
+            self.job = Some(
+                AsyncComputeTaskPool::get()
+                    .spawn(async move { build_tiles(&planet, level, payload) }),
+            );
+        }
+    }
+
+    fn collect(&mut self) {
+        if let Some(patches) = self.job.as_mut().and_then(|job| block_on(poll_once(job))) {
+            self.patches = Some(patches);
+            self.job = None;
+        }
+    }
 }
 
 impl Plugin for OrbitalGeographyPlugin {
@@ -66,18 +99,16 @@ impl Plugin for OrbitalGeographyPlugin {
         if self.planet.geography().is_none() || !point_surface::install_orbit(app) {
             return;
         }
-        let planet = self.planet.clone();
         let level = self.level;
-        let radius = planet.sea_level_radius_m();
-        let job =
-            AsyncComputeTaskPool::get().spawn(async move { build_tiles(&planet, level, false) });
+        let radius = self.planet.sea_level_radius_m();
+        let mut geology = TileSet::default();
+        geology.prepare(&self.planet, level, TilePayload::Geology);
         app.insert_resource(OrbitalTerrain {
             planet: self.planet.clone(),
             level,
-            job: Some(job),
-            patches: Vec::new(),
-            bedrock_job: None,
-            bedrock_patches: None,
+            geology,
+            bedrock: TileSet::default(),
+            macrorelief: TileSet::default(),
             material: None,
             radius,
             // A level-4 cube tile spans less than 0.13 radians. Level 5
@@ -120,42 +151,33 @@ fn load_material(mut images: ResMut<Assets<Image>>, mut terrain: ResMut<OrbitalT
 }
 
 fn collect_tiles(mut terrain: ResMut<OrbitalTerrain>) {
-    if let Some(patches) = terrain
-        .job
-        .as_mut()
-        .and_then(|job| block_on(poll_once(job)))
-    {
-        terrain.patches = patches;
-        terrain.job = None;
-    }
-    if let Some(patches) = terrain
-        .bedrock_job
-        .as_mut()
-        .and_then(|job| block_on(poll_once(job)))
-    {
-        terrain.bedrock_patches = Some(patches);
-        terrain.bedrock_job = None;
-    }
+    terrain.geology.collect();
+    terrain.bedrock.collect();
+    terrain.macrorelief.collect();
 }
 
 fn cycle_geology_debug(keys: Res<ButtonInput<KeyCode>>, mut terrain: ResMut<OrbitalTerrain>) {
     if keys.just_pressed(KeyCode::F4) {
         terrain.geology_debug = terrain.geology_debug.next();
         info!("Geology view: {}", terrain.geology_debug.label());
-        if terrain.geology_debug == GeologyDebugMode::Bedrock
-            && terrain.bedrock_patches.is_none()
-            && terrain.bedrock_job.is_none()
-        {
-            let planet = terrain.planet.clone();
-            let level = terrain.level;
-            terrain.bedrock_job = Some(
-                AsyncComputeTaskPool::get().spawn(async move { build_tiles(&planet, level, true) }),
-            );
+        let terrain = &mut *terrain;
+        match terrain.geology_debug {
+            GeologyDebugMode::Bedrock => {
+                terrain
+                    .bedrock
+                    .prepare(&terrain.planet, terrain.level, TilePayload::Bedrock)
+            }
+            GeologyDebugMode::Uplift | GeologyDebugMode::Relief => terrain.macrorelief.prepare(
+                &terrain.planet,
+                terrain.level,
+                TilePayload::Macrorelief,
+            ),
+            _ => {}
         }
     }
 }
 
-fn build_tiles(planet: &Planet, level: usize, bedrock: bool) -> Vec<Patch> {
+fn build_tiles(planet: &Planet, level: usize, payload: TilePayload) -> Vec<Patch> {
     let mut tiles: Vec<_> = (0..6).map(Tile::root).collect();
     for _ in 0..level {
         tiles = tiles.into_iter().flat_map(Tile::children).collect();
@@ -169,7 +191,8 @@ fn build_tiles(planet: &Planet, level: usize, bedrock: bool) -> Vec<Patch> {
         .filter_map(|tile| {
             let anchor = tile.direction(DVec2::splat(0.5)) * radius;
             let mut vertices = Vec::with_capacity((GRID + 1).pow(2));
-            let mut bedrock_points = bedrock.then(|| Vec::with_capacity(vertices.capacity()));
+            let mut bedrock_points =
+                (payload == TilePayload::Bedrock).then(|| Vec::with_capacity(vertices.capacity()));
             let mut has_land = false;
             for y in 0..=GRID {
                 for x in 0..=GRID {
@@ -179,23 +202,22 @@ fn build_tiles(planet: &Planet, level: usize, bedrock: bool) -> Vec<Patch> {
                         igor_renderer::glam::DVec3::from_array(direction.to_array()),
                     )
                     .unwrap();
-                    let (sample, geology) = if bedrock {
-                        (planet.sample(point), None)
-                    } else {
-                        planet.sample_with_geology(point, footprint_m)
-                    };
+                    let (sample, macrorelief) = planet.sample_with_macrorelief(point);
                     let height = sample.bed_elevation_m;
                     has_land |= !sample.marine;
                     let position = (direction * (radius + height) - anchor).as_vec3();
+                    let normal = planet.macrorelief_normal(point, &macrorelief).as_vec3();
                     let mut vertex = GroundVertex {
                         position_height: position.extend(height as f32).to_array(),
-                        normal_water: direction.as_vec3().extend(0.0).to_array(),
+                        normal_water: normal.extend(0.0).to_array(),
                         local: position.extend(0.0).to_array(),
                     };
                     if let Some(points) = &mut bedrock_points {
                         points.push(point.at_radius(radius + height));
-                    } else if let Some(geology) = geology {
-                        write_geology_debug(&mut vertex, geology);
+                    } else if payload == TilePayload::Macrorelief {
+                        write_macrorelief_debug(&mut vertex, macrorelief);
+                    } else if let Some(geology) = planet.sample_geology(point, footprint_m) {
+                        write_geology_debug(&mut vertex, geology)
                     }
                     vertices.push(vertex);
                 }
@@ -237,15 +259,17 @@ pub(super) fn extract(
     }
     let axis = eye / eye_radius;
     let horizon = terrain.radius / eye_radius - terrain.horizon_margin;
-    let (patches, mode) = if terrain.geology_debug == GeologyDebugMode::Bedrock {
-        terrain
-            .bedrock_patches
-            .as_ref()
-            .map_or((&terrain.patches, GeologyDebugMode::Normal), |patches| {
-                (patches, GeologyDebugMode::Bedrock)
-            })
+    let active = match terrain.geology_debug {
+        GeologyDebugMode::Bedrock => &terrain.bedrock,
+        GeologyDebugMode::Uplift | GeologyDebugMode::Relief => &terrain.macrorelief,
+        _ => &terrain.geology,
+    };
+    let (patches, mode) = if let Some(patches) = &active.patches {
+        (patches, terrain.geology_debug)
+    } else if let Some(patches) = &terrain.geology.patches {
+        (patches, GeologyDebugMode::Normal)
     } else {
-        (&terrain.patches, terrain.geology_debug)
+        return;
     };
     frame.patches.extend(
         patches
