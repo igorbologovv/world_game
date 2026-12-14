@@ -22,6 +22,7 @@ use igor_renderer::{
     terrain::{GroundVertex, Patch},
     terrain_gpu::{
         write_bedrock_debug, write_geology_debug, write_macrorelief_debug, GeologyDebugMode,
+        RidgeOverlay,
     },
 };
 use world_core::runtime::PlanetFixedCamera;
@@ -60,6 +61,7 @@ pub(super) struct OrbitalTerrain {
     radius: f64,
     horizon_margin: f64,
     geology_debug: GeologyDebugMode,
+    ridge_overlay: Option<RidgeOverlay>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -115,6 +117,7 @@ impl Plugin for OrbitalGeographyPlugin {
             // halves the angular footprint, including along face boundaries.
             horizon_margin: if level == ORBITAL_LEVEL { 0.15 } else { 0.08 },
             geology_debug: GeologyDebugMode::Normal,
+            ridge_overlay: None,
         })
         .add_systems(Startup, load_material)
         .add_systems(Update, (collect_tiles, cycle_geology_debug));
@@ -172,6 +175,9 @@ fn cycle_geology_debug(keys: Res<ButtonInput<KeyCode>>, mut terrain: ResMut<Orbi
                 terrain.level,
                 TilePayload::Macrorelief,
             ),
+            GeologyDebugMode::RidgeTree if terrain.ridge_overlay.is_none() => {
+                terrain.ridge_overlay = terrain.planet.ridge_tree().map(RidgeOverlay::from_tree);
+            }
             _ => {}
         }
     }
@@ -281,6 +287,11 @@ pub(super) fn extract(
     frame.eye = eye;
     frame.radius = terrain.radius as f32;
     frame.geology_debug = mode;
+    frame.ridge_overlay = if mode == GeologyDebugMode::RidgeTree {
+        terrain.ridge_overlay.clone()
+    } else {
+        None
+    };
     frame.material.clone_from(&terrain.material);
     frame.sun = lights
         .iter()

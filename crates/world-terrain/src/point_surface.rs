@@ -7,7 +7,7 @@ use bevy::{
  renderer::{RenderContext,RenderDevice,RenderQueue,ViewQuery},sync_world::RenderEntity,texture::GpuImage,
  view::{ExtractedView,ViewDepthStencilTexture,ViewTarget},Extract,ExtractSchedule,RenderApp},
 };
-use igor_renderer::{PipelineKey,terrain::{Patch,TerrainTextures,TerrainView},terrain_gpu::{GeologyDebugMode,TerrainRenderer}};
+use igor_renderer::{PipelineKey,terrain::{Patch,TerrainTextures,TerrainView},terrain_gpu::{GeologyDebugMode,RidgeOverlay,TerrainRenderer}};
 use world_core::{planet::RADIUS,runtime::{GridCell,OpaquePointRendering,ReferenceFrames,WorldCamera}};
 use crate::{orbital_geography, TerrainMaterial,terrain_surface::TerrainSurface};
 pub(super) fn enabled()->bool{std::env::var("IGOR_TERRAIN_POINTS").as_deref()==Ok("1")}
@@ -25,6 +25,7 @@ pub(super) struct Frame {
  pub sun: Vec3,
  pub debug: bool,
  pub geology_debug: GeologyDebugMode,
+ pub ridge_overlay: Option<RidgeOverlay>,
 }
 pub(super) fn install(app:&mut App){
  if !enabled(){return;}
@@ -49,7 +50,7 @@ fn extract(mut frame:ResMut<Frame>,
  terrain:Extract<Option<Res<TerrainSurface>>>,materials:Extract<Res<Assets<TerrainMaterial>>>,
  cameras:Extract<Query<(Entity,RenderEntity,&GridCell,&Transform),With<WorldCamera>>>,
  frames:Extract<ReferenceFrames>,lights:Extract<Query<(&DirectionalLight,&GlobalTransform)>>){
- frame.camera=None;frame.patches.clear();frame.material=None;
+ frame.camera=None;frame.patches.clear();frame.material=None;frame.ridge_overlay=None;
  let Some(terrain)=terrain.as_ref() else{return;};
  let Some(material)=materials.get(&terrain.material) else{return;};
  let Ok((entity,render_entity,cell,transform))=cameras.single() else{return;};
@@ -96,7 +97,7 @@ fn draw(view:ViewQuery<(&ExtractedCamera,&ExtractedView,&ViewTarget,&ViewDepthSt
  let renderer=state.renderer.as_mut().unwrap();
  let encoder=ctx.command_encoder();
  let timer=diagnostics.time_span(encoder,"igor_terrain_visibility");
- let work=renderer.prepare_with_geology(gpu,&queue,encoder,key,v,&frame.patches,textures,frame.geology_debug);
+ let work=renderer.prepare_with_diagnostics(gpu,&queue,encoder,key,v,&frame.patches,textures,frame.geology_debug,frame.ridge_overlay.as_ref());
  timer.end(encoder);
  let work=match work{Ok(w)=>w,Err(e)=>{warn!("Colibri terrain point frame (no mesh fallback): {e}");state.failed=true;return;}};
  if work.cells==0{return;}

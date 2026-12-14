@@ -129,6 +129,9 @@ fn geography_orbit_sweep() {
                 if mode == GeologyDebugMode::Normal {
                     assert!(current == normal_bytes, "F4 did not restore normal terrain");
                 }
+                if mode == GeologyDebugMode::RidgeTree {
+                    assert!(current != normal_bytes, "ridge-tree overlay was not visible");
+                }
                 last = current;
             }
         }
