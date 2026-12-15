@@ -164,6 +164,164 @@ fn geography_orbit_sweep() {
 }
 
 #[test]
+#[ignore = "requires a Vulkan adapter and writes continuous coastal flight captures"]
+fn geography_coast_flight() {
+    use crate::ocean_planet::{self, Pose};
+    use bevy::math::DVec3;
+    use igor_renderer::planet_generation::PlanetPoint;
+    use world_terrain::OrbitalGeographyResidency;
+    use world_water::OceanPlanetCamera;
+
+    let output = std::env::var_os("OCEAN_CAPTURE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(WORKSPACE_ROOT).join("target/geography-coast"));
+    fs::create_dir_all(&output).unwrap();
+    let coast =
+        std::env::var("GEOGRAPHY_COAST_CENTER").unwrap_or_else(|_| "26.36,-100.4295882".into());
+    let (latitude, longitude) = coast.split_once(',').expect("use LAT,LON");
+    let mut launch = ocean_planet::Launch::parse(
+        [
+            "geography",
+            "--seed",
+            "42",
+            "--latitude-deg",
+            latitude,
+            "--longitude-deg",
+            longitude,
+        ]
+        .map(str::to_owned)
+        .into_iter(),
+    )
+    .unwrap();
+    launch.pose = Pose {
+        altitude_m: 180.0,
+        tilt_deg: -90.0,
+    };
+    let (sin_lat, cos_lat) = latitude.parse::<f64>().unwrap().to_radians().sin_cos();
+    let (sin_lon, cos_lon) = longitude.parse::<f64>().unwrap().to_radians().sin_cos();
+    let radial = DVec3::new(cos_lat * cos_lon, sin_lat, cos_lat * sin_lon);
+    let east = DVec3::new(-sin_lon, 0.0, cos_lon);
+    let planet = launch.planet.clone();
+    let radius = planet.sea_level_radius_m();
+    let (mut app, target) = new_planet_app(launch);
+    render_frame(&mut app);
+    let frame_time = || TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(1.0 / 30.0));
+    let pause = || TimeUpdateStrategy::ManualDuration(Duration::ZERO);
+    let altitude_filter = std::env::var("GEOGRAPHY_COAST_ALTITUDE").ok();
+
+    for (altitude, span, sign, pitch, boost) in [
+        (14.0, 360.0, 1.0, -18.0_f64, true),
+        (85.0, 720.0, -1.0, -21.0, false),
+        (700.0, 3_000.0, 1.0, -28.0, false),
+        (1_500.0, 5_000.0, -1.0, -35.0, false),
+    ] {
+        let label = format!("{altitude:.0}");
+        if altitude_filter
+            .as_ref()
+            .is_some_and(|filter| filter != &label)
+        {
+            continue;
+        }
+        let (sin, cos) = (-sign * span / radius).sin_cos();
+        let up = radial * cos + east * sin;
+        let along = (east - up * up.dot(east)).normalize() * sign;
+        let (sin, cos) = pitch.to_radians().sin_cos();
+        // Strafe perpendicular to the view at a fixed sea-relative altitude.
+        let bearing = up.cross(along);
+        let forward = bearing * cos + up * sin;
+        let frame_up = up * cos - bearing * sin;
+        let mut query = app
+            .world_mut()
+            .query::<(&mut OceanPlanetCamera, &mut Transform)>();
+        let (mut eye, mut pose) = query.single_mut(app.world_mut()).unwrap();
+        eye.0 = up * (radius + altitude);
+        *pose = Transform::IDENTITY.looking_to(forward.as_vec3(), frame_up.as_vec3());
+        app.insert_resource(pause());
+        for _ in 0..24 {
+            render_frame(&mut app);
+        }
+        {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.press(KeyCode::KeyD);
+            if boost {
+                keys.press(KeyCode::ShiftLeft);
+            }
+        }
+        let mut captures = [-0.75, -0.22, 0.0, 0.22, 0.75]
+            .into_iter()
+            .enumerate()
+            .peekable();
+        let mut crossed = [false; 2];
+        app.insert_resource(frame_time());
+        for _ in 0..900 {
+            render_frame(&mut app);
+            let (eye, _) = query.single_mut(app.world_mut()).unwrap();
+            let point = PlanetPoint::from_cartesian(igor_renderer::glam::DVec3::from_array(
+                eye.0.to_array(),
+            ))
+            .unwrap();
+            let marine = planet.sample_baseline(point).marine;
+            crossed[usize::from(marine)] = true;
+            let progress = sign * radius * eye.0.dot(east) / eye.0.length() / span;
+            let Some(&(index, position)) = captures.peek() else {
+                break;
+            };
+            if progress >= position {
+                let tiles = app.world().resource::<OrbitalGeographyResidency>();
+                assert!(tiles.leaves <= 1_200 && tiles.drawn > 0);
+                println!(
+                    "coast,{altitude},{index},marine={marine},progress={progress:.3},tiles={}",
+                    tiles.drawn
+                );
+                app.insert_resource(pause());
+                capture(
+                    &mut app,
+                    &target,
+                    output.join(format!("{label}m-{index}.png")),
+                );
+                app.insert_resource(frame_time());
+                captures.next();
+            }
+        }
+        assert!(
+            captures.next().is_none() && crossed == [true; 2],
+            "{label} m did not cross the coast"
+        );
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        keys.release(KeyCode::KeyD);
+        keys.release(KeyCode::ShiftLeft);
+    }
+
+    if altitude_filter
+        .as_deref()
+        .is_none_or(|filter| filter == "1500")
+    {
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        keys.press(KeyCode::KeyA);
+        keys.press(KeyCode::KeyQ);
+        let mut query = app.world_mut().query::<&OceanPlanetCamera>();
+        let mut milestones = [(1_250.0, "above"), (1_150.0, "below")].into_iter();
+        let mut next = milestones.next();
+        for _ in 0..180 {
+            render_frame(&mut app);
+            let altitude = query.single(app.world()).unwrap().0.length() - radius;
+            let Some((limit, label)) = next else { break };
+            if altitude < limit {
+                app.insert_resource(pause());
+                capture(
+                    &mut app,
+                    &target,
+                    output.join(format!("handoff-{label}.png")),
+                );
+                app.insert_resource(frame_time());
+                next = milestones.next();
+            }
+        }
+        assert!(next.is_none(), "flight did not cross the ocean LOD handoff");
+    }
+}
+
+#[test]
 #[ignore = "requires a Vulkan adapter and writes game screenshots"]
 fn geography_free_flight() {
     use crate::ocean_planet;

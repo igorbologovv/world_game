@@ -29,6 +29,7 @@ use bevy::{
     transform::TransformSystems,
 };
 use igor_renderer::{
+    ocean::{distance_rendering_enabled, uses_local_surface},
     planet_generation::{Planet, PlanetPoint},
     terrain::{GroundVertex, Patch},
     terrain_gpu::{
@@ -629,13 +630,14 @@ fn stream_tiles(
     }
     terrain.tree.restitch(&changed);
 
-    // Draw the visible land leaves, in the selected diagnostic once every
-    // one of them carries it.
+    // The local ocean refracts and depth-tests against the opaque terrain.
+    // Mixed shore tiles and their submerged neighbors must form one bed.
+    let draw_bed = uses_local_surface(view.eye.length() - terrain.radius, distance_rendering_enabled());
     let index = payload_of(terrain.geology_debug);
     let visible: Vec<_> = terrain
         .tree
         .leaves()
-        .filter(|(_, node, _)| node.land && view.visible(node))
+        .filter(|(_, node, _)| (node.land || draw_bed) && view.visible(node))
         .collect();
     let complete = visible.iter().all(|(_, _, stitched)| stitched[index].is_some());
     let (index, mode) = if complete {

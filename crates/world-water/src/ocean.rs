@@ -55,13 +55,69 @@ struct Shelf {
     texels: Vec<[f32; 2]>,
 }
 
+#[derive(Default)]
+struct ShelfStream {
+    task: Option<Task<Shelf>>,
+    resident: Option<Arc<Shelf>>,
+    dry_anchor: Option<DVec3>,
+}
+
+impl ShelfStream {
+    fn finish(&mut self) -> Option<&Shelf> {
+        let shelf = self
+            .task
+            .as_mut()
+            .and_then(|task| block_on(poll_once(task)))?;
+        self.task = None;
+        self.resident = Some(Arc::new(shelf));
+        self.resident.as_deref()
+    }
+
+    fn request(
+        &mut self,
+        anchor: DVec3,
+        east: DVec3,
+        north: DVec3,
+        revision: u64,
+        sample: impl Fn(DVec3, f64) -> [f32; 2] + Send + 'static,
+    ) {
+        if self.task.is_some()
+            || self.resident.as_ref().is_some_and(|shelf| {
+                shelf.revision == revision
+                    && DVec3::from_array(shelf.frame.anchor).distance_squared(anchor)
+                        < 80.0f64.powi(2)
+            })
+            || self
+                .dry_anchor
+                .is_some_and(|dry| dry.distance_squared(anchor) < 400.0f64.powi(2))
+        {
+            return;
+        }
+
+        let nearby = [-960.0, 0.0, 960.0].into_iter().any(|x| {
+            [-960.0, 0.0, 960.0].into_iter().any(|y| {
+                let direction = (anchor + east * x + north * y).normalize();
+                let [height, marine] = sample(direction, f64::from(SHELF_STEPS[1]));
+                marine > 0.0 && height.abs() < 65.0
+            })
+        });
+        if !nearby {
+            self.dry_anchor = Some(anchor);
+            return;
+        }
+        self.dry_anchor = None;
+        self.task = Some(
+            AsyncComputeTaskPool::get()
+                .spawn(async move { build_shelf(anchor, east, north, revision, sample) }),
+        );
+    }
+}
+
 #[derive(Resource, Default)]
 struct OceanSources {
     atlas_task: Option<Task<Option<Atlas>>>,
     atlas: Option<Arc<Atlas>>,
-    shelf_task: Option<Task<Shelf>>,
-    shelf: Option<Arc<Shelf>>,
-    dry_anchor: Option<DVec3>,
+    shelf: ShelfStream,
     wind: Option<(DVec3, DVec3)>,
     wind_anchor: Option<DVec3>,
     calm: bool,
@@ -131,9 +187,10 @@ pub use world_core::runtime::PlanetFixedCamera as OceanPlanetCamera;
 
 #[derive(Resource)]
 struct OceanPlanetSource {
-    radius: f64,
+    planet: Planet,
     atlas: Option<Arc<Atlas>>,
     task: Option<Task<Arc<Atlas>>>,
+    shelf: ShelfStream,
 }
 
 impl Plugin for OceanPlanetPlugin {
@@ -144,11 +201,11 @@ impl Plugin for OceanPlanetPlugin {
         render_app.add_systems(ExtractSchedule, extract_ocean_planet);
 
         let provider = self.0.clone();
-        let radius = provider.sea_level_radius_m();
         let mut source = OceanPlanetSource {
-            radius,
+            planet: provider.clone(),
             atlas: None,
             task: None,
+            shelf: ShelfStream::default(),
         };
         if provider.geography().is_some() {
             source.task = Some(AsyncComputeTaskPool::get().spawn(async move {
@@ -161,7 +218,7 @@ impl Plugin for OceanPlanetPlugin {
                 );
                 Arc::new(atlas)
             }));
-            app.add_systems(Update, finish_ocean_planet_atlas);
+            app.add_systems(PostUpdate, stream_ocean_planet);
         } else {
             source.atlas = Some(Arc::new(globe_atlas(&provider, 1)));
         }
@@ -169,7 +226,7 @@ impl Plugin for OceanPlanetPlugin {
     }
 }
 
-fn finish_ocean_planet_atlas(mut source: ResMut<OceanPlanetSource>) {
+fn stream_ocean_planet(mut source: ResMut<OceanPlanetSource>, camera: Query<&OceanPlanetCamera>) {
     if let Some(atlas) = source
         .task
         .as_mut()
@@ -178,6 +235,37 @@ fn finish_ocean_planet_atlas(mut source: ResMut<OceanPlanetSource>) {
         source.atlas = Some(atlas);
         source.task = None;
     }
+    source.shelf.finish();
+    let Ok(camera) = camera.single() else { return };
+    let radius = source.planet.sea_level_radius_m();
+    if source.atlas.is_none() || (camera.0.length() - radius).abs() > 900.0 {
+        return;
+    }
+    let up = camera.0.normalize();
+    let east = up.any_orthonormal_vector();
+    let planet = source.planet.clone();
+    source.shelf.request(
+        up * radius,
+        east,
+        up.cross(east),
+        0,
+        move |direction, footprint| planet_shelf_texel(&planet, direction, footprint),
+    );
+}
+
+fn planet_shelf_texel(planet: &Planet, direction: DVec3, footprint: f64) -> [f32; 2] {
+    let sample = planet
+        .sample_terrain(planet_point(direction), footprint)
+        .surface;
+    [
+        (sample.bed_elevation_m - sample.water_elevation_m) as f32,
+        f32::from(u8::from(sample.marine)),
+    ]
+}
+
+fn planet_point(direction: DVec3) -> PlanetPoint {
+    PlanetPoint::from_cartesian(igor_renderer::glam::DVec3::from_array(direction.to_array()))
+        .expect("unit water sampling direction")
 }
 
 fn globe_atlas(planet: &Planet, side: u32) -> Atlas {
@@ -192,10 +280,7 @@ fn globe_atlas(planet: &Planet, side: u32) -> Atlas {
             let uv = (DVec2::new(f64::from(x % side), f64::from(y % side)) + 0.5) / f64::from(side)
                 + atlas_offset;
             let direction = world_core::coordinates::cube_direction(face, uv);
-            let point = PlanetPoint::from_cartesian(igor_renderer::glam::DVec3::from_array(
-                direction.to_array(),
-            ))
-            .unwrap();
+            let point = planet_point(direction);
             // Keep the original bottom values on both sides of the shore.
             // Inland uplift must not leak into interpolated water depths.
             let sample = planet.sample_baseline(point);
@@ -226,10 +311,16 @@ fn extract_ocean_planet(
     let Ok((camera, render_entity)) = cameras.single() else {
         return;
     };
+    let radius = source.planet.sea_level_radius_m();
+    let shelf = source.shelf.resident.as_ref().filter(|shelf| {
+        // The grids project onto a tangent plane. Retire a distant shelf
+        // before a relocation can project the opposite hemisphere onto it.
+        camera.0.dot(DVec3::from_array(shelf.frame.anchor)) > 0.0
+    });
     *frame = Frame {
         camera: Some(render_entity),
         eye: camera.0,
-        radius: source.radius,
+        radius,
         legacy: false,
         time: time.elapsed_secs_f64(),
         wind: DVec3::X,
@@ -237,7 +328,7 @@ fn extract_ocean_planet(
         sun: sun_direction(&lights),
         strength: 1.0,
         atlas: source.atlas.clone(),
-        shelf: None,
+        shelf: shelf.cloned(),
     };
 }
 
@@ -303,22 +394,17 @@ fn stream(
         sources.atlas_task = None;
         sources.atlas = atlas.map(Arc::new);
     }
-    if let Some(shelf) = sources
-        .shelf_task
-        .as_mut()
-        .and_then(|task| block_on(poll_once(task)))
-    {
-        sources.shelf_task = None;
+    let sources = &mut *sources;
+    if let Some(shelf) = sources.shelf.finish() {
         let anchor = DVec3::from_array(shelf.frame.anchor);
         // Keep a fixed world-space spectrum while moving along the same coast.
         // Re-select only on the first resolved coast or a substantial relocation.
         if sources.wind_anchor.is_none_or(|old| old.distance_squared(anchor) > 1600.0f64.powi(2)) {
-            if let Some(onshore) = shore_direction(&shelf) {
+            if let Some(onshore) = shore_direction(shelf) {
                 sources.wind = Some((onshore, anchor.normalize()));
                 sources.wind_anchor = Some(anchor);
             }
         }
-        sources.shelf = Some(Arc::new(shelf));
     }
     if keys.is_some_and(|keys| keys.just_pressed(KeyCode::F7)) {
         sources.calm = !sources.calm;
@@ -347,42 +433,17 @@ fn stream(
             + north * (height(north * 500.0) - height(-north * 500.0));
         sources.wind = Some((inland.try_normalize().unwrap_or(east), up));
     }
-    if sources.atlas.is_none()
-        || sources.shelf_task.is_some()
-        || (eye.length() - SEA_RADIUS).abs() > 900.0
-    {
+    if sources.atlas.is_none() || (eye.length() - SEA_RADIUS).abs() > 900.0 {
         return;
     }
     let revision = heights.construction_revision();
-    if sources.shelf.as_ref().is_some_and(|shelf| {
-        shelf.revision == revision
-            && DVec3::from_array(shelf.frame.anchor).distance_squared(anchor) < 80.0f64.powi(2)
-    }) || sources
-        .dry_anchor
-        .is_some_and(|dry| dry.distance_squared(anchor) < 400.0f64.powi(2))
-    {
-        return;
-    }
-
-    let nearby = [-960.0, 0.0, 960.0].into_iter().any(|x| {
-        [-960.0, 0.0, 960.0].into_iter().any(|y| {
-            let direction = (anchor + east * x + north * y).normalize();
-            heights.ocean_near_direction(direction)
-                && heights
-                    .sample(direction)
-                    .is_some_and(|height| (height - WATER_SURFACE_ELEVATION).abs() < 65.0)
-        })
-    });
-    if !nearby {
-        sources.dry_anchor = Some(anchor);
-        return;
-    }
-    sources.dry_anchor = None;
     let heights = heights.clone();
-    sources.shelf_task = Some(
-        AsyncComputeTaskPool::get()
-            .spawn(async move { build_shelf(&heights, anchor, east, north, revision) }),
-    );
+    sources.shelf.request(anchor, east, north, revision, move |direction, _| {
+        [
+            (heights.sample(direction).unwrap_or(100.0) - WATER_SURFACE_ELEVATION) as f32,
+            f32::from(u8::from(heights.ocean_near_direction(direction))),
+        ]
+    });
 }
 
 // Estimate a stable sea-to-land direction from actual connected-ocean
@@ -432,11 +493,11 @@ fn shore_direction(shelf: &Shelf) -> Option<DVec3> {
 }
 
 fn build_shelf(
-    heights: &SurfaceHeights,
     anchor: DVec3,
     east: DVec3,
     north: DVec3,
     revision: u64,
+    sample: impl Fn(DVec3, f64) -> [f32; 2],
 ) -> Shelf {
     let side = SHELF_SIZE as usize;
     let mut texels = Vec::with_capacity(side * side * SHELF_STEPS.len());
@@ -449,10 +510,7 @@ fn build_shelf(
                     + east * ((x as f64 - half) * step)
                     + north * ((y as f64 - half) * step))
                     .normalize();
-                texels.push([
-                    (heights.sample(radial).unwrap_or(100.0) - WATER_SURFACE_ELEVATION) as f32,
-                    f32::from(u8::from(heights.ocean_near_direction(radial))),
-                ]);
+                texels.push(sample(radial, step));
             }
         }
     }
@@ -492,7 +550,7 @@ fn extract(
     frame.strength = sources.strength.unwrap_or(1.0);
     frame.sun = sun_direction(&lights);
     frame.atlas.clone_from(&sources.atlas);
-    frame.shelf.clone_from(&sources.shelf);
+    frame.shelf.clone_from(&sources.shelf.resident);
 }
 
 fn sun_direction(lights: &Query<(&DirectionalLight, &GlobalTransform)>) -> Vec3 {
@@ -507,9 +565,9 @@ fn sun_direction(lights: &Query<(&DirectionalLight, &GlobalTransform)>) -> Vec3 
 // The existing local solver covers a 32 m square and may retain its
 // anchor until the camera moves 8 m. Include a conservative interpolation
 // margin and require the complete footprint to be in the fine shelf grid.
-fn local_surf_possible(shelf: &Shelf, eye: DVec3) -> bool {
+fn local_surf_possible(shelf: &Shelf, eye: DVec3, radius: f64) -> bool {
     let anchor=DVec3::from_array(shelf.frame.anchor);
-    let center=eye.normalize_or_zero()*SEA_RADIUS-anchor;
+    let center=eye.normalize_or_zero()*radius-anchor;
     let east=DVec3::from_array(shelf.frame.east.map(f64::from));
     let north=DVec3::from_array(shelf.frame.north.map(f64::from));
     let step=f64::from(shelf.frame.steps[0]);
@@ -665,7 +723,8 @@ fn draw<const DISTANT: bool>(
         }
         renderer
     });
-    if let Some(shelf) = frame.shelf.as_ref().filter(|_| !DISTANT) {
+    let active_shelf = frame.shelf.as_ref().filter(|_| !DISTANT);
+    if let Some(shelf) = active_shelf {
         if state_shelf
             .as_ref()
             .is_none_or(|current| !Arc::ptr_eq(current, shelf))
@@ -685,13 +744,13 @@ fn draw<const DISTANT: bool>(
     if !DISTANT {
         renderer.set_local_surf_possible(
             std::env::var("IGOR_WATER_OCCLUSION").as_deref()==Ok("0")
-                || state_shelf.as_ref().is_none_or(|shelf| local_surf_possible(shelf,frame.eye)),
+                || active_shelf.is_none_or(|shelf| local_surf_possible(shelf,frame.eye,frame.radius)),
         );
         renderer.set_min_water_distance(
             if std::env::var("IGOR_WATER_OCCLUSION").as_deref()==Ok("0") {
                 0.0
             } else {
-                state_shelf.as_ref().map_or(0.0, |shelf| {
+                active_shelf.map_or(0.0, |shelf| {
                     // A distance lower bound remains safe after subtracting the
                     // camera displacement (triangle inequality). Refresh only
                     // after 2 m of motion or a new shelf, not on camera rotation.
@@ -729,7 +788,7 @@ fn draw<const DISTANT: bool>(
         cube_warp: CUBE_CORRECTION as f32,
         atlas_uv_offset: (terrain_baked_uv(DVec2::ZERO).x - 0.5 / f64::from(HEIGHT_MAP_SIZE))
             as f32,
-        shelf: state_shelf.as_ref().map(|shelf| shelf.frame),
+        shelf: active_shelf.map(|shelf| shelf.frame),
     };
     let key = igor_renderer::PipelineKey {
         color: color.main_texture_format(),
@@ -785,4 +844,45 @@ fn draw<const DISTANT: bool>(
     drop(pass);
     state.shelf = state_shelf;
     state.water_distance = water_distance;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use igor_renderer::planet_generation::{GeographyConfig, PlanetConfig};
+
+    #[test]
+    fn planet_shelf_samples_the_rendered_bed_and_native_shore() {
+        let planet = Planet::new(PlanetConfig {
+            seed: 42,
+            ..Default::default()
+        })
+        .unwrap()
+        .with_geography(GeographyConfig::default())
+        .unwrap();
+        let (sin_lat, cos_lat) = 23.86_f64.to_radians().sin_cos();
+        let (sin_lon, cos_lon) = (-101.2606324_f64).to_radians().sin_cos();
+        let up = DVec3::new(cos_lat * cos_lon, sin_lat, cos_lat * sin_lon);
+        let east = DVec3::new(-sin_lon, 0.0, cos_lon);
+        let radius = planet.sea_level_radius_m();
+        let sample = |direction, footprint| planet_shelf_texel(&planet, direction, footprint);
+        let shelf = build_shelf(up * radius, east, up.cross(east), 0, sample);
+        let side = SHELF_SIZE as usize;
+        let center = side / 2;
+        for (tier, step) in SHELF_STEPS.into_iter().enumerate() {
+            for column in [center - 10, center + 10] {
+                let dx = (column as f64 - center as f64) * f64::from(step);
+                let direction = (up * radius + east * dx).normalize();
+                let point = planet_point(direction);
+                let ground = planet.sample_terrain(point, f64::from(step)).surface;
+                let texel = shelf.texels[tier * side * side + center * side + column];
+                assert_eq!(
+                    texel[0].to_bits(),
+                    (ground.bed_elevation_m as f32).to_bits()
+                );
+                assert_eq!(texel[1] > 0.0, planet.sample_baseline(point).marine);
+                assert_eq!(texel[0] < 0.0, dx > 0.0);
+            }
+        }
+    }
 }
