@@ -179,11 +179,12 @@ fn geography_coast_flight() {
     let coast =
         std::env::var("GEOGRAPHY_COAST_CENTER").unwrap_or_else(|_| "26.36,-100.4295882".into());
     let (latitude, longitude) = coast.split_once(',').expect("use LAT,LON");
+    let seed = std::env::var("GEOGRAPHY_SEED").unwrap_or_else(|_| "42".into());
     let mut launch = ocean_planet::Launch::parse(
         [
             "geography",
             "--seed",
-            "42",
+            &seed,
             "--latitude-deg",
             latitude,
             "--longitude-deg",
@@ -203,13 +204,37 @@ fn geography_coast_flight() {
     let east = DVec3::new(-sin_lon, 0.0, cos_lon);
     let planet = launch.planet.clone();
     let radius = planet.sea_level_radius_m();
-    let at = |d: f64| {
-        let (sin, cos) = (d / radius).sin_cos();
-        surveyed * cos + east * sin
-    };
     let point = |direction: DVec3| {
         PlanetPoint::from_cartesian(igor_renderer::glam::DVec3::from_array(direction.to_array()))
             .unwrap()
+    };
+    let heading = |bearing: f64| {
+        let (sin, cos) = bearing.to_radians().sin_cos();
+        east * sin + east.cross(surveyed) * cos
+    };
+    let bearing = match std::env::var("GEOGRAPHY_COAST_BEARING").as_deref() {
+        Ok("auto") => (0..16)
+            .map(|index| f64::from(index) * 22.5)
+            .filter_map(|bearing| {
+                let tangent = heading(bearing);
+                let sample = |d: f64| {
+                    planet.sample_baseline(point(surveyed + tangent * (d / radius)))
+                };
+                let land = sample(-1_000.0);
+                let sea = sample(1_000.0);
+                (!land.marine && sea.marine)
+                    .then_some((bearing, land.bed_elevation_m - sea.bed_elevation_m))
+            })
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .expect("no coast crossing within 1 km of survey center")
+            .0,
+        Ok(value) => value.parse::<f64>().unwrap(),
+        Err(_) => 90.0,
+    };
+    let across = heading(bearing);
+    let at = |d: f64| {
+        let (sin, cos) = (d / radius).sin_cos();
+        surveyed * cos + across * sin
     };
     let (mut land, mut sea) = (-1_000.0, 1_000.0);
     assert!(!planet.sample_baseline(point(at(land))).marine);
@@ -223,9 +248,9 @@ fn geography_coast_flight() {
         }
     }
     let offset = 0.5 * (land + sea);
-    println!("coast refinement shifted the survey crossing {offset:.2} m east");
+    println!("coast crossing {offset:.2} m from survey center on bearing {bearing}°");
     let radial = at(offset);
-    let east = (east - radial * radial.dot(east)).normalize();
+    let across = (across - radial * radial.dot(across)).normalize();
     let (mut app, target) = new_planet_app(launch);
     render_frame(&mut app);
     let frame_time = || TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(1.0 / 30.0));
@@ -258,8 +283,8 @@ fn geography_coast_flight() {
             span *= 0.75;
         }
         let (sin, cos) = (-sign * span / radius).sin_cos();
-        let up = radial * cos + east * sin;
-        let along = (east - up * up.dot(east)).normalize() * sign;
+        let up = radial * cos + across * sin;
+        let along = (across - up * up.dot(across)).normalize() * sign;
         let (sin, cos) = pitch.to_radians().sin_cos();
         // Strafe perpendicular to the view at a fixed sea-relative altitude.
         let bearing = up.cross(along);
@@ -281,9 +306,10 @@ fn geography_coast_flight() {
             // lasts one or two frames at the shore is flicker, not motion.
             let position = |m: f64| {
                 let (sin, cos) = (m / radius).sin_cos();
-                (radial * cos + east * sin) * (radius + altitude)
+                (radial * cos + across * sin) * (radius + altitude)
             };
-            let start = -sign * 0.22 * span;
+            let start = std::env::var("GEOGRAPHY_COAST_FLICKER_START")
+                .map_or(-sign * 0.22 * span, |value| value.parse::<f64>().unwrap());
             let (mut eye, _) = query.single_mut(app.world_mut()).unwrap();
             eye.0 = position(start);
             // Measure steady state: let the teleport's tile streaming finish.
@@ -332,7 +358,7 @@ fn geography_coast_flight() {
             crossed[usize::from(marine)] = true;
             crossings += usize::from(previous.is_some_and(|last| last != marine));
             previous = Some(marine);
-            let progress = sign * radius * eye.0.dot(east) / eye.0.length() / span;
+            let progress = sign * radius * eye.0.dot(across) / eye.0.length() / span;
             let tiles = app.world().resource::<OrbitalGeographyResidency>();
             assert!(tiles.leaves <= 1_200 && tiles.drawn > 0);
             if sequence && altitude == 14.0 && (-0.26..=0.26).contains(&progress) {
@@ -436,8 +462,8 @@ fn geography_coast_flight() {
             // Stand back over the land so the view looks across the shore.
             let back = altitude / pitch.to_radians().tan().abs();
             let (sin, cos) = (-back / radius).sin_cos();
-            let up = radial * cos + east * sin;
-            let along = (east - up * up.dot(east)).normalize();
+            let up = radial * cos + across * sin;
+            let along = (across - up * up.dot(across)).normalize();
             let (sin, cos) = pitch.to_radians().sin_cos();
             let forward = along * cos + up * sin;
             let frame_up = up * cos - along * sin;
