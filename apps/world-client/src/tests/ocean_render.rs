@@ -30,6 +30,7 @@ fn geography_orbit_sweep() {
     fs::create_dir_all(&output).unwrap();
     let seed = std::env::var("GEOGRAPHY_SEED").unwrap_or_else(|_| "42".into());
     let view = std::env::var("GEOGRAPHY_VIEW").unwrap_or_else(|_| "orbit".into());
+    let deformation = std::env::var("GEOGRAPHY_DEFORMATION").unwrap_or_else(|_| "multiscale".into());
     let geology = std::env::var("GEOGRAPHY_CAPTURE_GEOLOGY").as_deref() == Ok("1");
     let launch = ocean_planet::Launch::parse(
         [
@@ -38,6 +39,8 @@ fn geography_orbit_sweep() {
             seed.clone(),
             "--view".into(),
             view.clone(),
+            "--terrain-deformation".into(),
+            deformation,
         ]
         .into_iter(),
     )
@@ -378,12 +381,14 @@ fn geography_inspection_flight() {
     fs::create_dir_all(&output).unwrap();
     let seed = std::env::var("GEOGRAPHY_SEED").unwrap_or_else(|_| "42".into());
     let center = std::env::var("GEOGRAPHY_CENTER").unwrap_or_else(|_| "26.36,-108.68".into());
+    let deformation = std::env::var("GEOGRAPHY_DEFORMATION").unwrap_or_else(|_| "multiscale".into());
     let (latitude, longitude) = center.split_once(',').expect("use LAT,LON");
-    for mode in [GeologyDebugMode::Hillshade, GeologyDebugMode::Clay] {
+    for mode in [GeologyDebugMode::Normal, GeologyDebugMode::Hillshade, GeologyDebugMode::Clay] {
         let launch = ocean_planet::Launch::parse(
             [
                 "geography", "--seed", &seed, "--view", "orbit", "--latitude-deg", latitude,
                 "--longitude-deg", longitude,
+                "--terrain-deformation", &deformation,
             ]
             .map(str::to_owned)
             .into_iter(),
@@ -522,31 +527,33 @@ fn geography_inspection_flight() {
         fly(&mut app, &[], 30);
         settle(&mut app, "07-mountains");
         capture(&mut app, &target, path("07-mountains"));
-        let original = fs::read(path("07-mountains")).unwrap();
-        for _ in 0..6 {
-            press_key(&mut app, KeyCode::BracketRight, Key::Character("]".into()));
+        if mode != GeologyDebugMode::Normal {
+            let original = fs::read(path("07-mountains")).unwrap();
+            for _ in 0..6 {
+                press_key(&mut app, KeyCode::BracketRight, Key::Character("]".into()));
+            }
+            frame(&mut app);
+            capture(&mut app, &target, path("08-mountains-light-45"));
+            let turned = fs::read(path("08-mountains-light-45")).unwrap();
+            assert!(turned != original, "turning the light did not change {label}");
+            hold(&mut app, &[KeyCode::ShiftLeft], true);
+            for _ in 0..3 {
+                press_key(&mut app, KeyCode::BracketLeft, Key::Character("[".into()));
+            }
+            hold(&mut app, &[KeyCode::ShiftLeft], false);
+            frame(&mut app);
+            capture(&mut app, &target, path("09-mountains-light-45-low"));
+            let lowered = fs::read(path("09-mountains-light-45-low")).unwrap();
+            assert!(lowered != turned, "lowering the light did not change {label}");
+            for _ in 0..6 {
+                press_key(&mut app, KeyCode::BracketLeft, Key::Character("[".into()));
+            }
+            hold(&mut app, &[KeyCode::ShiftLeft], true);
+            for _ in 0..3 {
+                press_key(&mut app, KeyCode::BracketRight, Key::Character("]".into()));
+            }
+            hold(&mut app, &[KeyCode::ShiftLeft], false);
         }
-        frame(&mut app);
-        capture(&mut app, &target, path("08-mountains-light-45"));
-        let turned = fs::read(path("08-mountains-light-45")).unwrap();
-        assert!(turned != original, "turning the light did not change {label}");
-        hold(&mut app, &[KeyCode::ShiftLeft], true);
-        for _ in 0..3 {
-            press_key(&mut app, KeyCode::BracketLeft, Key::Character("[".into()));
-        }
-        hold(&mut app, &[KeyCode::ShiftLeft], false);
-        frame(&mut app);
-        capture(&mut app, &target, path("09-mountains-light-45-low"));
-        let lowered = fs::read(path("09-mountains-light-45-low")).unwrap();
-        assert!(lowered != turned, "lowering the light did not change {label}");
-        for _ in 0..6 {
-            press_key(&mut app, KeyCode::BracketLeft, Key::Character("[".into()));
-        }
-        hold(&mut app, &[KeyCode::ShiftLeft], true);
-        for _ in 0..3 {
-            press_key(&mut app, KeyCode::BracketRight, Key::Character("]".into()));
-        }
-        hold(&mut app, &[KeyCode::ShiftLeft], false);
 
         // Aerial: climb to an oblique regional view.
         hold(&mut app, &[KeyCode::KeyE, KeyCode::ShiftLeft], true);
@@ -558,6 +565,9 @@ fn geography_inspection_flight() {
         capture(&mut app, &target, path("10-aerial"));
 
         // F4 leaves the inspection modes for the next view in the cycle.
+        if mode == GeologyDebugMode::Normal {
+            continue;
+        }
         let leave = GeologyDebugMode::CYCLE.len() - presses;
         for _ in 0..leave {
             press_key(&mut app, KeyCode::F4, Key::F4);

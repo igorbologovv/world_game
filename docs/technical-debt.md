@@ -1,6 +1,6 @@
 # Terrain generation technical debt
 
-This records work for later review after the Phase 5.2.2 hygiene pass, updated for Phase 5.2.3. The independent planet uses surface generation version 11, ridge tree version 4, and mountain version 1. Optimization and profiling campaigns remain Phase 10.
+This records work for later review after the Phase 5.2.2 hygiene pass, updated for Phase 5.2.3 Stage 1. The independent planet defaults to surface generation version 13. The ridge comparison uses surface version 12, ridge tree version 5, and mountain profile version 2. Optimization and profiling campaigns remain Phase 10.
 
 ## Optimization opportunities
 
@@ -16,7 +16,7 @@ This records work for later review after the Phase 5.2.2 hygiene pass, updated f
 
 ## Filtering accuracy
 
-- **Mountain overlaps at orbital footprints.** At 10.6 km and 21.2 km footprints, filtered relief around junctions and root crossings is 2–12% below a Gaussian average of full-resolution relief. Before the Phase 5.2.3 flank revision this was within ±3.5%. The union deficit is volume-consistent. The remaining shortfall comes from the area-matched reference bell, whose peak is lower than a Gaussian's, and from junction suppression where σ is several times the ridge width. These footprints are selected only from orbit. [Mountain composition](../vendor/igor-renderer/src/planet_generation/mountains.rs) · [Profile filter](../vendor/igor-renderer/src/planet_generation/mountains/profile.rs)
+- **Mountain overlaps in the ridge comparison.** At 10.6 km and 21.2 km footprints, filtered relief around junctions and root crossings is 2–12% below a Gaussian average of full-resolution relief. Before the Phase 5.2.3 flank revision this was within ±3.5%. The union deficit is volume-consistent. The remaining shortfall comes from the area-matched reference bell, whose peak is lower than a Gaussian's, and from junction suppression where σ is several times the ridge width. These footprints are selected only from orbit. [Mountain composition](../vendor/igor-renderer/src/planet_generation/mountains.rs) · [Profile filter](../vendor/igor-renderer/src/planet_generation/mountains/profile.rs)
 
 ## Cross-platform determinism
 

@@ -11,14 +11,14 @@ use bevy::{
     prelude::*,
     render::render_resource::TextureUsages,
 };
-use igor_renderer::planet_generation::{GeographyConfig, Planet, PlanetConfig};
+use igor_renderer::planet_generation::{GeographyConfig, Planet, PlanetConfig, TerrainDeformation};
 use world_terrain::OrbitalGeographyPlugin;
 use world_water::{OceanPlanetCamera, OceanPlanetPlugin};
 
 pub(super) const USAGE: &str = "Usage: world-client --planet ocean [--seed N] [--depth-m M] [--view surface|flight|orbit]\n\
                                world-client --planet geography [--seed N] [--depth-m M] [--view orbit|continental|regional|aerial] \
                                [--latitude-deg DEG] [--longitude-deg DEG] [--land-scale S] \
-                               [--coast-roughness S] [--archipelagos N]";
+                               [--coast-roughness S] [--archipelagos N] [--terrain-deformation multiscale|ridges]";
 
 #[derive(Clone, Copy, Resource)]
 pub(super) struct GeographyOrbit {
@@ -139,6 +139,7 @@ impl Launch {
         };
         let mut config = PlanetConfig::default();
         let mut geography = GeographyConfig::default();
+        let mut deformation = TerrainDeformation::default();
         let mut orbit = GeographyOrbit {
             latitude_deg: 15.0,
             longitude_deg: 0.0,
@@ -185,6 +186,13 @@ impl Launch {
                     geography.archipelagos =
                         value.parse().map_err(|_| "Invalid archipelago count")?
                 }
+                "--terrain-deformation" if geography_enabled => {
+                    deformation = match value.as_str() {
+                        "multiscale" => TerrainDeformation::Multiscale,
+                        "ridges" => TerrainDeformation::RidgeProfiles,
+                        _ => return Err(format!("Unknown terrain deformation {value}")),
+                    };
+                }
                 _ => return Err(format!("Unknown planet option {flag}")),
             }
         }
@@ -198,6 +206,7 @@ impl Launch {
                 );
             }
             planet = planet
+                .with_terrain_deformation(deformation)
                 .with_geography(geography)
                 .map_err(|error| error.to_string())?;
         }
@@ -415,6 +424,15 @@ mod tests {
         assert!(parse("geography --latitude-deg NaN").is_err());
         assert!(parse("geography --land-scale 5").is_err());
         assert!(parse("ocean --archipelagos 8").is_err());
+        assert!(parse("ocean --terrain-deformation ridges").is_err());
+        assert!(parse("geography --terrain-deformation unknown").is_err());
+        assert_eq!(
+            parse("geography --terrain-deformation ridges")
+                .unwrap()
+                .planet
+                .generation_version(),
+            12
+        );
         assert_eq!(parse("ocean").unwrap().planet.generation_version(), 1);
     }
 }
