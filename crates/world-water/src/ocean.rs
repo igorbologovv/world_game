@@ -47,6 +47,7 @@ struct Atlas {
     // Native topology remains separate from the resampled depth atlas.
     marine_domain: Option<([u32; 2], Vec<f32>)>,
     baked_ocean: Option<igor_renderer::ocean::BakedOcean>,
+    coastal_key: u32,
 }
 
 struct Shelf {
@@ -294,10 +295,11 @@ fn globe_atlas(planet: &Planet, side: u32) -> Atlas {
         let (size, field) = geography.marine_lattice();
         (size, field.to_vec())
     });
-    let baked_ocean = marine_domain.as_ref().map(|(size, field)| {
+    let coastal_key = planet.coast_refinement_key();
+    let baked_ocean = marine_domain.as_ref().filter(|_| coastal_key == 0).map(|(size, field)| {
         igor_renderer::ocean::BakedOcean::from_marine_lattice(*size, field)
     });
-    Atlas { size, texels, marine_domain, baked_ocean }
+    Atlas { size, texels, marine_domain, baked_ocean, coastal_key }
 }
 
 fn extract_ocean_planet(
@@ -375,6 +377,7 @@ fn load_atlas(path: &Path, heights: &SurfaceHeights) -> Option<Atlas> {
         texels,
         marine_domain: None,
         baked_ocean: None,
+        coastal_key: 0,
     })
 }
 
@@ -718,6 +721,7 @@ fn draw<const DISTANT: bool>(
         if let Some((size, field)) = &atlas.marine_domain {
             renderer.set_marine_domain(gpu, &queue, *size, field);
         }
+        renderer.set_coast_refinement(atlas.coastal_key);
         if let Some(baked) = &atlas.baked_ocean {
             renderer.set_baked_ocean(gpu, baked);
         }
@@ -862,9 +866,20 @@ mod tests {
         .unwrap();
         let (sin_lat, cos_lat) = 23.86_f64.to_radians().sin_cos();
         let (sin_lon, cos_lon) = (-101.2606324_f64).to_radians().sin_cos();
-        let up = DVec3::new(cos_lat * cos_lon, sin_lat, cos_lat * sin_lon);
+        let surveyed = DVec3::new(cos_lat * cos_lon, sin_lat, cos_lat * sin_lon);
         let east = DVec3::new(-sin_lon, 0.0, cos_lon);
         let radius = planet.sea_level_radius_m();
+        // Center on the refined shoreline crossing east of the surveyed point.
+        let at = |m: f64| (surveyed + east * (m / radius)).normalize();
+        let (mut land, mut sea) = (-1_000.0, 1_000.0);
+        assert!(!planet.sample_baseline(planet_point(at(land))).marine);
+        assert!(planet.sample_baseline(planet_point(at(sea))).marine);
+        for _ in 0..40 {
+            let mid = 0.5 * (land + sea);
+            if planet.sample_baseline(planet_point(at(mid))).marine { sea = mid } else { land = mid }
+        }
+        let up = at(0.5 * (land + sea));
+        let east = (east - up * up.dot(east)).normalize();
         let sample = |direction, footprint| planet_shelf_texel(&planet, direction, footprint);
         let shelf = build_shelf(up * radius, east, up.cross(east), 0, sample);
         let side = SHELF_SIZE as usize;

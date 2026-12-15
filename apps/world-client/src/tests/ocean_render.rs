@@ -199,17 +199,46 @@ fn geography_coast_flight() {
     };
     let (sin_lat, cos_lat) = latitude.parse::<f64>().unwrap().to_radians().sin_cos();
     let (sin_lon, cos_lon) = longitude.parse::<f64>().unwrap().to_radians().sin_cos();
-    let radial = DVec3::new(cos_lat * cos_lon, sin_lat, cos_lat * sin_lon);
+    let surveyed = DVec3::new(cos_lat * cos_lon, sin_lat, cos_lat * sin_lon);
     let east = DVec3::new(-sin_lon, 0.0, cos_lon);
     let planet = launch.planet.clone();
     let radius = planet.sea_level_radius_m();
+    let at = |d: f64| {
+        let (sin, cos) = (d / radius).sin_cos();
+        surveyed * cos + east * sin
+    };
+    let point = |direction: DVec3| {
+        PlanetPoint::from_cartesian(igor_renderer::glam::DVec3::from_array(direction.to_array()))
+            .unwrap()
+    };
+    let (mut land, mut sea) = (-1_000.0, 1_000.0);
+    assert!(!planet.sample_baseline(point(at(land))).marine);
+    assert!(planet.sample_baseline(point(at(sea))).marine);
+    for _ in 0..28 {
+        let mid = 0.5 * (land + sea);
+        if planet.sample_baseline(point(at(mid))).marine {
+            sea = mid;
+        } else {
+            land = mid;
+        }
+    }
+    let offset = 0.5 * (land + sea);
+    println!("coast refinement shifted the survey crossing {offset:.2} m east");
+    let radial = at(offset);
+    let east = (east - radial * radial.dot(east)).normalize();
     let (mut app, target) = new_planet_app(launch);
     render_frame(&mut app);
     let frame_time = || TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(1.0 / 30.0));
     let pause = || TimeUpdateStrategy::ManualDuration(Duration::ZERO);
     let altitude_filter = std::env::var("GEOGRAPHY_COAST_ALTITUDE").ok();
+    let sequence = std::env::var_os("GEOGRAPHY_COAST_SEQUENCE").is_some();
+    // FRAMES,STEP_M of a slow time-frozen pass before each coast crossing.
+    let flicker = std::env::var("GEOGRAPHY_COAST_FLICKER").ok().map(|value| {
+        let (frames, step) = value.split_once(',').unwrap_or((&value, "0.02"));
+        (frames.parse::<usize>().unwrap(), step.parse::<f64>().unwrap())
+    });
 
-    for (altitude, span, sign, pitch, boost) in [
+    for (altitude, mut span, sign, pitch, boost) in [
         (14.0, 360.0, 1.0, -18.0_f64, true),
         (85.0, 720.0, -1.0, -21.0, false),
         (700.0, 3_000.0, 1.0, -28.0, false),
@@ -221,6 +250,12 @@ fn geography_coast_flight() {
             .is_some_and(|filter| filter != &label)
         {
             continue;
+        }
+        while span > 80.0
+            && planet.sample_terrain(point(at(offset - span)), 2.6).surface.bed_elevation_m
+                > altitude - 3.0
+        {
+            span *= 0.75;
         }
         let (sin, cos) = (-sign * span / radius).sin_cos();
         let up = radial * cos + east * sin;
@@ -240,6 +275,40 @@ fn geography_coast_flight() {
         for _ in 0..24 {
             render_frame(&mut app);
         }
+        if let Some((frames, step)) = flicker {
+            // Frozen ocean time and small sideways steps. Beyond about 20 m
+            // the image moves by under a pixel per frame, so a change that
+            // lasts one or two frames at the shore is flicker, not motion.
+            let position = |m: f64| {
+                let (sin, cos) = (m / radius).sin_cos();
+                (radial * cos + east * sin) * (radius + altitude)
+            };
+            let start = -sign * 0.22 * span;
+            let (mut eye, _) = query.single_mut(app.world_mut()).unwrap();
+            eye.0 = position(start);
+            // Measure steady state: let the teleport's tile streaming finish.
+            let mut settled = 0;
+            for _ in 0..900 {
+                render_frame(&mut app);
+                let tiles = app.world().resource::<OrbitalGeographyResidency>();
+                settled = if tiles.ready && tiles.pending == 0 { settled + 1 } else { 0 };
+                if settled == 30 {
+                    break;
+                }
+            }
+            assert_eq!(settled, 30, "terrain streaming did not settle");
+            for frame in 0..frames {
+                let (mut eye, _) = query.single_mut(app.world_mut()).unwrap();
+                eye.0 = position(start + sign * step * frame as f64);
+                capture(&mut app, &target, output.join(format!("flicker-{label}-{frame:03}.png")));
+            }
+            println!("coast flicker sequence {label} m: {frames} frames, {step} m per frame");
+            let (mut eye, _) = query.single_mut(app.world_mut()).unwrap();
+            eye.0 = up * (radius + altitude);
+            for _ in 0..8 {
+                render_frame(&mut app);
+            }
+        }
         {
             let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
             keys.press(KeyCode::KeyD);
@@ -252,23 +321,31 @@ fn geography_coast_flight() {
             .enumerate()
             .peekable();
         let mut crossed = [false; 2];
+        let mut crossings = 0;
+        let mut previous = None;
+        let mut motion_frame = 0;
         app.insert_resource(frame_time());
         for _ in 0..900 {
             render_frame(&mut app);
             let (eye, _) = query.single_mut(app.world_mut()).unwrap();
-            let point = PlanetPoint::from_cartesian(igor_renderer::glam::DVec3::from_array(
-                eye.0.to_array(),
-            ))
-            .unwrap();
-            let marine = planet.sample_baseline(point).marine;
+            let marine = planet.sample_baseline(point(eye.0)).marine;
             crossed[usize::from(marine)] = true;
+            crossings += usize::from(previous.is_some_and(|last| last != marine));
+            previous = Some(marine);
             let progress = sign * radius * eye.0.dot(east) / eye.0.length() / span;
+            let tiles = app.world().resource::<OrbitalGeographyResidency>();
+            assert!(tiles.leaves <= 1_200 && tiles.drawn > 0);
+            if sequence && altitude == 14.0 && (-0.26..=0.26).contains(&progress) {
+                app.insert_resource(pause());
+                capture(&mut app, &target, output.join(format!("motion-{motion_frame:03}.png")));
+                app.insert_resource(frame_time());
+                motion_frame += 1;
+            }
             let Some(&(index, position)) = captures.peek() else {
                 break;
             };
             if progress >= position {
                 let tiles = app.world().resource::<OrbitalGeographyResidency>();
-                assert!(tiles.leaves <= 1_200 && tiles.drawn > 0);
                 println!(
                     "coast,{altitude},{index},marine={marine},progress={progress:.3},tiles={}",
                     tiles.drawn
@@ -284,9 +361,12 @@ fn geography_coast_flight() {
             }
         }
         assert!(
-            captures.next().is_none() && crossed == [true; 2],
+            captures.next().is_none() && crossed == [true; 2] && crossings == 1,
             "{label} m did not cross the coast"
         );
+        if sequence && altitude == 14.0 {
+            assert!(motion_frame > 16, "coastal motion sequence was too short");
+        }
         let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
         keys.release(KeyCode::KeyD);
         keys.release(KeyCode::ShiftLeft);
