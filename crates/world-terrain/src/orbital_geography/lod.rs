@@ -18,10 +18,11 @@ use igor_renderer::terrain::GroundVertex;
 use crate::terrain_surface::{Tile, GRID};
 
 /// Vertex payloads: geology (also the production view), macrorelief and bedrock.
-pub(super) const PAYLOADS: usize = 3;
+pub(super) const PAYLOADS: usize = 4;
 pub(super) const GEOLOGY: usize = 0;
 pub(super) const MACRORELIEF: usize = 1;
 pub(super) const BEDROCK: usize = 2;
+pub(super) const COAST: usize = 3;
 
 pub(super) type Vertices = Arc<[GroundVertex]>;
 
@@ -347,6 +348,14 @@ impl Quadtree {
                     local.z,
                     mix(a.local[3], b.local[3]),
                 ];
+            } else if payload == COAST {
+                // Coastal distance and band interpolate; codes are copied.
+                vertex.local = [
+                    mix(a.local[0], b.local[0]),
+                    mix(a.local[1], b.local[1]),
+                    local.z,
+                    near.local[3],
+                ];
             } else {
                 vertex.local = [local.x, local.y, local.z, near.local[3]];
             }
@@ -452,7 +461,7 @@ mod tests {
             bound: 0.0,
             relief: 2.0 * amplitude,
             land: true,
-            native: [Some(vertices.clone()), Some(vertices), None],
+            native: [Some(vertices.clone()), Some(vertices), None, None],
         }
     }
 

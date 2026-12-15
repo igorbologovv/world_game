@@ -33,11 +33,12 @@ use igor_renderer::{
     planet_generation::{Planet, PlanetPoint},
     terrain::{GroundVertex, Patch},
     terrain_gpu::{
-        write_background_debug, write_bedrock_debug, write_geology_debug, write_macrorelief_debug,
-        write_mountain_debug, GeologyDebugMode, InspectionLight, RidgeOverlay,
+        write_background_debug, write_bedrock_debug, write_coast_debug, write_geology_debug,
+        write_macrorelief_debug, write_mountain_debug, GeologyDebugMode, InspectionLight,
+        RidgeOverlay,
     },
 };
-use lod::{Node, Quadtree, Vertices, BEDROCK, GEOLOGY, MACRORELIEF};
+use lod::{Node, Quadtree, Vertices, BEDROCK, COAST, GEOLOGY, MACRORELIEF};
 use world_core::runtime::PlanetFixedCamera;
 
 /// Finest subdivision, about 2.6 m between samples on the production planet.
@@ -329,7 +330,7 @@ fn sample_tile(planet: &Planet, tile: Tile, bedrock: bool) -> Node {
         bound: bound * (1.0 + 1e-6) + 1.0,
         relief: heights[1] - heights[0],
         land,
-        native: [Some(geology), Some(macrorelief.into()), bedrock],
+        native: [Some(geology), Some(macrorelief.into()), bedrock, None],
     }
 }
 
@@ -359,6 +360,24 @@ fn sample_bedrock(planet: &Planet, tile: Tile, geology: &[GroundVertex]) -> Vert
             if let Some(sample) = planet.sample_bedrock(point.at_radius(radius + height), footprint_m, true) {
                 write_bedrock_debug(&mut vertex, sample);
             }
+            vertex
+        })
+        .collect::<Vec<_>>()
+        .into()
+}
+
+/// The coastal diagnostics payload of a sampled tile, on its geology vertices.
+fn sample_coast(planet: &Planet, tile: Tile, geology: &[GroundVertex]) -> Vertices {
+    let footprint_m = footprint(planet.sea_level_radius_m(), tile.level());
+    geology
+        .iter()
+        .enumerate()
+        .map(|(index, vertex)| {
+            let local = DVec2::new((index % (GRID + 1)) as f64, (index / (GRID + 1)) as f64);
+            let point = planet_point(tile.direction(local / GRID as f64));
+            let (sample, coast) = planet.sample_terrain_with_coast(point, footprint_m);
+            let mut vertex = *vertex;
+            write_coast_debug(&mut vertex, sample.surface, coast);
             vertex
         })
         .collect::<Vec<_>>()
@@ -404,7 +423,8 @@ pub struct OrbitalGeographyResidency {
 enum Output {
     Roots(Vec<(Tile, Node)>),
     Children(Vec<(Tile, Node)>),
-    Bedrock(Vertices),
+    /// A lazily sampled diagnostics payload: bedrock or coast.
+    Payload(usize, Vertices),
 }
 
 struct Job {
@@ -439,6 +459,7 @@ fn payload_of(mode: GeologyDebugMode) -> usize {
         | GeologyDebugMode::MountainRelief => MACRORELIEF,
         // Inspection shades the composed normals that every payload carries.
         GeologyDebugMode::Hillshade | GeologyDebugMode::Clay => GEOLOGY,
+        mode if mode.is_coastal() => COAST,
         _ => GEOLOGY,
     }
 }
@@ -520,8 +541,8 @@ fn stream_tiles(
                     changed.extend(tile.children());
                 }
             }
-            Output::Bedrock(vertices) => {
-                if terrain.tree.add_payload(tile, BEDROCK, vertices) {
+            Output::Payload(index, vertices) => {
+                if terrain.tree.add_payload(tile, index, vertices) {
                     changed.push(tile);
                 }
             }
@@ -605,11 +626,12 @@ fn stream_tiles(
         });
         terrain.jobs.insert(tile, Job { task, split: true });
     }
-    let mut missing: Vec<(f64, Tile, Vertices)> = if bedrock {
+    let lazy = payload_of(terrain.geology_debug);
+    let mut missing: Vec<(f64, Tile, Vertices)> = if lazy == BEDROCK || lazy == COAST {
         terrain
             .tree
             .leaves()
-            .filter(|(tile, node, _)| node.native[BEDROCK].is_none() && !terrain.jobs.contains_key(tile))
+            .filter(|(tile, node, _)| node.native[lazy].is_none() && !terrain.jobs.contains_key(tile))
             .filter_map(|(tile, node, _)| {
                 let geology = node.native[GEOLOGY].clone()?;
                 Some((view.error(tile, node, terrain.radius), tile, geology))
@@ -625,14 +647,23 @@ fn stream_tiles(
             break;
         }
         let planet = terrain.planet.clone();
-        let task = pool.spawn(async move { Output::Bedrock(sample_bedrock(&planet, tile, &geology)) });
+        let task = pool.spawn(async move {
+            let vertices = if lazy == COAST {
+                sample_coast(&planet, tile, &geology)
+            } else {
+                sample_bedrock(&planet, tile, &geology)
+            };
+            Output::Payload(lazy, vertices)
+        });
         terrain.jobs.insert(tile, Job { task, split: false });
     }
     terrain.tree.restitch(&changed);
 
     // The local ocean refracts and depth-tests against the opaque terrain.
     // Mixed shore tiles and their submerged neighbors must form one bed.
-    let draw_bed = uses_local_surface(view.eye.length() - terrain.radius, distance_rendering_enabled());
+    // Coastal inspection shows the seabed at every height.
+    let draw_bed = uses_local_surface(view.eye.length() - terrain.radius, distance_rendering_enabled())
+        || terrain.geology_debug.is_coastal();
     let index = payload_of(terrain.geology_debug);
     let visible: Vec<_> = terrain
         .tree
@@ -772,7 +803,7 @@ mod tests {
             bound: bound + 1.0,
             relief: 0.0,
             land: true,
-            native: [Some(vertices.clone()), Some(vertices), None],
+            native: [Some(vertices.clone()), Some(vertices), None, None],
         }
     }
 

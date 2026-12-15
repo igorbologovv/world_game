@@ -126,14 +126,14 @@ fn geography_orbit_sweep() {
                 let current = loop {
                     capture(&mut app, &target, path.clone());
                     let current = fs::read(&path).unwrap();
-                    if !matches!(
+                    if !(matches!(
                         mode,
                         GeologyDebugMode::Bedrock
                             | GeologyDebugMode::Uplift
                             | GeologyDebugMode::Relief
                             | GeologyDebugMode::Background
                             | GeologyDebugMode::MountainRelief
-                    ) || current != normal_bytes
+                    ) || mode.is_coastal()) || current != normal_bytes
                     {
                         break current;
                     }
@@ -360,8 +360,10 @@ fn geography_coast_flight() {
                 captures.next();
             }
         }
+        // An irregular coast may be crossed more than once; land to sea
+        // is an odd number of crossings.
         assert!(
-            captures.next().is_none() && crossed == [true; 2] && crossings == 1,
+            captures.next().is_none() && crossed == [true; 2] && crossings % 2 == 1,
             "{label} m did not cross the coast"
         );
         if sequence && altitude == 14.0 {
@@ -398,6 +400,96 @@ fn geography_coast_flight() {
             }
         }
         assert!(next.is_none(), "flight did not cross the ocean LOD handoff");
+    }
+
+    // Ascent from the coast to orbital scales over the same crossing, with
+    // streaming settled at each height. GEOGRAPHY_COAST_DEBUG=1 also
+    // captures the coastal inspection modes at each height.
+    if altitude_filter
+        .as_deref()
+        .is_none_or(|filter| filter == "ascent")
+    {
+        use igor_renderer::terrain_gpu::GeologyDebugMode;
+        let debug = std::env::var_os("GEOGRAPHY_COAST_DEBUG").is_some();
+        app.insert_resource(pause());
+        let settle = |app: &mut App| {
+            let mut settled = 0;
+            for _ in 0..1_500 {
+                render_frame(app);
+                let tiles = app.world().resource::<OrbitalGeographyResidency>();
+                settled = if tiles.ready && tiles.pending == 0 { settled + 1 } else { 0 };
+                if settled == 12 {
+                    return true;
+                }
+            }
+            false
+        };
+        let mut mode = GeologyDebugMode::Normal;
+        let mut hidden = false;
+        for (altitude, pitch) in [
+            (3_000.0, -40.0_f64),
+            (15_000.0, -55.0),
+            (60_000.0, -70.0),
+            (250_000.0, -85.0),
+            (1_200_000.0, -89.0),
+        ] {
+            // Stand back over the land so the view looks across the shore.
+            let back = altitude / pitch.to_radians().tan().abs();
+            let (sin, cos) = (-back / radius).sin_cos();
+            let up = radial * cos + east * sin;
+            let along = (east - up * up.dot(east)).normalize();
+            let (sin, cos) = pitch.to_radians().sin_cos();
+            let forward = along * cos + up * sin;
+            let frame_up = up * cos - along * sin;
+            let mut query = app
+                .world_mut()
+                .query::<(&mut OceanPlanetCamera, &mut Transform)>();
+            let (mut eye, mut pose) = query.single_mut(app.world_mut()).unwrap();
+            eye.0 = up * (radius + altitude);
+            *pose = Transform::IDENTITY.looking_to(forward.as_vec3(), frame_up.as_vec3());
+            let label = format!("ascent-{:.0}km", altitude / 1_000.0);
+            let modes: Vec<GeologyDebugMode> = if debug {
+                std::iter::once(GeologyDebugMode::Normal)
+                    .chain(GeologyDebugMode::CYCLE.into_iter().filter(|m| m.is_coastal()))
+                    .collect()
+            } else {
+                vec![GeologyDebugMode::Normal]
+            };
+            for wanted in modes {
+                while mode != wanted {
+                    press_key(&mut app, KeyCode::F4, Key::F4);
+                    mode = mode.next();
+                }
+                // Coastal inspection hides the water (F6) to show the
+                // seabed; contact is also captured under the water.
+                let variants: &[bool] = match wanted {
+                    GeologyDebugMode::Normal => &[false],
+                    GeologyDebugMode::CoastContact => &[true, false],
+                    _ => &[true],
+                };
+                for &hide in variants {
+                    if hide != hidden {
+                        press_key(&mut app, KeyCode::F6, Key::F6);
+                        hidden = hide;
+                    }
+                    let ready = settle(&mut app);
+                    let name = match (wanted, hide) {
+                        (GeologyDebugMode::Normal, _) => format!("{label}.png"),
+                        (_, true) => format!("{label}-{}.png", wanted.label()),
+                        (_, false) => format!("{label}-{}-water.png", wanted.label()),
+                    };
+                    println!("coast ascent {label} {}: settled={ready}", wanted.label());
+                    capture(&mut app, &target, output.join(name));
+                }
+            }
+        }
+        while mode != GeologyDebugMode::Normal {
+            press_key(&mut app, KeyCode::F4, Key::F4);
+            mode = mode.next();
+        }
+        if hidden {
+            press_key(&mut app, KeyCode::F6, Key::F6);
+        }
     }
 }
 

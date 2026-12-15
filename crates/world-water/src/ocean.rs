@@ -186,6 +186,18 @@ pub struct OceanPlanetPlugin(
 
 pub use world_core::runtime::PlanetFixedCamera as OceanPlanetCamera;
 
+/// Hides the independent planet's ocean, for example to inspect the seabed
+/// and the coastal terrain under it. F6 toggles it.
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OceanPlanetHidden(pub bool);
+
+fn toggle_ocean_planet(keys: Option<Res<ButtonInput<KeyCode>>>, mut hidden: ResMut<OceanPlanetHidden>) {
+    if keys.is_some_and(|keys| keys.just_pressed(KeyCode::F6)) {
+        hidden.0 = !hidden.0;
+        info!("Ocean {}", if hidden.0 { "hidden" } else { "shown" });
+    }
+}
+
 #[derive(Resource)]
 struct OceanPlanetSource {
     planet: Planet,
@@ -200,6 +212,8 @@ impl Plugin for OceanPlanetPlugin {
             return;
         };
         render_app.add_systems(ExtractSchedule, extract_ocean_planet);
+        app.init_resource::<OceanPlanetHidden>()
+            .add_systems(Update, toggle_ocean_planet);
 
         let provider = self.0.clone();
         let mut source = OceanPlanetSource {
@@ -291,10 +305,9 @@ fn globe_atlas(planet: &Planet, side: u32) -> Atlas {
             ]);
         }
     }
-    let marine_domain = planet.geography().map(|geography| {
-        let (size, field) = geography.marine_lattice();
-        (size, field.to_vec())
-    });
+    // With coastal morphology this is the coastal envelope; the terrain
+    // depth test then places the shoreline.
+    let marine_domain = planet.marine_envelope().map(|(size, field)| (size, field.to_vec()));
     let coastal_key = planet.coast_refinement_key();
     let baked_ocean = marine_domain.as_ref().filter(|_| coastal_key == 0).map(|(size, field)| {
         igor_renderer::ocean::BakedOcean::from_marine_lattice(*size, field)
@@ -308,8 +321,12 @@ fn extract_ocean_planet(
     cameras: Extract<Query<(&OceanPlanetCamera, RenderEntity)>>,
     time: Extract<Res<Time>>,
     lights: Extract<Query<(&DirectionalLight, &GlobalTransform)>>,
+    hidden: Extract<Option<Res<OceanPlanetHidden>>>,
 ) {
     frame.camera = None;
+    if hidden.as_ref().is_some_and(|hidden| hidden.0) {
+        return;
+    }
     let Ok((camera, render_entity)) = cameras.single() else {
         return;
     };
