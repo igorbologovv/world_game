@@ -21,8 +21,8 @@ use igor_renderer::{
     planet_generation::{Planet, PlanetPoint},
     terrain::{GroundVertex, Patch},
     terrain_gpu::{
-        write_bedrock_debug, write_geology_debug, write_macrorelief_debug, GeologyDebugMode,
-        RidgeOverlay,
+        write_background_debug, write_bedrock_debug, write_geology_debug, write_macrorelief_debug,
+        GeologyDebugMode, RidgeOverlay,
     },
 };
 use world_core::runtime::PlanetFixedCamera;
@@ -170,11 +170,13 @@ fn cycle_geology_debug(keys: Res<ButtonInput<KeyCode>>, mut terrain: ResMut<Orbi
                     .bedrock
                     .prepare(&terrain.planet, terrain.level, TilePayload::Bedrock)
             }
-            GeologyDebugMode::Uplift | GeologyDebugMode::Relief => terrain.macrorelief.prepare(
-                &terrain.planet,
-                terrain.level,
-                TilePayload::Macrorelief,
-            ),
+            GeologyDebugMode::Uplift | GeologyDebugMode::Relief | GeologyDebugMode::Background => {
+                terrain.macrorelief.prepare(
+                    &terrain.planet,
+                    terrain.level,
+                    TilePayload::Macrorelief,
+                )
+            }
             GeologyDebugMode::RidgeTree if terrain.ridge_overlay.is_none() => {
                 terrain.ridge_overlay = terrain.planet.ridge_tree().map(RidgeOverlay::from_tree);
             }
@@ -208,11 +210,11 @@ fn build_tiles(planet: &Planet, level: usize, payload: TilePayload) -> Vec<Patch
                         igor_renderer::glam::DVec3::from_array(direction.to_array()),
                     )
                     .unwrap();
-                    let (sample, macrorelief) = planet.sample_with_macrorelief(point);
-                    let height = sample.bed_elevation_m;
-                    has_land |= !sample.marine;
+                    let sample = planet.sample_terrain(point, footprint_m);
+                    let height = sample.surface.bed_elevation_m;
+                    has_land |= !sample.surface.marine;
                     let position = (direction * (radius + height) - anchor).as_vec3();
-                    let normal = planet.macrorelief_normal(point, &macrorelief).as_vec3();
+                    let normal = planet.terrain_normal(point, &sample, footprint_m).as_vec3();
                     let mut vertex = GroundVertex {
                         position_height: position.extend(height as f32).to_array(),
                         normal_water: normal.extend(0.0).to_array(),
@@ -221,7 +223,8 @@ fn build_tiles(planet: &Planet, level: usize, payload: TilePayload) -> Vec<Patch
                     if let Some(points) = &mut bedrock_points {
                         points.push(point.at_radius(radius + height));
                     } else if payload == TilePayload::Macrorelief {
-                        write_macrorelief_debug(&mut vertex, macrorelief);
+                        write_macrorelief_debug(&mut vertex, sample.macrorelief);
+                        write_background_debug(&mut vertex, sample.background_m);
                     } else if let Some(geology) = planet.sample_geology(point, footprint_m) {
                         write_geology_debug(&mut vertex, geology)
                     }
@@ -267,7 +270,9 @@ pub(super) fn extract(
     let horizon = terrain.radius / eye_radius - terrain.horizon_margin;
     let active = match terrain.geology_debug {
         GeologyDebugMode::Bedrock => &terrain.bedrock,
-        GeologyDebugMode::Uplift | GeologyDebugMode::Relief => &terrain.macrorelief,
+        GeologyDebugMode::Uplift | GeologyDebugMode::Relief | GeologyDebugMode::Background => {
+            &terrain.macrorelief
+        }
         _ => &terrain.geology,
     };
     let (patches, mode) = if let Some(patches) = &active.patches {

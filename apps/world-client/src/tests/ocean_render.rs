@@ -115,8 +115,12 @@ fn geography_orbit_sweep() {
                     let current = fs::read(&path).unwrap();
                     if !matches!(
                         mode,
-                        GeologyDebugMode::Bedrock | GeologyDebugMode::Uplift | GeologyDebugMode::Relief
-                    ) || current != normal_bytes {
+                        GeologyDebugMode::Bedrock
+                            | GeologyDebugMode::Uplift
+                            | GeologyDebugMode::Relief
+                            | GeologyDebugMode::Background
+                    ) || current != normal_bytes
+                    {
                         break current;
                     }
                     assert!(
