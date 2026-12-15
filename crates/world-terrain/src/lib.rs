@@ -23,7 +23,7 @@ use bevy::{
 };
 pub use celestial::{PresentationSun, sun_direction_at};
 pub use terrain_surface::TerrainResidency;
-pub use orbital_geography::OrbitalGeographyPlugin;
+pub use orbital_geography::{OrbitalGeographyPlugin, OrbitalGeographyResidency};
 pub use clouds::{CloudTreeDiagnostics, CloudTreeReport, PopulationReport};
 use surface_materials::SurfaceTextures;
 use world_core::{

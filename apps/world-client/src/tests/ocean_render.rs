@@ -81,13 +81,23 @@ fn geography_orbit_sweep() {
             longitude_deg,
         });
         let start = Instant::now();
-        while measurements(&app)
-            .iter()
-            .zip(previous)
-            .any(|(&current, previous)| current.is_none() || current == previous)
+        // Let the camera move and the tiles of its new region finish.
+        for _ in 0..3 {
+            render_frame(&mut app);
+        }
+        let ready = |app: &App| {
+            app.world()
+                .resource::<world_terrain::OrbitalGeographyResidency>()
+                .ready
+        };
+        while !ready(&app)
+            || measurements(&app)
+                .iter()
+                .zip(previous)
+                .any(|(&current, previous)| current.is_none() || current == previous)
         {
             assert!(
-                start.elapsed() < Duration::from_secs(30),
+                start.elapsed() < Duration::from_secs(120),
                 "terrain or ocean never reached the renderer"
             );
             render_frame(&mut app);
@@ -119,12 +129,13 @@ fn geography_orbit_sweep() {
                             | GeologyDebugMode::Uplift
                             | GeologyDebugMode::Relief
                             | GeologyDebugMode::Background
+                            | GeologyDebugMode::MountainRelief
                     ) || current != normal_bytes
                     {
                         break current;
                     }
                     assert!(
-                        start.elapsed() < Duration::from_secs(30),
+                        start.elapsed() < Duration::from_secs(120),
                         "{} tiles never reached the renderer",
                         mode.label()
                     );

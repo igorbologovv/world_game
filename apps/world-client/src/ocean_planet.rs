@@ -14,7 +14,7 @@ use world_terrain::OrbitalGeographyPlugin;
 use world_water::{OceanPlanetCamera, OceanPlanetPlugin};
 
 pub(super) const USAGE: &str = "Usage: world-client --planet ocean [--seed N] [--depth-m M] [--view surface|flight|orbit]\n\
-                               world-client --planet geography [--seed N] [--depth-m M] [--view orbit|continental|regional] \
+                               world-client --planet geography [--seed N] [--depth-m M] [--view orbit|continental|regional|aerial] \
                                [--latitude-deg DEG] [--longitude-deg DEG] [--land-scale S] \
                                [--coast-roughness S] [--archipelagos N]";
 
@@ -69,13 +69,33 @@ impl Pose {
         altitude_m: 1_150_000.0,
         tilt_deg: -90.0,
     };
+    /// Oblique regional inspection of mountain form, south of the target
+    /// and looking north at it.
+    const AERIAL: Self = Self {
+        altitude_m: 40_000.0,
+        tilt_deg: -18.0,
+    };
 
     fn camera(self, radius: f64, orbit: Option<&GeographyOrbit>) -> (OceanPlanetCamera, Transform) {
         if let Some(orbit) = orbit {
             let (radial, _, north) = orbit.axes();
+            if self.tilt_deg <= -89.0 {
+                return (
+                    OceanPlanetCamera(radial * (radius + self.altitude_m)),
+                    Transform::IDENTITY.looking_to(-radial.as_vec3(), north.as_vec3()),
+                );
+            }
+            // Stand back from the target so it lies on the view axis at the
+            // requested depression angle.
+            let ground = self.altitude_m / f64::from(-self.tilt_deg).to_radians().tan();
+            let (sin, cos) = (ground / radius).sin_cos();
+            let up = radial * cos - north * sin;
+            let eye = up * (radius + self.altitude_m);
+            let forward = (radial * radius - eye).normalize();
+            let up = (up - forward * forward.dot(up)).normalize();
             return (
-                OceanPlanetCamera(radial * (radius + self.altitude_m)),
-                Transform::IDENTITY.looking_to(-radial.as_vec3(), north.as_vec3()),
+                OceanPlanetCamera(eye),
+                Transform::IDENTITY.looking_to(forward.as_vec3(), up.as_vec3()),
             );
         }
         // Same planet-fixed location and bearing at every scale.
@@ -130,6 +150,7 @@ impl Launch {
                         "orbit" => Pose::ORBIT,
                         "continental" if geography_enabled => Pose::CONTINENTAL,
                         "regional" if geography_enabled => Pose::REGIONAL,
+                        "aerial" if geography_enabled => Pose::AERIAL,
                         _ => {
                             return Err(format!("Unsupported view {value} for the selected planet"))
                         }
@@ -275,7 +296,9 @@ fn presets(
     time: Res<Time>,
 ) {
     if let Some(mut orbit) = orbit {
-        let step = time.delta_secs_f64() * 35.0;
+        // Keep the ground speed proportionate below regional altitude.
+        let step =
+            time.delta_secs_f64() * 35.0 * (pose.altitude_m / Pose::REGIONAL.altitude_m).min(1.0);
         let lon = f64::from(u8::from(keys.pressed(KeyCode::ArrowRight)))
             - f64::from(u8::from(keys.pressed(KeyCode::ArrowLeft)));
         let lat = f64::from(u8::from(keys.pressed(KeyCode::ArrowUp)))
@@ -378,6 +401,19 @@ mod tests {
             parse("geography --view regional").unwrap().pose.altitude_m,
             1_150_000.0
         );
+        let aerial = parse("geography --view aerial --latitude-deg 26.36").unwrap();
+        assert_eq!(aerial.pose.altitude_m, 40_000.0);
+        let radius = aerial.planet.sea_level_radius_m();
+        let (eye, transform) = aerial.pose.camera(radius, aerial.orbit.as_ref());
+        let target = aerial.orbit.unwrap().axes().0 * radius;
+        // The view axis passes through the target at the depression angle.
+        let forward = transform.forward().as_vec3().as_dvec3();
+        let to_target = (target - eye.0).normalize();
+        assert!(forward.angle_between(to_target) < 1e-5);
+        let depression = (-forward.dot(eye.0.normalize())).asin().to_degrees();
+        // Curvature over the 120 km stand-off adds under a degree.
+        assert!((depression - 18.0).abs() < 1.0, "{depression}");
+        assert!(parse("ocean --view aerial").is_err());
         assert!(parse("geography --view surface").is_err());
         assert!(parse("ocean --view regional").is_err());
         assert!(parse("geography --latitude-deg NaN").is_err());
