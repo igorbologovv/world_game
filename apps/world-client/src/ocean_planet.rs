@@ -1,5 +1,7 @@
 //! Inspection views for the independent ocean and geography providers.
 
+mod flight;
+
 use bevy::{
     camera::Exposure,
     core_pipeline::tonemapping::Tonemapping,
@@ -32,6 +34,16 @@ impl GeographyOrbit {
         let east = DVec3::new(-sin_lon, 0.0, cos_lon);
         (radial, east, east.cross(radial))
     }
+}
+
+/// The geography inspection sun over the camera's nadir, at the same
+/// oblique angle as over an orbit target.
+fn nadir_sun(eye: DVec3) -> Transform {
+    let radial = eye.normalize();
+    sun_transform(Some(&GeographyOrbit {
+        latitude_deg: radial.y.clamp(-1.0, 1.0).asin().to_degrees(),
+        longitude_deg: radial.z.atan2(radial.x).to_degrees(),
+    }))
 }
 
 fn sun_transform(orbit: Option<&GeographyOrbit>) -> Transform {
@@ -200,13 +212,13 @@ impl Launch {
 pub(super) fn run(launch: Launch) {
     let mut app = App::new();
     let title = if launch.orbit.is_some() {
-        "Colibri | Global Geography (Arrow keys to orbit · F4 Geology)"
+        format!("Colibri | Global Geography ({})", flight::CONTROLS)
     } else {
-        "Colibri | Ocean Planet (F1 Surface · F2 Flight · F3 Orbit)"
+        "Colibri | Ocean Planet (F1 Surface · F2 Flight · F3 Orbit)".into()
     };
     app.add_plugins(DefaultPlugins.set(WindowPlugin {
         primary_window: Some(Window {
-            title: title.into(),
+            title,
             ..default()
         }),
         ..default()
@@ -230,18 +242,21 @@ pub(super) fn install(app: &mut App, launch: Launch) {
         "Colibri ocean planet: {}, mean sea level {radius} m",
         launch.planet.output_namespace()
     );
+    let geography = launch.orbit.is_some();
     if let Some(orbit) = launch.orbit {
         app.insert_resource(orbit)
-            .add_plugins(OrbitalGeographyPlugin::new(
-                launch.planet.clone(),
-                launch.pose.altitude_m,
-            ));
+            .insert_resource(flight::FreeFlight::new(launch.planet.clone()))
+            .add_plugins(OrbitalGeographyPlugin::new(launch.planet.clone()));
     }
     app.insert_resource(SeaLevel(radius))
         .insert_resource(launch.pose)
         .add_plugins(OceanPlanetPlugin(launch.planet))
-        .add_systems(Startup, setup)
-        .add_systems(Update, (presets, update_camera).chain());
+        .add_systems(Startup, setup);
+    if geography {
+        app.add_systems(Update, (flight::reset, update_camera, flight::fly).chain());
+    } else {
+        app.add_systems(Update, (presets, update_camera).chain());
+    }
 }
 
 fn setup(
@@ -252,6 +267,7 @@ fn setup(
     orbit: Option<Res<GeographyOrbit>>,
 ) {
     let (eye, transform) = pose.camera(radius.0, orbit.as_deref());
+    let sun = orbit.as_ref().map_or_else(|| sun_transform(None), |_| nadir_sun(eye.0));
     let medium = mediums.add(ScatteringMedium::earth(256, 256));
     commands.spawn((
         Atmosphere {
@@ -267,7 +283,7 @@ fn setup(
             illuminance: 100_000.0,
             ..default()
         },
-        sun_transform(orbit.as_deref()),
+        sun,
     ));
     commands.spawn((
         Camera3d {
@@ -289,27 +305,7 @@ fn setup(
     ));
 }
 
-fn presets(
-    keys: Res<ButtonInput<KeyCode>>,
-    mut pose: ResMut<Pose>,
-    orbit: Option<ResMut<GeographyOrbit>>,
-    time: Res<Time>,
-) {
-    if let Some(mut orbit) = orbit {
-        // Keep the ground speed proportionate below regional altitude.
-        let step =
-            time.delta_secs_f64() * 35.0 * (pose.altitude_m / Pose::REGIONAL.altitude_m).min(1.0);
-        let lon = f64::from(u8::from(keys.pressed(KeyCode::ArrowRight)))
-            - f64::from(u8::from(keys.pressed(KeyCode::ArrowLeft)));
-        let lat = f64::from(u8::from(keys.pressed(KeyCode::ArrowUp)))
-            - f64::from(u8::from(keys.pressed(KeyCode::ArrowDown)));
-        if step > 0.0 && (lon != 0.0 || lat != 0.0) {
-            orbit.longitude_deg =
-                (orbit.longitude_deg + step * lon + 180.0).rem_euclid(360.0) - 180.0;
-            orbit.latitude_deg = (orbit.latitude_deg + step * lat).clamp(-90.0, 90.0);
-        }
-        return;
-    }
+fn presets(keys: Res<ButtonInput<KeyCode>>, mut pose: ResMut<Pose>) {
     for (key, preset) in [
         (KeyCode::F1, Pose::SURFACE),
         (KeyCode::F2, Pose::FLIGHT),
@@ -345,7 +341,7 @@ fn update_camera(
         *camera.0 = eye;
         *camera.1 = transform;
         if orbit.is_some() {
-            **sun = sun_transform(orbit.as_deref());
+            **sun = nadir_sun(camera.0 .0);
         }
     }
 }

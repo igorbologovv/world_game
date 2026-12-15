@@ -12,7 +12,7 @@ use bevy::{
     tasks::{block_on, poll_once, AsyncComputeTaskPool, Task},
 };
 use world_core::{
-    coordinates::cube_direction,
+    coordinates::{cube_direction, surface_uv, CUBE_CORRECTION},
     planet::RADIUS,
     runtime::{GridTransform, PlanetRoot, PresentationView, ReferenceFrames, WorldCamera},
     SurfaceHeights,
@@ -113,8 +113,49 @@ impl Tile {
         })
     }
 
-    fn unit(self) -> f64 {
+    pub(super) fn unit(self) -> f64 {
         1.0 / f64::from(1_u32 << self.level)
+    }
+
+    /// Subdivision depth below the cube face.
+    pub(super) fn level(self) -> u8 {
+        self.level
+    }
+
+    /// The tile of a level that contains a cube-face coordinate.
+    pub(super) fn containing(face: usize, uv: DVec2, level: u8) -> Self {
+        let cells = 1_u32 << level;
+        let cell = |t: f64| ((t * f64::from(cells)).floor().max(0.0) as u32).min(cells - 1);
+        Self {
+            face,
+            level,
+            x: cell(uv.x),
+            y: cell(uv.y),
+        }
+    }
+
+    /// Cube face and face coordinate of a tile-local position, which may lie
+    /// slightly outside the tile and on a neighboring face.
+    pub(super) fn locate(self, local: DVec2) -> (usize, DVec2) {
+        let start = DVec2::new(f64::from(self.x), f64::from(self.y));
+        surface_uv(cube_direction(self.face, (start + local) * self.unit()))
+    }
+
+    /// Tile-local coordinates of a direction projected onto this tile's
+    /// cube face, without clamping to the tile or the face.
+    pub(super) fn local_of(self, direction: DVec3) -> DVec2 {
+        let DVec3 { x, y, z } = direction;
+        let plane = match self.face {
+            0 => DVec2::new(z, -y) / -x,
+            1 => DVec2::new(x, -y) / z,
+            2 => DVec2::new(x, z) / y,
+            3 => DVec2::new(-y, z) / x,
+            4 => DVec2::new(-y, x) / -z,
+            _ => DVec2::new(z, x) / -y,
+        };
+        let correction = (1.0 + CUBE_CORRECTION) / (1.0 + CUBE_CORRECTION * plane * plane);
+        let uv = plane * DVec2::new(correction.x.sqrt(), correction.y.sqrt()) * 0.5 + 0.5;
+        uv / self.unit() - DVec2::new(f64::from(self.x), f64::from(self.y))
     }
 
     pub(super) fn direction(self, local: DVec2) -> DVec3 {

@@ -162,6 +162,209 @@ fn geography_orbit_sweep() {
 
 #[test]
 #[ignore = "requires a Vulkan adapter and writes game screenshots"]
+fn geography_free_flight() {
+    use crate::ocean_planet;
+    use igor_renderer::terrain_gpu::GeologyDebugMode;
+    use std::time::Instant;
+    use world_terrain::OrbitalGeographyResidency;
+    use world_water::OceanPlanetCamera;
+
+    let output = std::env::var_os("OCEAN_CAPTURE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(WORKSPACE_ROOT).join("target/geography-flight"));
+    fs::create_dir_all(&output).unwrap();
+    let seed = std::env::var("GEOGRAPHY_SEED").unwrap_or_else(|_| "42".into());
+    let center = std::env::var("GEOGRAPHY_CENTER").unwrap_or_else(|_| "26.36,-108.68".into());
+    let (latitude, longitude) = center.split_once(',').expect("use LAT,LON");
+    let launch = ocean_planet::Launch::parse(
+        [
+            "geography", "--seed", &seed, "--view", "orbit", "--latitude-deg", latitude,
+            "--longitude-deg", longitude,
+        ]
+        .map(str::to_owned)
+        .into_iter(),
+    )
+    .unwrap();
+    let planet = launch.planet.clone();
+    let radius = planet.sea_level_radius_m();
+    let (mut app, target) = new_planet_app(launch);
+    // Height above the bed, or above the sea surface over the ocean.
+    let altitude = |app: &mut App| {
+        let eye = app
+            .world_mut()
+            .query::<&OceanPlanetCamera>()
+            .single(app.world())
+            .unwrap()
+            .0;
+        let point = igor_renderer::planet_generation::PlanetPoint::from_cartesian(
+            igor_renderer::glam::DVec3::from_array(eye.to_array()),
+        )
+        .unwrap();
+        let surface = planet.sample_terrain(point, 2.6).surface;
+        let ground = if surface.marine {
+            surface.bed_elevation_m.max(0.0)
+        } else {
+            surface.bed_elevation_m
+        };
+        eye.length() - radius - ground
+    };
+    let residency = |app: &App| {
+        let residency = app.world().resource::<OrbitalGeographyResidency>();
+        (
+            residency.ready,
+            residency.pending,
+            residency.leaves,
+            residency.drawn,
+            residency.finest_level,
+        )
+    };
+    let settle = |app: &mut App, name: &str| {
+        let start = Instant::now();
+        let mut frames = 0;
+        while !residency(app).0 || frames < 3 {
+            assert!(start.elapsed() < Duration::from_secs(120), "{name} never settled");
+            render_frame(app);
+            frames += 1;
+        }
+        let (_, _, leaves, drawn, finest) = residency(app);
+        println!(
+            "geography-flight,{name},settled,altitude={:.1},leaves={leaves},drawn={drawn},finest={finest},frames={frames},seconds={:.2}",
+            altitude(app),
+            start.elapsed().as_secs_f64()
+        );
+    };
+    let hold = |app: &mut App, keys: &[KeyCode], pressed: bool| {
+        let mut input = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        for &key in keys {
+            if pressed {
+                input.press(key);
+            } else {
+                input.release(key);
+            }
+        }
+    };
+    let frame = |app: &mut App| {
+        render_frame(app);
+        let (_, pending, leaves, drawn, _) = residency(app);
+        assert!(leaves <= 1_200, "{leaves} leaves");
+        (pending, drawn)
+    };
+
+    settle(&mut app, "orbit");
+    capture(&mut app, &target, output.join("00-orbit.png"));
+    app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(1.0 / 60.0)));
+
+    // Descend straight down at the altitude-proportional speed, without
+    // waiting for the terrain, capturing in motion.
+    hold(&mut app, &[KeyCode::KeyQ], true);
+    let mut milestones = vec![
+        (400_000.0, "01-descent-400km"),
+        (40_000.0, "02-descent-40km"),
+        (4_000.0, "03-descent-4km"),
+        (400.0, "04-descent-400m"),
+        (40.0, "05-descent-40m"),
+    ];
+    let mut frames = 0;
+    let mut previous = f64::INFINITY;
+    loop {
+        let (_, drawn) = frame(&mut app);
+        frames += 1;
+        let height = altitude(&mut app);
+        assert!(drawn > 0, "no terrain drawn at {height} m");
+        if let Some(&(limit, name)) = milestones.first() {
+            if height < limit {
+                let (_, pending, leaves, drawn, finest) = residency(&app);
+                println!(
+                    "geography-flight,{name},moving,altitude={height:.1},leaves={leaves},drawn={drawn},finest={finest},pending={pending},frames={frames}"
+                );
+                capture(&mut app, &target, output.join(format!("{name}.png")));
+                milestones.remove(0);
+            }
+        }
+        // Stop once the ground clearance holds the eye.
+        if milestones.is_empty() && (previous - height).abs() < 1e-3 {
+            break;
+        }
+        previous = height;
+        assert!(frames < 3_000, "descent did not reach the ground");
+    }
+    hold(&mut app, &[KeyCode::KeyQ], false);
+    settle(&mut app, "ground-down");
+    capture(&mut app, &target, output.join("06-ground-down.png"));
+
+    // Look up to the horizon, then fly forward low over the ground.
+    hold(&mut app, &[KeyCode::ArrowUp], true);
+    for _ in 0..75 {
+        frame(&mut app);
+    }
+    hold(&mut app, &[KeyCode::ArrowUp], false);
+    hold(&mut app, &[KeyCode::KeyE], true);
+    for _ in 0..90 {
+        frame(&mut app);
+    }
+    hold(&mut app, &[KeyCode::KeyE], false);
+    settle(&mut app, "ground-horizon");
+    capture(&mut app, &target, output.join("07-ground-horizon.png"));
+    hold(&mut app, &[KeyCode::KeyW, KeyCode::ShiftLeft], true);
+    for _ in 0..120 {
+        frame(&mut app);
+    }
+    capture(&mut app, &target, output.join("08-low-flight-moving.png"));
+    hold(&mut app, &[KeyCode::KeyW, KeyCode::ShiftLeft], false);
+    for _ in 0..30 {
+        frame(&mut app);
+    }
+
+    // Every diagnostic stays available in flight: switch to mountain relief
+    // and keep flying.
+    for _ in GeologyDebugMode::CYCLE
+        .iter()
+        .take_while(|&&mode| mode != GeologyDebugMode::MountainRelief)
+    {
+        press_key(&mut app, KeyCode::F4, Key::F4);
+    }
+    settle(&mut app, "mountain-relief");
+    capture(&mut app, &target, output.join("09-mountain-relief.png"));
+    hold(&mut app, &[KeyCode::KeyE, KeyCode::KeyW], true);
+    for _ in 0..120 {
+        frame(&mut app);
+    }
+    hold(&mut app, &[KeyCode::KeyE, KeyCode::KeyW], false);
+    capture(&mut app, &target, output.join("10-mountain-relief-climbing.png"));
+    let modes = GeologyDebugMode::CYCLE.len();
+    let current = GeologyDebugMode::CYCLE
+        .iter()
+        .position(|&mode| mode == GeologyDebugMode::MountainRelief)
+        .unwrap();
+    for _ in 0..modes - current {
+        press_key(&mut app, KeyCode::F4, Key::F4);
+    }
+    settle(&mut app, "climb");
+    capture(&mut app, &target, output.join("11-climb.png"));
+
+    // Climb to a low oblique inspection height and look slightly down.
+    hold(&mut app, &[KeyCode::KeyE, KeyCode::ShiftLeft], true);
+    let mut frames = 0;
+    while altitude(&mut app) < 2_500.0 {
+        frame(&mut app);
+        frames += 1;
+        assert!(frames < 600, "climb did not reach 2.5 km");
+    }
+    hold(&mut app, &[KeyCode::KeyE, KeyCode::ShiftLeft], false);
+    hold(&mut app, &[KeyCode::ArrowDown], true);
+    for _ in 0..8 {
+        frame(&mut app);
+    }
+    hold(&mut app, &[KeyCode::ArrowDown], false);
+    for _ in 0..30 {
+        frame(&mut app);
+    }
+    settle(&mut app, "low-oblique");
+    capture(&mut app, &target, output.join("12-low-oblique.png"));
+}
+
+#[test]
+#[ignore = "requires a Vulkan adapter and writes game screenshots"]
 fn ocean_planet_sweep() {
     use crate::ocean_planet::{self, Pose};
 

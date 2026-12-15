@@ -1,4 +1,14 @@
-//! Feeds the independent surface into Colibri's existing orbital point tiles.
+//! Streams the independent geography surface into Colibri's existing terrain
+//! point pass as a continuous level-of-detail quadtree around the camera.
+//!
+//! The streaming follows the Colibri terrain surface: cube-face tiles split
+//! and merge by projected error, asynchronous jobs build replacements, and a
+//! tile stays in place until its replacement is complete. Leaves always cover
+//! the whole planet, so the camera can travel anywhere without holes.
+
+mod lod;
+
+use std::collections::{HashMap, HashSet};
 
 use crate::{
     point_surface::{self, Frame},
@@ -16,6 +26,7 @@ use bevy::{
         Extract,
     },
     tasks::{block_on, poll_once, AsyncComputeTaskPool, Task},
+    transform::TransformSystems,
 };
 use igor_renderer::{
     planet_generation::{Planet, PlanetPoint},
@@ -25,274 +36,402 @@ use igor_renderer::{
         write_mountain_debug, GeologyDebugMode, RidgeOverlay,
     },
 };
+use lod::{Node, Quadtree, Vertices, BEDROCK, GEOLOGY, MACRORELIEF};
 use world_core::runtime::PlanetFixedCamera;
 
-// Fixed orbital sampling prevents mismatched edge tessellation. The shared
-// Colibri pass still culls projected regions and chooses visibility work per pixel.
-const REGIONAL_VIEW_CEILING_M: f64 = 3_000_000.0;
-// Below this altitude only a cap around the camera is sampled, at the finer
-// aerial inspection level. Its tiles all share one level, so edges match.
-const AERIAL_VIEW_CEILING_M: f64 = 50_000.0;
+/// Finest subdivision, about 2.6 m between samples on the production planet.
+const MAX_LEVEL: u8 = 17;
+/// Leaves of the quadtree, visible or not. A drawn tile is 2·GRID² GPU
+/// regions, and one indirect dispatch takes at most 65535·256/16 of them.
+const MAX_LEAVES: usize = 1_200;
+/// Split a tile once its sample spacing projects to more pixels than this.
+const SPLIT_PIXELS: f64 = 6.0;
+/// Merge four tiles once their parent's spacing, twice theirs, projects to
+/// fewer pixels than this.
+const MERGE_PIXELS: f64 = 0.7 * SPLIT_PIXELS;
+/// Most merges made per frame to free budget for larger errors.
+const MAX_EVICTIONS: usize = 16;
+/// A parent is merged for budget only when its error is below this fraction
+/// of the error of the split it makes room for.
+const EVICTION_RATIO: f64 = 0.5;
+/// Error weight of tiles outside the frustum. They keep coarser detail
+/// ready for a turn of the camera.
+const OUTSIDE_WEIGHT: f64 = 0.125;
+/// Error weight of tiles behind the horizon, which only travel reveals.
+const OCCLUDED_WEIGHT: f64 = 1.0 / 32.0;
+/// Least error weight of ground seen at a grazing angle.
+const GRAZING_FLOOR: f64 = 0.25;
+/// Depth below the sea-level radius that bounds every bed elevation, for
+/// conservative horizon culling.
+const HORIZON_DEPTH_M: f64 = 20_000.0;
+/// Viewport height assumed before the camera reports its target size.
+const DEFAULT_VIEWPORT_HEIGHT: f64 = 1_080.0;
 
-#[derive(Clone, Copy)]
-struct GeographySampling {
-    level: usize,
-    horizon_margin: f64,
-    /// Sample only a cap around the camera nadir, rebuilt as the camera moves.
-    follows_camera: bool,
+/// Nominal sample spacing of a level. Shared vertices use the same spacing
+/// on both sides of tile and face edges.
+fn footprint(radius: f64, level: u8) -> f64 {
+    2.0 * radius / (f64::from(1_u32 << level) * GRID as f64)
 }
 
-const ORBITAL: GeographySampling = GeographySampling {
-    level: 4,
-    horizon_margin: 0.15,
-    follows_camera: false,
-};
-
-const REGIONAL: GeographySampling = GeographySampling {
-    level: 5,
-    horizon_margin: 0.08,
-    follows_camera: false,
-};
-
-/// About 1.3 km between samples on the production planet. Only for
-/// regional visual inspection; global terrain resolution is unchanged.
-const AERIAL: GeographySampling = GeographySampling {
-    level: 8,
-    horizon_margin: 0.03,
-    follows_camera: true,
-};
-
-/// Cap radius as a multiple of the angular horizon distance.
-const AERIAL_CAP_HORIZONS: f64 = 1.08;
-/// Half-angle of the sampled wedge around an oblique camera's heading. It
-/// contains the horizontal field of view of aspect ratios up to 2.4 at the
-/// default 45° vertical field of view.
-const AERIAL_WEDGE_HALF_ANGLE: f64 = 55.0_f64.to_radians();
-/// Ground around the nadir, in camera altitudes, sampled in every direction.
-const AERIAL_NEAR_ALTITUDES: f64 = 4.0;
-/// Rebuild once the nadir moves this fraction of the cap radius, or the cap
-/// radius changes by more than this fraction.
-const AERIAL_REBUILD_FRACTION: f64 = 0.3;
-/// Rebuild once the heading turns by this angle.
-const AERIAL_REBUILD_TURN: f64 = 12.0_f64.to_radians();
-
-/// Planet-fixed ground region that aerial sampling covers: the cap within
-/// the horizon, limited for an oblique camera to a wedge around its heading
-/// and the ground near its nadir.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Region {
-    center: DVec3,
-    angle: f64,
-    /// Unit tangent at the center along the camera's horizontal heading.
-    heading: Option<DVec3>,
-    near: f64,
+/// The camera as the level-of-detail selection sees it, in planet-fixed space.
+#[derive(Clone, Copy, Debug)]
+struct View {
+    eye: DVec3,
+    /// Unit inward normals of the four side planes of the frustum and of
+    /// the plane through the eye facing forward.
+    planes: [DVec3; 5],
+    /// Pixels per unit of tangent across the vertical field of view.
+    focal: f64,
+    /// Radius of the sphere that every surface point lies outside.
+    occluder: f64,
 }
 
-impl Region {
-    /// The region seen from a planet-fixed eye looking along `forward`.
-    fn around(eye: DVec3, forward: DVec3, radius: f64) -> Self {
-        let distance = eye.length().max(radius * (1.0 + 1e-6));
-        let center = eye / eye.length();
-        let horizontal = forward - center * forward.dot(center);
-        // A camera looking almost straight down sees in every direction.
-        // A camera looking almost straight down sees only the ground near
-        // its nadir, in every direction.
-        let heading = (horizontal.length() > 0.2 * forward.length()).then(|| horizontal.normalize());
-        let near = AERIAL_NEAR_ALTITUDES * (distance - radius) / radius;
-        let horizon = AERIAL_CAP_HORIZONS * (radius / distance).acos();
+impl View {
+    /// A perspective camera with orthonormal planet-fixed `forward` and `up`.
+    fn new(
+        eye: DVec3,
+        forward: DVec3,
+        up: DVec3,
+        fov_y: f64,
+        aspect: f64,
+        height_px: f64,
+        radius: f64,
+    ) -> Self {
+        let tan_y = (0.5 * fov_y).tan();
+        let tan_x = tan_y * aspect;
+        let right = forward.cross(up);
         Self {
-            center,
-            angle: if heading.is_some() { horizon } else { horizon.min(near) },
-            heading,
-            near,
+            eye,
+            planes: [
+                (forward * tan_x - right).normalize(),
+                (forward * tan_x + right).normalize(),
+                (forward * tan_y - up).normalize(),
+                (forward * tan_y + up).normalize(),
+                forward,
+            ],
+            focal: 0.5 * height_px / tan_y,
+            occluder: radius - HORIZON_DEPTH_M,
         }
     }
 
-    fn covers(self, wanted: Self) -> bool {
-        let turned = match (self.heading, wanted.heading) {
-            (Some(a), Some(b)) => a.angle_between(b) > AERIAL_REBUILD_TURN,
-            (None, None) => false,
-            _ => true,
-        };
-        !turned
-            && self.center.angle_between(wanted.center) <= AERIAL_REBUILD_FRACTION * self.angle
-            && (wanted.angle / self.angle - 1.0).abs() <= AERIAL_REBUILD_FRACTION
+    /// Whether any part of a tile's bounding sphere can be in view: inside
+    /// the frustum and not entirely behind the planet's horizon.
+    fn visible(&self, node: &Node) -> bool {
+        self.in_frustum(node) && !self.occluded(node)
     }
 
-    /// Whether a tile with this center direction and angular extent can
-    /// reach the region.
-    fn reaches(self, direction: DVec3, extent: f64) -> bool {
-        let distance = self.center.angle_between(direction);
-        if distance > self.angle + extent {
-            return false;
-        }
-        let Some(heading) = self.heading else {
-            return true;
+    fn in_frustum(&self, node: &Node) -> bool {
+        let offset = node.center - self.eye;
+        self.planes.iter().all(|plane| plane.dot(offset) >= -node.bound)
+    }
+
+    fn occluded(&self, node: &Node) -> bool {
+        let center = node.center.length();
+        let separation =
+            self.eye.angle_between(node.center) - (node.bound / center).min(1.0).asin();
+        let reach = |r: f64| {
+            if r > self.occluder {
+                (self.occluder / r).acos()
+            } else {
+                0.0
+            }
         };
-        if distance <= self.near + extent {
-            return true;
-        }
-        let side = self.center.cross(heading);
-        let bearing = direction.dot(side).atan2(direction.dot(heading));
-        // A tile's extent widens its bearing range most when it is nearest.
-        let spread = (extent.sin() / (distance - extent).max(1e-9).sin()).min(1.0).asin();
-        bearing.abs() <= AERIAL_WEDGE_HALF_ANGLE + spread
+        separation > reach(self.eye.length()) + reach(center + node.bound)
+    }
+
+    /// Projected sample spacing in pixels at the nearest point of the tile.
+    /// Spacing along the line of sight foreshortens on flat ground seen at a
+    /// grazing angle, but not across relief, which keeps its detail.
+    fn error(&self, tile: Tile, node: &Node, radius: f64) -> f64 {
+        let offset = node.center - self.eye;
+        let range = offset.length();
+        let distance = (range - node.bound).max(1e-3);
+        let spacing = footprint(radius, tile.level());
+        let weight = if range <= node.bound {
+            1.0
+        } else {
+            let grazing = offset.dot(node.center).abs() / (range * node.center.length());
+            let steepness = node.relief / (spacing * GRID as f64);
+            (grazing + 2.0 * steepness).clamp(GRAZING_FLOOR, 1.0)
+        } * if self.occluded(node) {
+            OCCLUDED_WEIGHT
+        } else if !self.in_frustum(node) {
+            OUTSIDE_WEIGHT
+        } else {
+            1.0
+        };
+        spacing * self.focal / distance * weight
     }
 }
 
-/// Installs the existing Colibri terrain point pass with independent orbital tiles.
+/// Structural changes wanted for the current view.
+#[derive(Default, Debug)]
+struct Plan {
+    /// Parents to merge, finest error first.
+    merges: Vec<Tile>,
+    /// Leaves to split now, largest error first. A wanted split that is
+    /// blocked is replaced by the coarser neighbors that block it.
+    splits: Vec<Tile>,
+}
+
+/// Choose splits and merges from the leaves' projected errors, keeping edge
+/// neighbors within one level and the leaf count within budget.
+fn plan(
+    tree: &Quadtree,
+    view: &View,
+    radius: f64,
+    pending: &dyn Fn(Tile) -> bool,
+    splitting: usize,
+    budget: usize,
+) -> Plan {
+    let errors: HashMap<Tile, f64> = tree
+        .leaves()
+        .map(|(tile, node, _)| (tile, view.error(tile, node, radius)))
+        .collect();
+    let wants = |tile: Tile| {
+        tile.level() < MAX_LEVEL && errors.get(&tile).is_some_and(|&error| error > SPLIT_PIXELS)
+    };
+    let mut wanted: Vec<(f64, Tile)> = errors
+        .iter()
+        .filter(|&(&tile, _)| wants(tile))
+        .map(|(&tile, &error)| (error, tile))
+        .collect();
+    wanted.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    // Every wanted split, with the coarser neighbors it needs split first,
+    // and the largest error that needs each of them.
+    let mut required: HashMap<Tile, f64> = HashMap::new();
+    let mut splits = Vec::new();
+    // Errors of wanted splits that the budget refused, largest first.
+    let mut starved = Vec::new();
+    let mut leaves = tree.leaf_count() + 3 * splitting;
+    for (error, tile) in wanted {
+        let mut stack = vec![tile];
+        while let Some(next) = stack.pop() {
+            if required.contains_key(&next) {
+                continue;
+            }
+            required.insert(next, error);
+            let blockers = tree.split_blockers(next);
+            if !blockers.is_empty() {
+                stack.extend(blockers);
+            } else if pending(next) {
+            } else if leaves + 3 <= budget {
+                leaves += 3;
+                splits.push(next);
+            } else if starved.len() < MAX_EVICTIONS {
+                starved.push(error);
+            }
+        }
+    }
+    let mut merges: Vec<(f64, Tile)> = tree
+        .mergeable()
+        .filter(|&(parent, _)| {
+            !parent
+                .children()
+                .into_iter()
+                .any(|child| pending(child) || required.contains_key(&child))
+        })
+        .map(|(parent, node)| (view.error(parent, node, radius), parent))
+        .filter(|&(error, parent)| {
+            error < MERGE_PIXELS
+                && tree.can_merge(parent, |tile| pending(tile) || required.contains_key(&tile))
+        })
+        .collect();
+    merges.sort_by(|a, b| a.0.total_cmp(&b.0));
+    if !starved.is_empty() {
+        // At the budget, coarsen the least needed detail for much more needed
+        // detail. The factor between the two keeps the exchange from cycling.
+        let scheduled: HashSet<Tile> = splits.iter().copied().collect();
+        // A tile is needed at the priority of the largest error that wants
+        // it split: its own, or a finer neighbor's that it blocks.
+        let needed = |tile: Tile, limit: f64| {
+            pending(tile)
+                || scheduled.contains(&tile)
+                || required.get(&tile).is_some_and(|&error| error >= limit)
+        };
+        let mut evictions: Vec<(f64, Tile)> = tree
+            .mergeable()
+            .filter(|&(parent, _)| merges.iter().all(|&(_, merge)| merge != parent))
+            .map(|(parent, node)| (view.error(parent, node, radius), parent))
+            .filter(|&(error, _)| error < EVICTION_RATIO * starved[0])
+            .collect();
+        evictions.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut starved = starved.into_iter().peekable();
+        for (error, parent) in evictions {
+            let Some(&wanted) = starved.peek() else {
+                break;
+            };
+            let limit = EVICTION_RATIO * wanted;
+            if error < limit
+                && !parent.children().into_iter().any(|child| needed(child, limit))
+                && tree.can_merge(parent, |tile| needed(tile, limit))
+            {
+                merges.push((error, parent));
+                starved.next();
+            }
+        }
+    }
+    Plan {
+        merges: merges.into_iter().map(|(_, tile)| tile).collect(),
+        splits,
+    }
+}
+
+/// Sample one tile with the geology and macrorelief payloads, and bedrock
+/// when requested.
+fn sample_tile(planet: &Planet, tile: Tile, bedrock: bool) -> Node {
+    let radius = planet.sea_level_radius_m();
+    let footprint_m = footprint(radius, tile.level());
+    let anchor = tile.direction(DVec2::splat(0.5)) * radius;
+    let count = (GRID + 1).pow(2);
+    let mut geology = Vec::with_capacity(count);
+    let mut macrorelief = Vec::with_capacity(count);
+    let mut land = false;
+    let mut offsets = Vec::with_capacity(count);
+    let mut heights = [f64::INFINITY, f64::NEG_INFINITY];
+    for y in 0..=GRID {
+        for x in 0..=GRID {
+            let direction = tile.direction(DVec2::new(x as f64, y as f64) / GRID as f64);
+            let point = planet_point(direction);
+            let sample = planet.sample_terrain(point, footprint_m);
+            let height = sample.surface.bed_elevation_m;
+            land |= !sample.surface.marine;
+            heights = [heights[0].min(height), heights[1].max(height)];
+            let offset = direction * (radius + height) - anchor;
+            offsets.push(offset);
+            let position = offset.as_vec3();
+            let normal = planet.terrain_normal(point, &sample, footprint_m).as_vec3();
+            let base = GroundVertex {
+                position_height: position.extend(height as f32).to_array(),
+                normal_water: [normal.x, normal.y, normal.z, 0.0],
+                local: position.extend(0.0).to_array(),
+            };
+            let mut vertex = base;
+            write_macrorelief_debug(&mut vertex, sample.macrorelief);
+            write_background_debug(&mut vertex, sample.background_m);
+            write_mountain_debug(&mut vertex, sample.mountain_m);
+            macrorelief.push(vertex);
+            let mut vertex = base;
+            if let Some(sample) = planet.sample_geology(point, footprint_m) {
+                write_geology_debug(&mut vertex, sample);
+            }
+            geology.push(vertex);
+        }
+    }
+    let geology: Vertices = geology.into();
+    let bedrock = bedrock.then(|| sample_bedrock(planet, tile, &geology));
+    let (center, bound) = bounding_sphere(&offsets);
+    Node {
+        anchor,
+        center: anchor + center,
+        // Round-off in f32 tile-local positions.
+        bound: bound * (1.0 + 1e-6) + 1.0,
+        relief: heights[1] - heights[0],
+        land,
+        native: [Some(geology), Some(macrorelief.into()), bedrock],
+    }
+}
+
+/// Center and radius of a sphere around points: the center of their box.
+fn bounding_sphere(points: &[DVec3]) -> (DVec3, f64) {
+    let (low, high) = points.iter().fold(
+        (DVec3::INFINITY, DVec3::NEG_INFINITY),
+        |(low, high), &point| (low.min(point), high.max(point)),
+    );
+    let center = 0.5 * (low + high);
+    let bound = points.iter().map(|point| point.distance(center)).fold(0.0, f64::max);
+    (center, bound)
+}
+
+/// The bedrock payload of a sampled tile, on its geology vertices.
+fn sample_bedrock(planet: &Planet, tile: Tile, geology: &[GroundVertex]) -> Vertices {
+    let radius = planet.sea_level_radius_m();
+    let footprint_m = footprint(radius, tile.level());
+    geology
+        .iter()
+        .enumerate()
+        .map(|(index, vertex)| {
+            let local = DVec2::new((index % (GRID + 1)) as f64, (index / (GRID + 1)) as f64);
+            let point = planet_point(tile.direction(local / GRID as f64));
+            let height = f64::from(vertex.position_height[3]);
+            let mut vertex = *vertex;
+            if let Some(sample) = planet.sample_bedrock(point.at_radius(radius + height), footprint_m, true) {
+                write_bedrock_debug(&mut vertex, sample);
+            }
+            vertex
+        })
+        .collect::<Vec<_>>()
+        .into()
+}
+
+fn planet_point(direction: DVec3) -> PlanetPoint {
+    PlanetPoint::from_cartesian(igor_renderer::glam::DVec3::from_array(direction.to_array()))
+        .expect("unit tile direction")
+}
+
+/// Installs the existing Colibri terrain point pass with streamed geography tiles.
 pub struct OrbitalGeographyPlugin {
     planet: Planet,
-    sampling: GeographySampling,
 }
 
 impl OrbitalGeographyPlugin {
-    /// Use the prepared provider and select a seam-matched tile grid for this altitude.
-    pub fn new(planet: Planet, altitude_m: f64) -> Self {
-        let sampling = if altitude_m < AERIAL_VIEW_CEILING_M {
-            AERIAL
-        } else if altitude_m < REGIONAL_VIEW_CEILING_M {
-            REGIONAL
-        } else {
-            ORBITAL
-        };
-        Self { planet, sampling }
+    /// Stream tiles of the prepared provider around the planet-fixed camera.
+    pub fn new(planet: Planet) -> Self {
+        Self { planet }
     }
 }
 
-/// Orbital geography tile progress after the last update.
+/// Geography tile streaming progress after the last update.
 #[derive(Resource, Default)]
 pub struct OrbitalGeographyResidency {
-    /// The tiles of the selected view are complete for the sampled region.
+    /// The tiles match the current view: no work is pending or wanted, and
+    /// the selected diagnostic is drawn.
     pub ready: bool,
     /// Number of asynchronous tile build tasks still scheduled.
     pub pending: usize,
+    /// Leaves of the level-of-detail quadtree, covering the planet.
+    pub leaves: usize,
+    /// Tiles passed to the renderer.
+    pub drawn: usize,
+    /// Finest subdivision level among the drawn tiles.
+    pub finest_level: u8,
+}
+
+enum Output {
+    Roots(Vec<(Tile, Node)>),
+    Children(Vec<(Tile, Node)>),
+    Bedrock(Vertices),
+}
+
+struct Job {
+    task: Task<Output>,
+    split: bool,
 }
 
 #[derive(Resource)]
 pub(super) struct OrbitalTerrain {
     planet: Planet,
-    sampling: GeographySampling,
-    geology: TileSet,
-    bedrock: TileSet,
-    macrorelief: TileSet,
+    tree: Quadtree,
+    /// Jobs by the tile they replace or extend; the roots under face 0's root.
+    jobs: HashMap<Tile, Job>,
     material: Option<TerrainMaterial>,
     radius: f64,
     geology_debug: GeologyDebugMode,
     ridge_overlay: Option<RidgeOverlay>,
-    /// Sampled cap for camera-following sampling; `None` before the camera
-    /// is known and for global sampling.
-    region: Option<Region>,
+    /// Tiles for the renderer and the mode they can show.
+    drawn: Vec<Patch>,
+    drawn_mode: GeologyDebugMode,
 }
 
-impl OrbitalTerrain {
-    /// Start building the tiles for the active diagnostic and the
-    /// production view, for the current region.
-    fn prepare(&mut self) {
-        if self.sampling.follows_camera && self.region.is_none() {
-            return;
-        }
-        let (planet, sampling, region) = (&self.planet, self.sampling, self.region);
-        self.geology.prepare(planet, sampling.level, TilePayload::Geology, region);
-        match TilePayload::of(self.geology_debug) {
-            TilePayload::Bedrock => {
-                self.bedrock.prepare(planet, sampling.level, TilePayload::Bedrock, region)
-            }
-            TilePayload::Macrorelief => self.macrorelief.prepare(
-                planet,
-                sampling.level,
-                TilePayload::Macrorelief,
-                region,
-            ),
-            TilePayload::Geology => {}
-        }
-    }
-
-    /// Whether the active set is complete for the current region.
-    fn ready(&self) -> bool {
-        let active = self.active();
-        (!self.sampling.follows_camera || self.region.is_some())
-            && active.jobs.is_empty()
-            && active.patches.is_some()
-            && active.built == self.region
-    }
-
-    fn active(&self) -> &TileSet {
-        match TilePayload::of(self.geology_debug) {
-            TilePayload::Bedrock => &self.bedrock,
-            TilePayload::Macrorelief => &self.macrorelief,
-            TilePayload::Geology => &self.geology,
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TilePayload {
-    Geology,
-    Bedrock,
-    Macrorelief,
-}
-
-impl TilePayload {
-    /// The tile set that carries a diagnostic mode's values.
-    fn of(mode: GeologyDebugMode) -> Self {
-        match mode {
-            GeologyDebugMode::Bedrock => Self::Bedrock,
-            GeologyDebugMode::Uplift
-            | GeologyDebugMode::Relief
-            | GeologyDebugMode::Background
-            | GeologyDebugMode::MountainRelief => Self::Macrorelief,
-            _ => Self::Geology,
-        }
-    }
-}
-
-#[derive(Default)]
-struct TileSet {
-    jobs: Vec<Task<Vec<Patch>>>,
-    patches: Option<Vec<Patch>>,
-    /// Region of the built patches and of the pending jobs.
-    built: Option<Region>,
-    building: Option<Region>,
-}
-
-impl TileSet {
-    /// Build this set once, or again when the sampled region changed. The
-    /// previous patches stay visible until the new ones are complete.
-    fn prepare(&mut self, planet: &Planet, level: usize, payload: TilePayload, region: Option<Region>) {
-        let current = if self.jobs.is_empty() {
-            self.patches.as_ref().map(|_| self.built)
-        } else {
-            Some(self.building)
-        };
-        if current == Some(region) {
-            return;
-        }
-        let tiles = select_tiles(level, region);
-        let pool = AsyncComputeTaskPool::get();
-        // Leave half the pool free so other asynchronous work keeps running.
-        let tasks = (pool.thread_num() / 2).max(1);
-        self.jobs = tiles
-            .chunks(tiles.len().div_ceil(tasks).max(1))
-            .map(|chunk| {
-                let (planet, chunk) = (planet.clone(), chunk.to_vec());
-                pool.spawn(async move { build_tiles(&planet, &chunk, level, payload) })
-            })
-            .collect();
-        self.building = region;
-    }
-
-    fn collect(&mut self) {
-        if self.jobs.is_empty() || !self.jobs.iter().all(Task::is_finished) {
-            return;
-        }
-        let patches = self
-            .jobs
-            .drain(..)
-            .flat_map(|job| block_on(poll_once(job)).expect("finished tile job"))
-            .collect();
-        self.patches = Some(patches);
-        self.built = self.building;
+/// Payload index carrying a diagnostic mode's values.
+fn payload_of(mode: GeologyDebugMode) -> usize {
+    match mode {
+        GeologyDebugMode::Bedrock => BEDROCK,
+        GeologyDebugMode::Uplift
+        | GeologyDebugMode::Relief
+        | GeologyDebugMode::Background
+        | GeologyDebugMode::MountainRelief => MACRORELIEF,
+        _ => GEOLOGY,
     }
 }
 
@@ -301,26 +440,21 @@ impl Plugin for OrbitalGeographyPlugin {
         if self.planet.geography().is_none() || !point_surface::install_orbit(app) {
             return;
         }
-        let mut terrain = OrbitalTerrain {
+        app.insert_resource(OrbitalTerrain {
             planet: self.planet.clone(),
-            sampling: self.sampling,
-            geology: TileSet::default(),
-            bedrock: TileSet::default(),
-            macrorelief: TileSet::default(),
+            tree: Quadtree::default(),
+            jobs: HashMap::new(),
             material: None,
             radius: self.planet.sea_level_radius_m(),
             geology_debug: GeologyDebugMode::Normal,
             ridge_overlay: None,
-            region: None,
-        };
-        terrain.prepare();
-        app.insert_resource(terrain)
-            .init_resource::<OrbitalGeographyResidency>()
-            .add_systems(Startup, load_material)
-            .add_systems(
-                Update,
-                (follow_camera, cycle_geology_debug, collect_tiles).chain(),
-            );
+            drawn: Vec::new(),
+            drawn_mode: GeologyDebugMode::Normal,
+        })
+        .init_resource::<OrbitalGeographyResidency>()
+        .add_systems(Startup, load_material)
+        .add_systems(Update, cycle_geology_debug)
+        .add_systems(PostUpdate, stream_tiles.after(TransformSystems::Propagate));
     }
 }
 
@@ -353,137 +487,188 @@ fn load_material(mut images: ResMut<Assets<Image>>, mut terrain: ResMut<OrbitalT
     terrain.material = Some(TerrainMaterial::from_base_layers(albedo, normal));
 }
 
-fn collect_tiles(
+
+/// Apply finished jobs, choose this frame's level of detail and the tiles to draw.
+fn stream_tiles(
+    cameras: Query<(&PlanetFixedCamera, &GlobalTransform, &Projection, &Camera)>,
     mut terrain: ResMut<OrbitalTerrain>,
     mut residency: ResMut<OrbitalGeographyResidency>,
 ) {
-    terrain.geology.collect();
-    terrain.bedrock.collect();
-    terrain.macrorelief.collect();
-    residency.ready = terrain.ready();
-    residency.pending = [&terrain.geology, &terrain.bedrock, &terrain.macrorelief]
+    let terrain = &mut *terrain;
+    let mut changed = Vec::new();
+    let finished: Vec<Tile> = terrain
+        .jobs
         .iter()
-        .map(|set| set.jobs.len())
-        .sum();
-}
-
-/// Move the aerial region with the camera, rebuilding only after a large
-/// move or turn. Render-space axes are planet-fixed axes.
-fn follow_camera(
-    cameras: Query<(&PlanetFixedCamera, &GlobalTransform)>,
-    mut terrain: ResMut<OrbitalTerrain>,
-) {
-    if !terrain.sampling.follows_camera {
+        .filter(|(_, job)| job.task.is_finished())
+        .map(|(&tile, _)| tile)
+        .collect();
+    for tile in finished {
+        let job = terrain.jobs.remove(&tile).expect("listed job");
+        match block_on(poll_once(job.task)).expect("finished tile job") {
+            Output::Roots(roots) => changed.extend(terrain.tree.set_roots(roots)),
+            Output::Children(children) => {
+                if terrain.tree.split(tile, children) {
+                    changed.extend(tile.children());
+                }
+            }
+            Output::Bedrock(vertices) => {
+                if terrain.tree.add_payload(tile, BEDROCK, vertices) {
+                    changed.push(tile);
+                }
+            }
+        }
+    }
+    let pool = AsyncComputeTaskPool::get();
+    // Leave half the pool free so other asynchronous work keeps running.
+    let max_jobs = (pool.thread_num() / 2).max(1);
+    let bedrock = payload_of(terrain.geology_debug) == BEDROCK;
+    if terrain.tree.is_empty() {
+        if terrain.jobs.is_empty() {
+            let planet = terrain.planet.clone();
+            let task = pool.spawn(async move {
+                Output::Roots(
+                    (0..6)
+                        .map(|face| (Tile::root(face), sample_tile(&planet, Tile::root(face), bedrock)))
+                        .collect(),
+                )
+            });
+            terrain.jobs.insert(Tile::root(0), Job { task, split: false });
+        }
+        *residency = OrbitalGeographyResidency {
+            pending: terrain.jobs.len(),
+            ..default()
+        };
         return;
     }
-    let Ok((camera, transform)) = cameras.single() else {
+
+    let view = cameras.single().ok().map(|(eye, transform, projection, camera)| {
+        let (fov, aspect) = match projection {
+            Projection::Perspective(perspective) => (perspective.fov, perspective.aspect_ratio),
+            _ => (std::f32::consts::FRAC_PI_4, 16.0 / 9.0),
+        };
+        let height = camera
+            .physical_viewport_size()
+            .map_or(DEFAULT_VIEWPORT_HEIGHT, |size| f64::from(size.y));
+        View::new(
+            eye.0,
+            transform.forward().as_vec3().as_dvec3(),
+            transform.up().as_vec3().as_dvec3(),
+            f64::from(fov),
+            f64::from(aspect),
+            height,
+            terrain.radius,
+        )
+    });
+    let Some(view) = view else {
+        terrain.tree.restitch(&changed);
         return;
     };
-    let forward = transform.forward().as_vec3().as_dvec3();
-    let wanted = Region::around(camera.0, forward, terrain.radius);
-    if terrain.region.is_none_or(|region| !region.covers(wanted)) {
-        terrain.region = Some(wanted);
-        terrain.prepare();
+
+    let splitting = terrain.jobs.values().filter(|job| job.split).count();
+    let jobs = &terrain.jobs;
+    let plan = plan(
+        &terrain.tree,
+        &view,
+        terrain.radius,
+        &|tile| jobs.contains_key(&tile),
+        splitting,
+        MAX_LEAVES,
+    );
+    for &parent in &plan.merges {
+        if terrain.tree.merge(parent) {
+            changed.push(parent);
+        }
     }
+    for &tile in &plan.splits {
+        if terrain.jobs.len() >= max_jobs {
+            break;
+        }
+        if !terrain.tree.is_leaf(tile) || !terrain.tree.split_blockers(tile).is_empty() {
+            continue;
+        }
+        let planet = terrain.planet.clone();
+        let task = pool.spawn(async move {
+            Output::Children(
+                tile.children()
+                    .map(|child| (child, sample_tile(&planet, child, bedrock)))
+                    .into(),
+            )
+        });
+        terrain.jobs.insert(tile, Job { task, split: true });
+    }
+    let mut missing: Vec<(f64, Tile, Vertices)> = if bedrock {
+        terrain
+            .tree
+            .leaves()
+            .filter(|(tile, node, _)| node.native[BEDROCK].is_none() && !terrain.jobs.contains_key(tile))
+            .filter_map(|(tile, node, _)| {
+                let geology = node.native[GEOLOGY].clone()?;
+                Some((view.error(tile, node, terrain.radius), tile, geology))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let wanted_payloads = missing.len();
+    missing.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for (_, tile, geology) in missing {
+        if terrain.jobs.len() >= max_jobs {
+            break;
+        }
+        let planet = terrain.planet.clone();
+        let task = pool.spawn(async move { Output::Bedrock(sample_bedrock(&planet, tile, &geology)) });
+        terrain.jobs.insert(tile, Job { task, split: false });
+    }
+    terrain.tree.restitch(&changed);
+
+    // Draw the visible land leaves, in the selected diagnostic once every
+    // one of them carries it.
+    let index = payload_of(terrain.geology_debug);
+    let visible: Vec<_> = terrain
+        .tree
+        .leaves()
+        .filter(|(_, node, _)| node.land && view.visible(node))
+        .collect();
+    let complete = visible.iter().all(|(_, _, stitched)| stitched[index].is_some());
+    let (index, mode) = if complete {
+        (index, terrain.geology_debug)
+    } else {
+        (GEOLOGY, GeologyDebugMode::Normal)
+    };
+    let drawn: Vec<Patch> = visible
+        .iter()
+        .filter_map(|(_, node, stitched)| {
+            Some(Patch {
+                anchor: node.anchor.to_array(),
+                grid: GRID,
+                vertices: stitched[index].clone()?,
+            })
+        })
+        .collect();
+    let finest_level = visible.iter().map(|(tile, _, _)| tile.level()).max().unwrap_or(0);
+    *residency = OrbitalGeographyResidency {
+        ready: terrain.jobs.is_empty()
+            && plan.merges.is_empty()
+            && plan.splits.is_empty()
+            && wanted_payloads == 0
+            && mode == terrain.geology_debug,
+        pending: terrain.jobs.len(),
+        leaves: terrain.tree.leaf_count(),
+        drawn: drawn.len(),
+        finest_level,
+    };
+    terrain.drawn = drawn;
+    terrain.drawn_mode = mode;
 }
 
 fn cycle_geology_debug(keys: Res<ButtonInput<KeyCode>>, mut terrain: ResMut<OrbitalTerrain>) {
     if keys.just_pressed(KeyCode::F4) {
         terrain.geology_debug = terrain.geology_debug.next();
         info!("Geology view: {}", terrain.geology_debug.label());
-        terrain.prepare();
         if terrain.geology_debug == GeologyDebugMode::RidgeTree && terrain.ridge_overlay.is_none() {
             terrain.ridge_overlay = terrain.planet.ridge_tree().map(RidgeOverlay::from_tree);
         }
     }
-}
-
-/// Every tile of one level, or those of a cap, found by descending only into
-/// tiles that can reach it.
-fn select_tiles(level: usize, region: Option<Region>) -> Vec<Tile> {
-    let mut tiles = Vec::new();
-    let mut stack: Vec<_> = (0..6).rev().map(|face| (Tile::root(face), 0)).collect();
-    while let Some((tile, depth)) = stack.pop() {
-        if let Some(region) = region {
-            let center = tile.direction(DVec2::splat(0.5));
-            let extent = [DVec2::ZERO, DVec2::X, DVec2::Y, DVec2::ONE]
-                .into_iter()
-                .map(|corner| center.angle_between(tile.direction(corner)))
-                .fold(0.0, f64::max);
-            if !region.reaches(center, extent) {
-                continue;
-            }
-        }
-        if depth == level {
-            tiles.push(tile);
-        } else {
-            // Reverse to keep the depth-first order of a full subdivision.
-            stack.extend(tile.children().into_iter().rev().map(|child| (child, depth + 1)));
-        }
-    }
-    tiles
-}
-
-fn build_tiles(planet: &Planet, tiles: &[Tile], level: usize, payload: TilePayload) -> Vec<Patch> {
-    let radius = planet.sea_level_radius_m();
-    // A conservative nominal cell footprint for the existing cube-sphere
-    // grids. Shared vertices use the same footprint across tile/face edges.
-    let footprint_m = 2.0 * radius / ((1 << level) * GRID) as f64;
-    tiles
-        .iter()
-        .filter_map(|tile| {
-            let anchor = tile.direction(DVec2::splat(0.5)) * radius;
-            let mut vertices = Vec::with_capacity((GRID + 1).pow(2));
-            let mut bedrock_points =
-                (payload == TilePayload::Bedrock).then(|| Vec::with_capacity(vertices.capacity()));
-            let mut has_land = false;
-            for y in 0..=GRID {
-                for x in 0..=GRID {
-                    let uv = DVec2::new(x as f64, y as f64) / GRID as f64;
-                    let direction = tile.direction(uv);
-                    let point = PlanetPoint::from_cartesian(
-                        igor_renderer::glam::DVec3::from_array(direction.to_array()),
-                    )
-                    .unwrap();
-                    let sample = planet.sample_terrain(point, footprint_m);
-                    let height = sample.surface.bed_elevation_m;
-                    has_land |= !sample.surface.marine;
-                    let position = (direction * (radius + height) - anchor).as_vec3();
-                    let normal = planet.terrain_normal(point, &sample, footprint_m).as_vec3();
-                    let mut vertex = GroundVertex {
-                        position_height: position.extend(height as f32).to_array(),
-                        normal_water: normal.extend(0.0).to_array(),
-                        local: position.extend(0.0).to_array(),
-                    };
-                    if let Some(points) = &mut bedrock_points {
-                        points.push(point.at_radius(radius + height));
-                    } else if payload == TilePayload::Macrorelief {
-                        write_macrorelief_debug(&mut vertex, sample.macrorelief);
-                        write_background_debug(&mut vertex, sample.background_m);
-                        write_mountain_debug(&mut vertex, sample.mountain_m);
-                    } else if let Some(geology) = planet.sample_geology(point, footprint_m) {
-                        write_geology_debug(&mut vertex, geology)
-                    }
-                    vertices.push(vertex);
-                }
-            }
-            if !has_land {
-                return None;
-            }
-            if let Some(points) = bedrock_points {
-                for (vertex, point) in vertices.iter_mut().zip(points) {
-                    if let Some(sample) = planet.sample_bedrock(point, footprint_m, true) {
-                        write_bedrock_debug(vertex, sample);
-                    }
-                }
-            }
-            Some(Patch {
-                anchor: anchor.to_array(),
-                grid: GRID,
-                vertices: vertices.into(),
-            })
-        })
-        .collect()
 }
 
 pub(super) fn extract(
@@ -497,32 +682,15 @@ pub(super) fn extract(
     let Ok((camera, render_entity)) = cameras.single() else {
         return;
     };
-    let eye = camera.0;
-    let eye_radius = eye.length();
-    if eye_radius <= terrain.radius {
+    if terrain.drawn.is_empty() || camera.0.length() <= terrain.radius - HORIZON_DEPTH_M {
         return;
     }
-    let axis = eye / eye_radius;
-    let horizon = terrain.radius / eye_radius - terrain.sampling.horizon_margin;
-    let active = terrain.active();
-    let (patches, mode) = if let Some(patches) = &active.patches {
-        (patches, terrain.geology_debug)
-    } else if let Some(patches) = &terrain.geology.patches {
-        (patches, GeologyDebugMode::Normal)
-    } else {
-        return;
-    };
-    frame.patches.extend(
-        patches
-            .iter()
-            .filter(|patch| DVec3::from_array(patch.anchor).dot(axis) >= terrain.radius * horizon)
-            .cloned(),
-    );
+    frame.patches.extend(terrain.drawn.iter().cloned());
     frame.camera = Some(render_entity);
-    frame.eye = eye;
+    frame.eye = camera.0;
     frame.radius = terrain.radius as f32;
-    frame.geology_debug = mode;
-    frame.ridge_overlay = if mode == GeologyDebugMode::RidgeTree {
+    frame.geology_debug = terrain.drawn_mode;
+    frame.ridge_overlay = if terrain.drawn_mode == GeologyDebugMode::RidgeTree {
         terrain.ridge_overlay.clone()
     } else {
         None
@@ -537,71 +705,220 @@ pub(super) fn extract(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
-    #[test]
-    fn global_selection_matches_full_subdivision_order() {
-        let mut full: Vec<_> = (0..6).map(Tile::root).collect();
-        for _ in 0..3 {
-            full = full.into_iter().flat_map(Tile::children).collect();
+    const RADIUS: f64 = 3_389_500.0;
+
+    /// A tile of a smooth sphere: the planner only needs anchors and bounds.
+    fn node(tile: Tile) -> Node {
+        let anchor = tile.direction(DVec2::splat(0.5)) * RADIUS;
+        let mut offsets = Vec::new();
+        let vertices: Vec<_> = (0..=GRID)
+            .flat_map(|y| (0..=GRID).map(move |x| (x, y)))
+            .map(|(x, y)| {
+                let offset = tile.direction(DVec2::new(x as f64, y as f64) / GRID as f64) * RADIUS - anchor;
+                offsets.push(offset);
+                let p = offset.as_vec3();
+                GroundVertex {
+                    position_height: [p.x, p.y, p.z, 0.0],
+                    normal_water: [0.0; 4],
+                    local: [p.x, p.y, p.z, 0.0],
+                }
+            })
+            .collect();
+        let vertices: Vertices = Arc::from(vertices);
+        let (center, bound) = bounding_sphere(&offsets);
+        Node {
+            anchor,
+            center: anchor + center,
+            bound: bound + 1.0,
+            relief: 0.0,
+            land: true,
+            native: [Some(vertices.clone()), Some(vertices), None],
         }
-        assert!(select_tiles(3, None) == full);
     }
 
-    #[test]
-    fn aerial_caps_cover_the_horizon_with_few_fine_tiles() {
-        let radius = 3_389_500.0;
-        let level = AERIAL.level;
-        for (direction, altitude, look) in [
-            (DVec3::new(0.3, 0.8, -0.52), 40_000.0, DVec3::new(0.2, -0.4, 0.9)),
-            (DVec3::new(1.0, 1.0, 0.999), 40_000.0, DVec3::new(-1.0, 0.3, 0.1)),
-            (DVec3::Y, 49_000.0, DVec3::new(0.0, -0.3, 1.0)),
-            (DVec3::Y, 30_000.0, DVec3::NEG_Y),
-        ] {
-            let eye = direction.normalize() * (radius + altitude);
-            let region = Region::around(eye, look.normalize(), radius);
-            let tiles = select_tiles(level, Some(region));
-            let horizon = (radius / eye.length()).acos();
-            assert!(region.angle > horizon || region.heading.is_none());
-            // Every direction within the cap lies in a selected tile.
-            let (east, north) = {
-                let east = region.center.any_orthonormal_vector();
-                (east, region.center.cross(east))
-            };
-            for i in 0..64 {
-                let azimuth = f64::from(i) * std::f64::consts::TAU / 64.0;
-                for fraction in [0.0, 0.5, 0.99] {
-                    let angle = fraction * region.angle;
-                    let probe = region.center * angle.cos()
-                        + (east * azimuth.cos() + north * azimuth.sin()) * angle.sin();
-                    if !region.reaches(probe, 0.0) {
-                        continue;
-                    }
-                    let nearest = tiles
-                        .iter()
-                        .map(|tile| tile.direction(DVec2::splat(0.5)).angle_between(probe))
-                        .fold(f64::INFINITY, f64::min);
-                    // A tile spans 2/2^level cube units, so a covered direction
-                    // lies within half its diagonal of a tile center.
-                    assert!(nearest < 1.5 / f64::from(1 << level), "{nearest}");
+    /// Converge the quadtree for a view with synchronous jobs.
+    fn converge(tree: &mut Quadtree, view: &View, budget: usize) -> usize {
+        for round in 0.. {
+            let plan = plan(tree, view, RADIUS, &|_| false, 0, budget);
+            if plan.merges.is_empty() && plan.splits.is_empty() {
+                return round;
+            }
+            assert!(round < 200, "no convergence");
+            let mut changed = Vec::new();
+            for parent in plan.merges {
+                if tree.merge(parent) {
+                    changed.push(parent);
                 }
             }
-            // Each tile is 800 GPU regions, and one indirect dispatch takes
-            // at most 65535·256/16 of them.
-            assert!(tiles.len() < 1_250, "{} tiles", tiles.len());
+            for tile in plan.splits {
+                if tree.is_leaf(tile) && tree.split(tile, tile.children().map(|c| (c, node(c))).into()) {
+                    changed.extend(tile.children());
+                }
+            }
+            tree.restitch(&changed);
+        }
+        unreachable!()
+    }
+
+    /// A camera looking along `forward`, level with the horizon where possible.
+    fn view(direction: DVec3, altitude: f64, forward: DVec3) -> (View, DVec3, DVec3) {
+        let forward = forward.normalize();
+        let radial = direction.normalize();
+        let right = forward.cross(radial).try_normalize().unwrap_or(forward.any_orthonormal_vector());
+        let up = right.cross(forward);
+        let view = View::new(
+            radial * (RADIUS + altitude),
+            forward,
+            up,
+            std::f64::consts::FRAC_PI_4,
+            16.0 / 9.0,
+            1_080.0,
+            RADIUS,
+        );
+        (view, forward, up)
+    }
+
+    /// Unit vectors of rays through the viewport of a view.
+    fn rays(forward: DVec3, up: DVec3) -> Vec<DVec3> {
+        let right = forward.cross(up);
+        let tan_y = (std::f64::consts::FRAC_PI_8).tan();
+        let mut rays = Vec::new();
+        for i in 0..=32 {
+            for j in 0..=18 {
+                let x = (f64::from(i) / 16.0 - 1.0) * tan_y * 16.0 / 9.0;
+                let y = (f64::from(j) / 9.0 - 1.0) * tan_y;
+                rays.push((forward + right * x + up * y).normalize());
+            }
+        }
+        rays
+    }
+
+    #[test]
+    fn views_from_orbit_to_the_ground_converge_within_budget_without_holes() {
+        let budget = MAX_LEAVES;
+        let mut tree = Quadtree::default();
+        let roots = tree.set_roots((0..6).map(|face| (Tile::root(face), node(Tile::root(face)))).collect());
+        tree.restitch(&roots);
+        let site = DVec3::new(0.3, 0.8, -0.52).normalize();
+        let east = DVec3::Y.cross(site).normalize();
+        let north = site.cross(east);
+        let flight = [
+            (6_500_000.0, -site),
+            (400_000.0, -site),
+            (40_000.0, (north - 0.33 * site).normalize()),
+            (2_000.0, (north - 0.2 * site).normalize()),
+            (60.0, (east - 0.1 * site).normalize()),
+            (2.0, north),
+            (2.0, (north - 2.0 * site).normalize()),
+            (2.0, -site),
+            // Across a cube corner and back up.
+            (500.0, DVec3::new(1.0, 1.0, 1.0).normalize().cross(DVec3::X).normalize()),
+            (3_000_000.0, -site),
+        ];
+        for (index, (altitude, forward)) in flight.into_iter().enumerate() {
+            let direction = if index == 8 { DVec3::ONE } else { site };
+            let (view, forward, up) = view(direction, altitude, forward);
+            let rounds = converge(&mut tree, &view, budget);
+            let leaves: Vec<_> = tree.leaves().map(|(tile, _, _)| tile).collect();
+            assert!(leaves.len() <= budget, "{altitude}: {} leaves", leaves.len());
+            // Edge neighbors stay within one level.
+            for &tile in &leaves {
+                for blocker in tree.split_blockers(tile) {
+                    assert_eq!(blocker.level() + 1, tile.level());
+                }
+            }
+            // Every ray that meets the ground meets a drawn leaf.
+            let drawn: Vec<_> = tree
+                .leaves()
+                .filter(|(_, node, _)| view.visible(node))
+                .map(|(tile, _, _)| tile)
+                .collect();
+            let mut hits = 0;
+            for ray in rays(forward, up) {
+                let b = view.eye.dot(ray);
+                let c = view.eye.length_squared() - RADIUS * RADIUS;
+                if b * b - c < 0.0 || b > 0.0 {
+                    continue;
+                }
+                let ground = view.eye + ray * (-b - (b * b - c).sqrt());
+                let (face, uv) = world_core::coordinates::surface_uv(ground);
+                let leaf = leaves
+                    .iter()
+                    .copied()
+                    .find(|&tile| {
+                        Tile::containing(face, uv, tile.level()) == tile
+                    })
+                    .expect("leaves cover the sphere");
+                assert!(drawn.contains(&leaf), "{altitude}: ray {ray} misses {leaf:?}");
+                hits += 1;
+            }
+            assert!(hits > 0);
+            let finest = drawn.iter().map(|tile| tile.level()).max().unwrap();
+            if altitude <= 2.0 {
+                assert_eq!(finest, MAX_LEVEL, "{altitude}");
+            }
+            // The nearest drawn spacing projects to about the split threshold.
+            let worst = tree
+                .leaves()
+                .filter(|(tile, _, _)| tile.level() < MAX_LEVEL)
+                .map(|(tile, node, _)| view.error(tile, node, RADIUS))
+                .fold(0.0, f64::max);
+            assert!(worst <= SPLIT_PIXELS, "{altitude}: {worst} px");
+            println!(
+                "{altitude} m: {} leaves, {} drawn, finest {finest}, {rounds} rounds",
+                leaves.len(),
+                drawn.len()
+            );
         }
     }
 
     #[test]
-    fn the_aerial_cap_rebuilds_only_after_large_moves() {
-        let radius = 3_389_500.0;
-        let eye = DVec3::new(0.0, 0.0, radius + 40_000.0);
-        let look = DVec3::new(1.0, 0.0, -0.3);
-        let region = Region::around(eye, look, radius);
-        let rotate = |angle: f64| DVec3::new(angle.sin(), 0.0, angle.cos()) * (radius + 40_000.0);
-        assert!(region.covers(Region::around(rotate(0.2 * region.angle), look, radius)));
-        assert!(!region.covers(Region::around(rotate(0.4 * region.angle), look, radius)));
-        assert!(!region.covers(Region::around(eye * 1.05, look, radius)));
-        assert!(!region.covers(Region::around(eye, DVec3::new(0.0, 1.0, -0.3), radius)));
-        assert!(region.covers(Region::around(eye, DVec3::new(1.0, 0.1, -0.3), radius)));
+    fn a_full_budget_trades_distant_detail_for_near_detail_without_cycling() {
+        // Below the 1,146 leaves this flight wants at 2 m, above the graded
+        // rings that edge balance needs around the camera.
+        let budget = 360;
+        let mut tree = Quadtree::default();
+        let roots = tree.set_roots((0..6).map(|face| (Tile::root(face), node(Tile::root(face)))).collect());
+        tree.restitch(&roots);
+        let site = DVec3::new(0.3, 0.8, -0.52).normalize();
+        let north = site.cross(DVec3::Y.cross(site).normalize());
+        // Fill the budget at altitude, then descend and travel: the nearest
+        // ground must still reach the finest level.
+        for (altitude, along) in [(40_000.0, 0.0), (2.0, 0.0), (2.0, 1e-4), (2.0, 0.003)] {
+            let direction = (site + north * along).normalize();
+            let (view, _, _) = view(direction, altitude, (north - 0.3 * direction).normalize());
+            converge(&mut tree, &view, budget);
+            assert!(tree.leaf_count() <= budget);
+            let nearest = tree
+                .leaves()
+                .min_by(|a, b| {
+                    a.1.center.distance(view.eye).total_cmp(&b.1.center.distance(view.eye))
+                })
+                .unwrap()
+                .0;
+            if altitude <= 2.0 {
+                assert_eq!(nearest.level(), MAX_LEVEL, "{along}: {nearest:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn horizon_and_frustum_culling_is_conservative() {
+        let (eye_view, _, _) = view(DVec3::Y, 1_000.0, DVec3::X);
+        // Ground straight ahead at the horizon is visible; behind is not.
+        let ahead = world_core::coordinates::surface_uv(DVec3::new(0.02, 1.0, 0.0).normalize());
+        let tile = Tile::containing(ahead.0, ahead.1, 10);
+        assert!(eye_view.visible(&node(tile)));
+        let behind = world_core::coordinates::surface_uv(DVec3::new(-0.02, 1.0, 0.0).normalize());
+        assert!(!eye_view.visible(&node(Tile::containing(behind.0, behind.1, 10))));
+        // Beyond the horizon at the same bearing.
+        let far = world_core::coordinates::surface_uv(DVec3::new(1.0, 0.3, 0.0).normalize());
+        assert!(!eye_view.visible(&node(Tile::containing(far.0, far.1, 8))));
+        // Looking down, the tile containing the nadir is visible.
+        let (down, _, _) = view(DVec3::Y, 2.0, DVec3::new(0.0, -1.0, 0.01));
+        let below = world_core::coordinates::surface_uv(DVec3::Y);
+        assert!(down.visible(&node(Tile::containing(below.0, below.1, MAX_LEVEL))));
     }
 }
