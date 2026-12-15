@@ -131,6 +131,8 @@ struct Frame {
     eye: DVec3,
     radius: f64,
     legacy: bool,
+    /// Colibri Water V4 unless an `IGOR_WATER_*` variable selects a model.
+    real_water: bool,
     time: f64,
     wind: DVec3,
     wave_up: DVec3,
@@ -204,6 +206,12 @@ struct OceanPlanetSource {
     atlas: Option<Arc<Atlas>>,
     task: Option<Task<Arc<Atlas>>>,
     shelf: ShelfStream,
+    /// Wave travel and the radial axis of its fixed spectrum.
+    wind: Option<(DVec3, DVec3)>,
+    /// Sea-level point at which the wind was chosen.
+    wind_anchor: Option<DVec3>,
+    /// The wind came from a resolved shoreline, not the bed gradient.
+    onshore: bool,
 }
 
 impl Plugin for OceanPlanetPlugin {
@@ -221,6 +229,9 @@ impl Plugin for OceanPlanetPlugin {
             atlas: None,
             task: None,
             shelf: ShelfStream::default(),
+            wind: None,
+            wind_anchor: None,
+            onshore: false,
         };
         if provider.geography().is_some() {
             source.task = Some(AsyncComputeTaskPool::get().spawn(async move {
@@ -250,13 +261,40 @@ fn stream_ocean_planet(mut source: ResMut<OceanPlanetSource>, camera: Query<&Oce
         source.atlas = Some(atlas);
         source.task = None;
     }
-    source.shelf.finish();
-    let Ok(camera) = camera.single() else { return };
     let radius = source.planet.sea_level_radius_m();
+    let source = &mut *source;
+    if let Some(shelf) = source.shelf.finish() {
+        let anchor = DVec3::from_array(shelf.frame.anchor);
+        // As on the legacy runtime: keep a fixed world-space spectrum along
+        // the same coast and re-select it only at a substantially new coast.
+        let relocated = source
+            .wind_anchor
+            .is_none_or(|old| old.distance_squared(anchor) > SHORE_WIND_RELOCATION.powi(2));
+        if !source.onshore || relocated {
+            if let Some(onshore) = shore_direction(shelf) {
+                source.wind = Some((onshore, anchor.normalize()));
+                source.wind_anchor = Some(anchor);
+                source.onshore = true;
+            }
+        }
+    }
+    let Ok(camera) = camera.single() else { return };
+    let Some(up) = camera.0.try_normalize() else { return };
+    let nadir = up * radius;
+    // Before a shoreline resolves, or far from the one that did, waves
+    // travel up the bed toward the nearest land.
+    let limit = if source.onshore { BED_WIND_RELOCATION } else { SHORE_WIND_RELOCATION };
+    if source
+        .wind_anchor
+        .is_none_or(|old| old.distance_squared(nadir) > limit.powi(2))
+    {
+        source.wind = Some((bed_uphill(&source.planet, up), up));
+        source.wind_anchor = Some(nadir);
+        source.onshore = false;
+    }
     if source.atlas.is_none() || (camera.0.length() - radius).abs() > 900.0 {
         return;
     }
-    let up = camera.0.normalize();
     let east = up.any_orthonormal_vector();
     let planet = source.planet.clone();
     source.shelf.request(
@@ -266,6 +304,30 @@ fn stream_ocean_planet(mut source: ResMut<OceanPlanetSource>, camera: Query<&Oce
         0,
         move |direction, footprint| planet_shelf_texel(&planet, direction, footprint),
     );
+}
+
+/// Distance from a coast's wind anchor beyond which a new shoreline sets
+/// the wind, as on the legacy runtime.
+const SHORE_WIND_RELOCATION: f64 = 1_600.0;
+/// Distance from a resolved shoreline beyond which the bed gradient takes
+/// over until the next shoreline resolves.
+const BED_WIND_RELOCATION: f64 = 20_000.0;
+
+/// Uphill bed direction below `up`, as the legacy runtime's fallback wind.
+fn bed_uphill(planet: &Planet, up: DVec3) -> DVec3 {
+    let radius = planet.sea_level_radius_m();
+    let east = up.any_orthonormal_vector();
+    let north = up.cross(east);
+    let height = |offset: DVec3| {
+        let direction = (up * radius + offset).normalize();
+        planet
+            .sample_terrain(planet_point(direction), 100.0)
+            .surface
+            .bed_elevation_m
+    };
+    let inland = east * (height(east * 500.0) - height(-east * 500.0))
+        + north * (height(north * 500.0) - height(-north * 500.0));
+    inland.try_normalize().unwrap_or(east)
 }
 
 fn planet_shelf_texel(planet: &Planet, direction: DVec3, footprint: f64) -> [f32; 2] {
@@ -331,6 +393,7 @@ fn extract_ocean_planet(
         return;
     };
     let radius = source.planet.sea_level_radius_m();
+    let (wind, wave_up) = source.wind.unwrap_or((DVec3::X, DVec3::Y));
     let shelf = source.shelf.resident.as_ref().filter(|shelf| {
         // The grids project onto a tangent plane. Retire a distant shelf
         // before a relocation can project the opposite hemisphere onto it.
@@ -341,9 +404,11 @@ fn extract_ocean_planet(
         eye: camera.0,
         radius,
         legacy: false,
+        // The procedural geography renders V4 water by default.
+        real_water: source.planet.geography().is_some(),
         time: time.elapsed_secs_f64(),
-        wind: DVec3::X,
-        wave_up: DVec3::Y,
+        wind,
+        wave_up,
         sun: sun_direction(&lights),
         strength: 1.0,
         atlas: source.atlas.clone(),
@@ -565,6 +630,7 @@ fn extract(
     frame.eye = grid.grid_position_double(cell, transform);
     frame.radius = SEA_RADIUS;
     frame.legacy = true;
+    frame.real_water = false;
     (frame.wind, frame.wave_up) = sources.wind.unwrap_or((DVec3::X, DVec3::Y));
     frame.time = time.elapsed_secs_f64();
     frame.strength = sources.strength.unwrap_or(1.0);
@@ -820,6 +886,7 @@ fn draw<const DISTANT: bool>(
     let diagnostics = recorder.as_deref();
     let encoder = ctx.command_encoder();
     let timer = diagnostics.time_span(encoder, "igor_ocean_prepare");
+    renderer.set_real_water_default(frame.real_water);
     renderer.set_cloud_light(crate::cloud_light::light(&cloud_field, &images));
     let prepared = renderer.prepare_with_atmosphere(
         gpu,
