@@ -29,37 +29,51 @@ use world_core::runtime::PlanetFixedCamera;
 
 // Fixed orbital sampling prevents mismatched edge tessellation. The shared
 // Colibri pass still culls projected regions and chooses visibility work per pixel.
-const ORBITAL_LEVEL: usize = 4;
-const REGIONAL_LEVEL: usize = 5;
+const REGIONAL_VIEW_CEILING_M: f64 = 3_000_000.0;
+
+#[derive(Clone, Copy)]
+struct GeographySampling {
+    level: usize,
+    horizon_margin: f64,
+}
+
+const ORBITAL: GeographySampling = GeographySampling {
+    level: 4,
+    horizon_margin: 0.15,
+};
+
+const REGIONAL: GeographySampling = GeographySampling {
+    level: 5,
+    horizon_margin: 0.08,
+};
 
 /// Installs the existing Colibri terrain point pass with independent orbital tiles.
 pub struct OrbitalGeographyPlugin {
     planet: Planet,
-    level: usize,
+    sampling: GeographySampling,
 }
 
 impl OrbitalGeographyPlugin {
     /// Use the prepared provider and select a seam-matched tile grid for this altitude.
     pub fn new(planet: Planet, altitude_m: f64) -> Self {
-        let level = if altitude_m < 3_000_000.0 {
-            REGIONAL_LEVEL
+        let sampling = if altitude_m < REGIONAL_VIEW_CEILING_M {
+            REGIONAL
         } else {
-            ORBITAL_LEVEL
+            ORBITAL
         };
-        Self { planet, level }
+        Self { planet, sampling }
     }
 }
 
 #[derive(Resource)]
 pub(super) struct OrbitalTerrain {
     planet: Planet,
-    level: usize,
+    sampling: GeographySampling,
     geology: TileSet,
     bedrock: TileSet,
     macrorelief: TileSet,
     material: Option<TerrainMaterial>,
     radius: f64,
-    horizon_margin: f64,
     geology_debug: GeologyDebugMode,
     ridge_overlay: Option<RidgeOverlay>,
 }
@@ -101,21 +115,18 @@ impl Plugin for OrbitalGeographyPlugin {
         if self.planet.geography().is_none() || !point_surface::install_orbit(app) {
             return;
         }
-        let level = self.level;
+        let sampling = self.sampling;
         let radius = self.planet.sea_level_radius_m();
         let mut geology = TileSet::default();
-        geology.prepare(&self.planet, level, TilePayload::Geology);
+        geology.prepare(&self.planet, sampling.level, TilePayload::Geology);
         app.insert_resource(OrbitalTerrain {
             planet: self.planet.clone(),
-            level,
+            sampling,
             geology,
             bedrock: TileSet::default(),
             macrorelief: TileSet::default(),
             material: None,
             radius,
-            // A level-4 cube tile spans less than 0.13 radians. Level 5
-            // halves the angular footprint, including along face boundaries.
-            horizon_margin: if level == ORBITAL_LEVEL { 0.15 } else { 0.08 },
             geology_debug: GeologyDebugMode::Normal,
             ridge_overlay: None,
         })
@@ -165,15 +176,15 @@ fn cycle_geology_debug(keys: Res<ButtonInput<KeyCode>>, mut terrain: ResMut<Orbi
         info!("Geology view: {}", terrain.geology_debug.label());
         let terrain = &mut *terrain;
         match terrain.geology_debug {
-            GeologyDebugMode::Bedrock => {
-                terrain
-                    .bedrock
-                    .prepare(&terrain.planet, terrain.level, TilePayload::Bedrock)
-            }
+            GeologyDebugMode::Bedrock => terrain.bedrock.prepare(
+                &terrain.planet,
+                terrain.sampling.level,
+                TilePayload::Bedrock,
+            ),
             GeologyDebugMode::Uplift | GeologyDebugMode::Relief | GeologyDebugMode::Background => {
                 terrain.macrorelief.prepare(
                     &terrain.planet,
-                    terrain.level,
+                    terrain.sampling.level,
                     TilePayload::Macrorelief,
                 )
             }
@@ -267,7 +278,7 @@ pub(super) fn extract(
         return;
     }
     let axis = eye / eye_radius;
-    let horizon = terrain.radius / eye_radius - terrain.horizon_margin;
+    let horizon = terrain.radius / eye_radius - terrain.sampling.horizon_margin;
     let active = match terrain.geology_debug {
         GeologyDebugMode::Bedrock => &terrain.bedrock,
         GeologyDebugMode::Uplift | GeologyDebugMode::Relief | GeologyDebugMode::Background => {
