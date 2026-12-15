@@ -7,7 +7,7 @@ use bevy::{
  renderer::{RenderContext,RenderDevice,RenderQueue,ViewQuery},sync_world::RenderEntity,texture::GpuImage,
  view::{ExtractedView,ViewDepthStencilTexture,ViewTarget},Extract,ExtractSchedule,RenderApp},
 };
-use igor_renderer::{PipelineKey,terrain::{Patch,TerrainTextures,TerrainView},terrain_gpu::{GeologyDebugMode,RidgeOverlay,TerrainRenderer}};
+use igor_renderer::{PipelineKey,terrain::{Patch,TerrainTextures,TerrainView},terrain_gpu::{GeologyDebugMode,InspectionLight,RidgeOverlay,TerrainRenderer}};
 use world_core::{planet::RADIUS,runtime::{GridCell,OpaquePointRendering,ReferenceFrames,WorldCamera}};
 use crate::{orbital_geography, TerrainMaterial,terrain_surface::TerrainSurface};
 pub(super) fn enabled()->bool{std::env::var("IGOR_TERRAIN_POINTS").as_deref()==Ok("1")}
@@ -26,6 +26,7 @@ pub(super) struct Frame {
  pub debug: bool,
  pub geology_debug: GeologyDebugMode,
  pub ridge_overlay: Option<RidgeOverlay>,
+ pub inspection_light: InspectionLight,
 }
 pub(super) fn install(app:&mut App){
  if !enabled(){return;}
@@ -97,7 +98,7 @@ fn draw(view:ViewQuery<(&ExtractedCamera,&ExtractedView,&ViewTarget,&ViewDepthSt
  let renderer=state.renderer.as_mut().unwrap();
  let encoder=ctx.command_encoder();
  let timer=diagnostics.time_span(encoder,"igor_terrain_visibility");
- let work=renderer.prepare_with_diagnostics(gpu,&queue,encoder,key,v,&frame.patches,textures,frame.geology_debug,frame.ridge_overlay.as_ref());
+ let work=renderer.prepare_with_inspection(gpu,&queue,encoder,key,v,&frame.patches,textures,frame.geology_debug,frame.ridge_overlay.as_ref(),frame.inspection_light);
  timer.end(encoder);
  let work=match work{Ok(w)=>w,Err(e)=>{warn!("Colibri terrain point frame (no mesh fallback): {e}");state.failed=true;return;}};
  if work.cells==0{return;}

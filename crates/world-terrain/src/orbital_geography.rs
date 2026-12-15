@@ -33,7 +33,7 @@ use igor_renderer::{
     terrain::{GroundVertex, Patch},
     terrain_gpu::{
         write_background_debug, write_bedrock_debug, write_geology_debug, write_macrorelief_debug,
-        write_mountain_debug, GeologyDebugMode, RidgeOverlay,
+        write_mountain_debug, GeologyDebugMode, InspectionLight, RidgeOverlay,
     },
 };
 use lod::{Node, Quadtree, Vertices, BEDROCK, GEOLOGY, MACRORELIEF};
@@ -395,6 +395,9 @@ pub struct OrbitalGeographyResidency {
     pub drawn: usize,
     /// Finest subdivision level among the drawn tiles.
     pub finest_level: u8,
+    /// Diagnostic mode of the drawn tiles. It is production materials while
+    /// a newly selected mode still waits for its tile payloads.
+    pub drawn_mode: GeologyDebugMode,
 }
 
 enum Output {
@@ -418,6 +421,8 @@ pub(super) struct OrbitalTerrain {
     radius: f64,
     geology_debug: GeologyDebugMode,
     ridge_overlay: Option<RidgeOverlay>,
+    /// Light of the hillshade and clay inspection modes.
+    inspection_light: InspectionLight,
     /// Tiles for the renderer and the mode they can show.
     drawn: Vec<Patch>,
     drawn_mode: GeologyDebugMode,
@@ -431,6 +436,8 @@ fn payload_of(mode: GeologyDebugMode) -> usize {
         | GeologyDebugMode::Relief
         | GeologyDebugMode::Background
         | GeologyDebugMode::MountainRelief => MACRORELIEF,
+        // Inspection shades the composed normals that every payload carries.
+        GeologyDebugMode::Hillshade | GeologyDebugMode::Clay => GEOLOGY,
         _ => GEOLOGY,
     }
 }
@@ -448,6 +455,7 @@ impl Plugin for OrbitalGeographyPlugin {
             radius: self.planet.sea_level_radius_m(),
             geology_debug: GeologyDebugMode::Normal,
             ridge_overlay: None,
+            inspection_light: InspectionLight::default(),
             drawn: Vec::new(),
             drawn_mode: GeologyDebugMode::Normal,
         })
@@ -656,11 +664,20 @@ fn stream_tiles(
         leaves: terrain.tree.leaf_count(),
         drawn: drawn.len(),
         finest_level,
+        drawn_mode: mode,
     };
     terrain.drawn = drawn;
     terrain.drawn_mode = mode;
 }
 
+/// Degrees the inspection light turns per `[` or `]` press.
+const LIGHT_BEARING_STEP_DEG: f32 = 15.0;
+/// Degrees the inspection light rises or sinks per Shift+`]` or Shift+`[` press.
+const LIGHT_ELEVATION_STEP_DEG: f32 = 5.0;
+
+/// F4 cycles the diagnostic views. In the hillshade and clay views, `]` and
+/// `[` turn the light clockwise and counterclockwise; with Shift held they
+/// raise and lower it.
 fn cycle_geology_debug(keys: Res<ButtonInput<KeyCode>>, mut terrain: ResMut<OrbitalTerrain>) {
     if keys.just_pressed(KeyCode::F4) {
         terrain.geology_debug = terrain.geology_debug.next();
@@ -669,6 +686,24 @@ fn cycle_geology_debug(keys: Res<ButtonInput<KeyCode>>, mut terrain: ResMut<Orbi
             terrain.ridge_overlay = terrain.planet.ridge_tree().map(RidgeOverlay::from_tree);
         }
     }
+    if !matches!(terrain.geology_debug, GeologyDebugMode::Hillshade | GeologyDebugMode::Clay) {
+        return;
+    }
+    let step = f32::from(i8::from(keys.just_pressed(KeyCode::BracketRight)))
+        - f32::from(i8::from(keys.just_pressed(KeyCode::BracketLeft)));
+    if step == 0.0 {
+        return;
+    }
+    let light = terrain.inspection_light;
+    terrain.inspection_light = if keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]) {
+        light.raised(step * LIGHT_ELEVATION_STEP_DEG)
+    } else {
+        light.rotated(step * LIGHT_BEARING_STEP_DEG)
+    };
+    info!(
+        "Inspection light: bearing {:.0}°, elevation {:.0}°",
+        terrain.inspection_light.azimuth_deg, terrain.inspection_light.elevation_deg
+    );
 }
 
 pub(super) fn extract(
@@ -690,6 +725,7 @@ pub(super) fn extract(
     frame.eye = camera.0;
     frame.radius = terrain.radius as f32;
     frame.geology_debug = terrain.drawn_mode;
+    frame.inspection_light = terrain.inspection_light;
     frame.ridge_overlay = if terrain.drawn_mode == GeologyDebugMode::RidgeTree {
         terrain.ridge_overlay.clone()
     } else {

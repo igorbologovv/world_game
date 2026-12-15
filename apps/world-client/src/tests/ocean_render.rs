@@ -365,6 +365,218 @@ fn geography_free_flight() {
 
 #[test]
 #[ignore = "requires a Vulkan adapter and writes game screenshots"]
+fn geography_inspection_flight() {
+    use crate::ocean_planet;
+    use igor_renderer::terrain_gpu::GeologyDebugMode;
+    use std::time::Instant;
+    use world_terrain::OrbitalGeographyResidency;
+    use world_water::OceanPlanetCamera;
+
+    let output = std::env::var_os("OCEAN_CAPTURE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(WORKSPACE_ROOT).join("target/geography-inspection"));
+    fs::create_dir_all(&output).unwrap();
+    let seed = std::env::var("GEOGRAPHY_SEED").unwrap_or_else(|_| "42".into());
+    let center = std::env::var("GEOGRAPHY_CENTER").unwrap_or_else(|_| "26.36,-108.68".into());
+    let (latitude, longitude) = center.split_once(',').expect("use LAT,LON");
+    for mode in [GeologyDebugMode::Hillshade, GeologyDebugMode::Clay] {
+        let launch = ocean_planet::Launch::parse(
+            [
+                "geography", "--seed", &seed, "--view", "orbit", "--latitude-deg", latitude,
+                "--longitude-deg", longitude,
+            ]
+            .map(str::to_owned)
+            .into_iter(),
+        )
+        .unwrap();
+        let planet = launch.planet.clone();
+        let radius = planet.sea_level_radius_m();
+        let (mut app, target) = new_planet_app(launch);
+        let label = mode.label();
+        let path = |name: &str| output.join(format!("{label}-{name}.png"));
+        let altitude = |app: &mut App| {
+            let eye = app
+                .world_mut()
+                .query::<&OceanPlanetCamera>()
+                .single(app.world())
+                .unwrap()
+                .0;
+            let point = igor_renderer::planet_generation::PlanetPoint::from_cartesian(
+                igor_renderer::glam::DVec3::from_array(eye.to_array()),
+            )
+            .unwrap();
+            let surface = planet.sample_terrain(point, 2.6).surface;
+            let ground = if surface.marine {
+                surface.bed_elevation_m.max(0.0)
+            } else {
+                surface.bed_elevation_m
+            };
+            eye.length() - radius - ground
+        };
+        // Every frame after selection draws the inspection mode, with no
+        // fallback to production materials while tiles stream.
+        let frame = |app: &mut App| {
+            render_frame(app);
+            let residency = app.world().resource::<OrbitalGeographyResidency>();
+            assert!(residency.leaves <= 1_200, "{} leaves", residency.leaves);
+            assert!(residency.drawn > 0, "no terrain drawn");
+            assert_eq!(residency.drawn_mode, mode, "{label} was not drawn");
+        };
+        let settle = |app: &mut App, name: &str| {
+            let start = Instant::now();
+            let mut frames = 0;
+            while !app.world().resource::<OrbitalGeographyResidency>().ready || frames < 3 {
+                assert!(start.elapsed() < Duration::from_secs(120), "{name} never settled");
+                frame(app);
+                frames += 1;
+            }
+            let residency = app.world().resource::<OrbitalGeographyResidency>();
+            let (leaves, drawn, finest) =
+                (residency.leaves, residency.drawn, residency.finest_level);
+            println!(
+                "geography-inspection,{label},{name},settled,altitude={:.1},leaves={leaves},drawn={drawn},finest={finest}",
+                altitude(app)
+            );
+        };
+        let hold = |app: &mut App, keys: &[KeyCode], pressed: bool| {
+            let mut input = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            for &key in keys {
+                if pressed {
+                    input.press(key);
+                } else {
+                    input.release(key);
+                }
+            }
+        };
+        let fly = |app: &mut App, keys: &[KeyCode], frames: usize| {
+            hold(app, keys, true);
+            for _ in 0..frames {
+                frame(app);
+            }
+            hold(app, keys, false);
+        };
+
+        // Select the mode from normal rendering at orbit.
+        let start = Instant::now();
+        while !app.world().resource::<OrbitalGeographyResidency>().ready {
+            assert!(start.elapsed() < Duration::from_secs(120), "orbit never settled");
+            render_frame(&mut app);
+        }
+        let presses = GeologyDebugMode::CYCLE.iter().position(|&m| m == mode).unwrap();
+        for _ in 0..presses {
+            press_key(&mut app, KeyCode::F4, Key::F4);
+        }
+        settle(&mut app, "orbit");
+        capture(&mut app, &target, path("00-orbit"));
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(1.0 / 60.0)));
+
+        // Descend without waiting for the terrain, capturing in motion.
+        hold(&mut app, &[KeyCode::KeyQ], true);
+        let mut milestones = vec![
+            (400_000.0, "01-descent-400km"),
+            (40_000.0, "02-descent-40km"),
+            (4_000.0, "03-descent-4km"),
+            (400.0, "04-descent-400m"),
+        ];
+        let mut frames = 0;
+        let mut previous = f64::INFINITY;
+        loop {
+            frame(&mut app);
+            frames += 1;
+            let height = altitude(&mut app);
+            if let Some(&(limit, name)) = milestones.first() {
+                if height < limit {
+                    let residency = app.world().resource::<OrbitalGeographyResidency>();
+                    println!(
+                        "geography-inspection,{label},{name},moving,altitude={height:.1},leaves={},drawn={},finest={},pending={}",
+                        residency.leaves, residency.drawn, residency.finest_level, residency.pending
+                    );
+                    capture(&mut app, &target, path(name));
+                    milestones.remove(0);
+                }
+            }
+            if milestones.is_empty() && (previous - height).abs() < 1e-3 {
+                break;
+            }
+            previous = height;
+            assert!(frames < 3_000, "descent did not reach the ground");
+        }
+        hold(&mut app, &[KeyCode::KeyQ], false);
+
+        // Ground level: look to the horizon over the ridge and fly low.
+        fly(&mut app, &[KeyCode::ArrowUp], 75);
+        fly(&mut app, &[KeyCode::KeyE], 90);
+        settle(&mut app, "05-ground");
+        capture(&mut app, &target, path("05-ground"));
+        fly(&mut app, &[KeyCode::KeyW, KeyCode::ShiftLeft], 120);
+        capture(&mut app, &target, path("06-ground-moving"));
+
+        // Mountain level: a low oblique view over the ranges. Then turn the
+        // light a quarter turn and lower it, which must change the shading.
+        hold(&mut app, &[KeyCode::KeyE, KeyCode::ShiftLeft], true);
+        while altitude(&mut app) < 2_500.0 {
+            frame(&mut app);
+        }
+        hold(&mut app, &[KeyCode::KeyE, KeyCode::ShiftLeft], false);
+        fly(&mut app, &[KeyCode::ArrowDown], 8);
+        fly(&mut app, &[], 30);
+        settle(&mut app, "07-mountains");
+        capture(&mut app, &target, path("07-mountains"));
+        let original = fs::read(path("07-mountains")).unwrap();
+        for _ in 0..6 {
+            press_key(&mut app, KeyCode::BracketRight, Key::Character("]".into()));
+        }
+        frame(&mut app);
+        capture(&mut app, &target, path("08-mountains-light-45"));
+        let turned = fs::read(path("08-mountains-light-45")).unwrap();
+        assert!(turned != original, "turning the light did not change {label}");
+        hold(&mut app, &[KeyCode::ShiftLeft], true);
+        for _ in 0..3 {
+            press_key(&mut app, KeyCode::BracketLeft, Key::Character("[".into()));
+        }
+        hold(&mut app, &[KeyCode::ShiftLeft], false);
+        frame(&mut app);
+        capture(&mut app, &target, path("09-mountains-light-45-low"));
+        let lowered = fs::read(path("09-mountains-light-45-low")).unwrap();
+        assert!(lowered != turned, "lowering the light did not change {label}");
+        for _ in 0..6 {
+            press_key(&mut app, KeyCode::BracketLeft, Key::Character("[".into()));
+        }
+        hold(&mut app, &[KeyCode::ShiftLeft], true);
+        for _ in 0..3 {
+            press_key(&mut app, KeyCode::BracketRight, Key::Character("]".into()));
+        }
+        hold(&mut app, &[KeyCode::ShiftLeft], false);
+
+        // Aerial: climb to an oblique regional view.
+        hold(&mut app, &[KeyCode::KeyE, KeyCode::ShiftLeft], true);
+        while altitude(&mut app) < 40_000.0 {
+            frame(&mut app);
+        }
+        hold(&mut app, &[KeyCode::KeyE, KeyCode::ShiftLeft], false);
+        settle(&mut app, "10-aerial");
+        capture(&mut app, &target, path("10-aerial"));
+
+        // F4 leaves the inspection modes for the next view in the cycle.
+        let leave = GeologyDebugMode::CYCLE.len() - presses;
+        for _ in 0..leave {
+            press_key(&mut app, KeyCode::F4, Key::F4);
+        }
+        let start = Instant::now();
+        while !app.world().resource::<OrbitalGeographyResidency>().ready {
+            assert!(start.elapsed() < Duration::from_secs(120), "normal view never settled");
+            render_frame(&mut app);
+        }
+        assert_eq!(
+            app.world().resource::<OrbitalGeographyResidency>().drawn_mode,
+            GeologyDebugMode::Normal
+        );
+        capture(&mut app, &target, path("11-normal"));
+    }
+}
+
+#[test]
+#[ignore = "requires a Vulkan adapter and writes game screenshots"]
 fn ocean_planet_sweep() {
     use crate::ocean_planet::{self, Pose};
 
