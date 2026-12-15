@@ -264,22 +264,32 @@ fn geography_coast_flight() {
     });
 
     for (altitude, mut span, sign, pitch, boost) in [
+        (3.0_f64, 120.0, 1.0, -12.0_f64, true),
         (14.0, 360.0, 1.0, -18.0_f64, true),
         (85.0, 720.0, -1.0, -21.0, false),
         (700.0, 3_000.0, 1.0, -28.0, false),
         (1_500.0, 5_000.0, -1.0, -35.0, false),
     ] {
         let label = format!("{altitude:.0}");
+        if altitude == 3.0 && altitude_filter.as_deref() != Some("3") {
+            continue;
+        }
         if altitude_filter
             .as_ref()
             .is_some_and(|filter| filter != &label)
         {
             continue;
         }
-        while span > 80.0
-            && planet.sample_terrain(point(at(offset - span)), 2.6).surface.bed_elevation_m
-                > altitude - 3.0
-        {
+        // Survey the whole crossing for intervening ridges. Free-flight
+        // speed scales with clearance, so a long low-clearance route can
+        // exhaust the flight budget even when the eye clears the terrain.
+        let travel_per_clearance = if boost { 48.0 } else { 12.0 };
+        while span > 80.0 && (-32..=32).any(|i| {
+            let clearance = f64::max(span / travel_per_clearance, 3.0);
+            let distance = offset + f64::from(i) * span / 32.0;
+            planet.sample_terrain(point(at(distance)), 2.6).surface.bed_elevation_m
+                > altitude - clearance
+        }) {
             span *= 0.75;
         }
         let (sin, cos) = (-sign * span / radius).sin_cos();
@@ -388,9 +398,11 @@ fn geography_coast_flight() {
         }
         // An irregular coast may be crossed more than once; land to sea
         // is an odd number of crossings.
+        let (eye, _) = query.single_mut(app.world_mut()).unwrap();
+        let progress = sign * radius * eye.0.dot(across) / eye.0.length() / span;
         assert!(
             captures.next().is_none() && crossed == [true; 2] && crossings % 2 == 1,
-            "{label} m did not cross the coast"
+            "{label} m did not cross the coast (span {span:.0} m, progress {progress:.3}, crossings {crossings})"
         );
         if sequence && altitude == 14.0 {
             assert!(motion_frame > 16, "coastal motion sequence was too short");
@@ -430,13 +442,14 @@ fn geography_coast_flight() {
 
     // Ascent from the coast to orbital scales over the same crossing, with
     // streaming settled at each height. GEOGRAPHY_COAST_DEBUG=1 also
-    // captures the coastal inspection modes at each height.
+    // captures the coastal inspection modes at each height. Use "relief"
+    // to show the terrain and seabed in Hillshade and Clay.
     if altitude_filter
         .as_deref()
         .is_none_or(|filter| filter == "ascent")
     {
         use igor_renderer::terrain_gpu::GeologyDebugMode;
-        let debug = std::env::var_os("GEOGRAPHY_COAST_DEBUG").is_some();
+        let debug = std::env::var("GEOGRAPHY_COAST_DEBUG").ok();
         app.insert_resource(pause());
         let settle = |app: &mut App| {
             let mut settled = 0;
@@ -474,12 +487,16 @@ fn geography_coast_flight() {
             eye.0 = up * (radius + altitude);
             *pose = Transform::IDENTITY.looking_to(forward.as_vec3(), frame_up.as_vec3());
             let label = format!("ascent-{:.0}km", altitude / 1_000.0);
-            let modes: Vec<GeologyDebugMode> = if debug {
-                std::iter::once(GeologyDebugMode::Normal)
+            let modes: Vec<GeologyDebugMode> = match debug.as_deref() {
+                Some("relief") => vec![
+                    GeologyDebugMode::Normal,
+                    GeologyDebugMode::Hillshade,
+                    GeologyDebugMode::Clay,
+                ],
+                Some(_) => std::iter::once(GeologyDebugMode::Normal)
                     .chain(GeologyDebugMode::CYCLE.into_iter().filter(|m| m.is_coastal()))
-                    .collect()
-            } else {
-                vec![GeologyDebugMode::Normal]
+                    .collect(),
+                None => vec![GeologyDebugMode::Normal],
             };
             for wanted in modes {
                 while mode != wanted {
