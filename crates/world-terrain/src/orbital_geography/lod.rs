@@ -40,6 +40,8 @@ pub(super) struct Node {
     /// Whether any vertex is dry. Fully marine tiles are left to the ocean.
     pub land: bool,
     pub native: [Option<Vertices>; PAYLOADS],
+    /// River water ribbon inside the tile.
+    pub water: Option<Arc<super::water::WaterMesh>>,
 }
 
 struct Leaf {
@@ -462,6 +464,7 @@ mod tests {
             relief: 2.0 * amplitude,
             land: true,
             native: [Some(vertices.clone()), Some(vertices), None, None],
+            water: None,
         }
     }
 

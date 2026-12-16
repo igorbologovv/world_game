@@ -11,14 +11,20 @@ use bevy::{
     prelude::*,
     render::render_resource::TextureUsages,
 };
-use igor_renderer::planet_generation::{GeographyConfig, Planet, PlanetConfig, TerrainDeformation};
+use igor_renderer::planet_generation::{
+    climate::{Climate, ClimateConfig},
+    rivers::{RiverConfig, RiverNetwork, RiverTerrain},
+    GeographyConfig, Planet, PlanetConfig, PlanetPoint, TerrainDeformation,
+};
+use std::sync::Arc;
 use world_terrain::OrbitalGeographyPlugin;
 use world_water::{OceanPlanetCamera, OceanPlanetPlugin};
 
 pub(super) const USAGE: &str = "Usage: world-client --planet ocean [--seed N] [--depth-m M] [--view surface|flight|orbit]\n\
                                world-client --planet geography [--seed N] [--depth-m M] [--view orbit|continental|regional|aerial] \
                                [--latitude-deg DEG] [--longitude-deg DEG] [--land-scale S] \
-                               [--coast-roughness S] [--archipelagos N] [--terrain-deformation multiscale|ridges]";
+                               [--coast-roughness S] [--archipelagos N] [--terrain-deformation multiscale|ridges] \
+                               [--rivers on|off] [--view ground --eye-height-m H] [--heading-deg DEG] [--tilt-deg DEG]";
 
 #[derive(Clone, Copy, Resource)]
 pub(super) struct GeographyOrbit {
@@ -58,39 +64,59 @@ fn sun_transform(orbit: Option<&GeographyOrbit>) -> Transform {
 pub(super) struct Pose {
     pub altitude_m: f64,
     pub tilt_deg: f32,
+    /// Stand over the target and look along this bearing (degrees clockwise
+    /// from north) instead of standing back from it looking north.
+    pub heading_deg: Option<f64>,
 }
 
 impl Pose {
     pub(super) const SURFACE: Self = Self {
         altitude_m: 16.0,
         tilt_deg: -10.0,
+        heading_deg: None,
     };
     pub(super) const FLIGHT: Self = Self {
         altitude_m: 3_000.0,
         tilt_deg: -22.0,
+        heading_deg: None,
     };
     pub(super) const ORBIT: Self = Self {
         altitude_m: 6_500_000.0,
         tilt_deg: -90.0,
+        heading_deg: None,
     };
     const CONTINENTAL: Self = Self {
         altitude_m: 2_250_000.0,
         tilt_deg: -90.0,
+        heading_deg: None,
     };
     const REGIONAL: Self = Self {
         altitude_m: 1_150_000.0,
         tilt_deg: -90.0,
+        heading_deg: None,
     };
     /// Oblique regional inspection of mountain form, south of the target
     /// and looking north at it.
     const AERIAL: Self = Self {
         altitude_m: 40_000.0,
         tilt_deg: -18.0,
+        heading_deg: None,
     };
 
     fn camera(self, radius: f64, orbit: Option<&GeographyOrbit>) -> (OceanPlanetCamera, Transform) {
         if let Some(orbit) = orbit {
-            let (radial, _, north) = orbit.axes();
+            let (radial, east, north) = orbit.axes();
+            if let Some(heading) = self.heading_deg {
+                let (sin_h, cos_h) = heading.to_radians().sin_cos();
+                let bearing = north * cos_h + east * sin_h;
+                let (sin_t, cos_t) = f64::from(self.tilt_deg).to_radians().sin_cos();
+                let forward = bearing * cos_t + radial * sin_t;
+                let up = radial * cos_t - bearing * sin_t;
+                return (
+                    OceanPlanetCamera(radial * (radius + self.altitude_m)),
+                    Transform::IDENTITY.looking_to(forward.as_vec3(), up.as_vec3()),
+                );
+            }
             if self.tilt_deg <= -89.0 {
                 return (
                     OceanPlanetCamera(radial * (radius + self.altitude_m)),
@@ -149,6 +175,10 @@ impl Launch {
         } else {
             Pose::SURFACE
         };
+        let mut rivers = geography_enabled;
+        let mut ground_height: Option<f64> = None;
+        let mut heading: Option<f64> = None;
+        let mut tilt: Option<f32> = None;
         while let Some(flag) = args.next() {
             let value = args
                 .next()
@@ -164,6 +194,10 @@ impl Launch {
                         "continental" if geography_enabled => Pose::CONTINENTAL,
                         "regional" if geography_enabled => Pose::REGIONAL,
                         "aerial" if geography_enabled => Pose::AERIAL,
+                        "ground" if geography_enabled => {
+                            ground_height.get_or_insert(30.0);
+                            Pose::SURFACE
+                        }
                         _ => {
                             return Err(format!("Unsupported view {value} for the selected planet"))
                         }
@@ -185,6 +219,34 @@ impl Launch {
                 "--archipelagos" if geography_enabled => {
                     geography.archipelagos =
                         value.parse().map_err(|_| "Invalid archipelago count")?
+                }
+                "--rivers" if geography_enabled => {
+                    rivers = match value.as_str() {
+                        "on" => true,
+                        "off" => false,
+                        _ => return Err(format!("Expected --rivers on|off, not {value}")),
+                    };
+                }
+                "--eye-height-m" if geography_enabled => {
+                    let height: f64 = value.parse().map_err(|_| "Invalid eye height")?;
+                    if !(height.is_finite() && height > 0.0) {
+                        return Err("Eye height must be positive".into());
+                    }
+                    ground_height = Some(height);
+                }
+                "--heading-deg" if geography_enabled => {
+                    let degrees: f64 = value.parse().map_err(|_| "Invalid heading")?;
+                    if !degrees.is_finite() {
+                        return Err("Invalid heading".into());
+                    }
+                    heading = Some(degrees);
+                }
+                "--tilt-deg" if geography_enabled => {
+                    let degrees: f32 = value.parse().map_err(|_| "Invalid tilt")?;
+                    if !(-90.0..=90.0).contains(&degrees) {
+                        return Err("Tilt must be in [-90, 90] degrees".into());
+                    }
+                    tilt = Some(degrees);
                 }
                 "--terrain-deformation" if geography_enabled => {
                     deformation = match value.as_str() {
@@ -209,6 +271,25 @@ impl Launch {
                 .with_terrain_deformation(deformation)
                 .with_geography(geography)
                 .map_err(|error| error.to_string())?;
+            if rivers {
+                planet = with_rivers(planet)?;
+            }
+            if let Some(degrees) = tilt {
+                pose.tilt_deg = degrees;
+            }
+            if let Some(height) = ground_height {
+                // Stand the eye over the target, above the composed ground.
+                let (radial, _, _) = orbit.axes();
+                let point = PlanetPoint::from_cartesian(igor_renderer::glam::DVec3::from_array(radial.to_array()))
+                    .ok_or("Invalid target")?;
+                let surface = planet.sample_terrain(point, 2.6).surface;
+                let ground = if surface.marine { surface.bed_elevation_m.max(0.0) } else { surface.bed_elevation_m };
+                pose.altitude_m = ground + height;
+                pose.tilt_deg = tilt.unwrap_or(-6.0);
+                pose.heading_deg = Some(heading.unwrap_or(0.0));
+            } else if heading.is_some() {
+                pose.heading_deg = heading;
+            }
         }
         Ok(Self {
             planet,
@@ -216,6 +297,28 @@ impl Launch {
             orbit: geography_enabled.then_some(orbit),
         })
     }
+}
+
+/// Build the climate, the climate-driven river network and its terrain
+/// deformation, and carve it into the planet. Deterministic for the seed.
+fn with_rivers(planet: Planet) -> Result<Planet, String> {
+    let clock = std::time::Instant::now();
+    eprintln!("Building the climate, the river network and the river terrain (about a minute)…");
+    let climate = Climate::build(&planet, ClimateConfig::default()).map_err(|error| error.to_string())?;
+    let climate_s = clock.elapsed().as_secs_f64();
+    let network = RiverNetwork::build_with_climate(&planet, RiverConfig::default(), &climate)
+        .map_err(|error| error.to_string())?;
+    drop(climate);
+    let network_s = clock.elapsed().as_secs_f64() - climate_s;
+    let terrain = RiverTerrain::build(&planet, Arc::new(network))?;
+    eprintln!(
+        "Rivers ready in {:.1} s (climate {climate_s:.1} s, network {network_s:.1} s, terrain {:.1} s): {} stations, {:.0} MiB retained",
+        clock.elapsed().as_secs_f64(),
+        clock.elapsed().as_secs_f64() - climate_s - network_s,
+        terrain.stats().stations,
+        (terrain.retained_bytes() + terrain.network().retained_bytes()) as f64 / 1_048_576.0
+    );
+    Ok(planet.with_rivers(Arc::new(terrain)))
 }
 
 pub(super) fn run(launch: Launch) {
@@ -385,7 +488,7 @@ mod tests {
     fn geography_launch_keeps_orbit_and_surface_controls_separate() {
         let parse = |args: &str| Launch::parse(args.split_whitespace().map(str::to_owned));
         let launch =
-            parse("geography --seed 19 --latitude-deg 90 --longitude-deg -180 --archipelagos 8")
+            parse("geography --seed 19 --latitude-deg 90 --longitude-deg -180 --archipelagos 8 --rivers off")
                 .unwrap();
         assert_eq!(
             launch.planet.generation_version(),
@@ -396,17 +499,17 @@ mod tests {
         assert_eq!(orbit.latitude_deg, 90.0);
         assert_eq!(launch.pose.altitude_m, Pose::ORBIT.altitude_m);
         assert_eq!(
-            parse("geography --view continental")
+            parse("geography --view continental --rivers off")
                 .unwrap()
                 .pose
                 .altitude_m,
             2_250_000.0
         );
         assert_eq!(
-            parse("geography --view regional").unwrap().pose.altitude_m,
+            parse("geography --view regional --rivers off").unwrap().pose.altitude_m,
             1_150_000.0
         );
-        let aerial = parse("geography --view aerial --latitude-deg 26.36").unwrap();
+        let aerial = parse("geography --view aerial --latitude-deg 26.36 --rivers off").unwrap();
         assert_eq!(aerial.pose.altitude_m, 40_000.0);
         let radius = aerial.planet.sea_level_radius_m();
         let (eye, transform) = aerial.pose.camera(radius, aerial.orbit.as_ref());
@@ -427,7 +530,7 @@ mod tests {
         assert!(parse("ocean --terrain-deformation ridges").is_err());
         assert!(parse("geography --terrain-deformation unknown").is_err());
         assert_eq!(
-            parse("geography --terrain-deformation ridges")
+            parse("geography --terrain-deformation ridges --rivers off")
                 .unwrap()
                 .planet
                 .generation_version(),

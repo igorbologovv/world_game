@@ -7,6 +7,7 @@
 //! the whole planet, so the camera can travel anywhere without holes.
 
 mod lod;
+mod water;
 
 use std::collections::{HashMap, HashSet};
 
@@ -290,6 +291,7 @@ fn sample_tile(planet: &Planet, tile: Tile, bedrock: bool) -> Node {
     let mut macrorelief = Vec::with_capacity(count);
     let mut land = false;
     let mut offsets = Vec::with_capacity(count);
+    let mut grid_heights = Vec::with_capacity(count);
     let mut heights = [f64::INFINITY, f64::NEG_INFINITY];
     for y in 0..=GRID {
         for x in 0..=GRID {
@@ -299,6 +301,7 @@ fn sample_tile(planet: &Planet, tile: Tile, bedrock: bool) -> Node {
             let height = sample.surface.bed_elevation_m;
             land |= !sample.surface.marine;
             heights = [heights[0].min(height), heights[1].max(height)];
+            grid_heights.push(height);
             let offset = direction * (radius + height) - anchor;
             offsets.push(offset);
             let position = offset.as_vec3();
@@ -331,6 +334,7 @@ fn sample_tile(planet: &Planet, tile: Tile, bedrock: bool) -> Node {
         relief: heights[1] - heights[0],
         land,
         native: [Some(geology), Some(macrorelief.into()), bedrock, None],
+        water: water::build(planet, tile, footprint_m, anchor, &grid_heights),
     }
 }
 
@@ -418,6 +422,8 @@ pub struct OrbitalGeographyResidency {
     /// Diagnostic mode of the drawn tiles. It is production materials while
     /// a newly selected mode still waits for its tile payloads.
     pub drawn_mode: GeologyDebugMode,
+    /// Drawn tiles that carry river water.
+    pub water_tiles: usize,
 }
 
 enum Output {
@@ -446,6 +452,8 @@ pub(super) struct OrbitalTerrain {
     inspection_light: InspectionLight,
     /// Tiles for the renderer and the mode they can show.
     drawn: Vec<Patch>,
+    /// River water of the drawn tiles: tile, anchor and ribbon.
+    water: Vec<(Tile, DVec3, std::sync::Arc<water::WaterMesh>)>,
     drawn_mode: GeologyDebugMode,
 }
 
@@ -479,12 +487,14 @@ impl Plugin for OrbitalGeographyPlugin {
             ridge_overlay: None,
             inspection_light: InspectionLight::default(),
             drawn: Vec::new(),
+            water: Vec::new(),
             drawn_mode: GeologyDebugMode::Normal,
         })
         .init_resource::<OrbitalGeographyResidency>()
         .add_systems(Startup, load_material)
         .add_systems(Update, cycle_geology_debug)
-        .add_systems(PostUpdate, stream_tiles.after(TransformSystems::Propagate));
+        .add_systems(PostUpdate, stream_tiles.after(TransformSystems::Propagate))
+        .add_systems(PostUpdate, water::sync.before(TransformSystems::Propagate));
     }
 }
 
@@ -698,7 +708,13 @@ fn stream_tiles(
         drawn: drawn.len(),
         finest_level,
         drawn_mode: mode,
+        water_tiles: 0,
     };
+    terrain.water = visible
+        .iter()
+        .filter_map(|(tile, node, _)| node.water.clone().map(|water| (*tile, node.anchor, water)))
+        .collect();
+    residency.water_tiles = terrain.water.len();
     terrain.drawn = drawn;
     terrain.drawn_mode = mode;
 }
@@ -804,6 +820,7 @@ mod tests {
             relief: 0.0,
             land: true,
             native: [Some(vertices.clone()), Some(vertices), None, None],
+            water: None,
         }
     }
 

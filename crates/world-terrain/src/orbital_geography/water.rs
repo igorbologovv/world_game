@@ -1,0 +1,292 @@
+//! Preliminary river water for the streamed geography tiles.
+//!
+//! Each tile job builds a ribbon mesh along the wet river reaches of the
+//! planet's river terrain ([`igor_renderer::planet_generation::rivers`])
+//! inside the tile, at the reconciled water-surface elevation and the mean
+//! wetted width. Each tile clips the reach segments exactly at its border,
+//! so neighbouring tiles of any level meet without overlaps or gaps, and
+//! mitred cross-sections close the bends. A main
+//! thread system keeps one opaque mesh entity per drawn tile with water at
+//! its camera-relative position; the terrain pass depth-tests against it.
+//!
+//! Coarse tiles filter channels narrower than their sample spacing out of
+//! the terrain, so the ribbon is widened to stay visible (about two pixels)
+//! and lifted above the tile's own surface where the filtered banks would
+//! bury it. Final river optics, flow and foam are later work.
+
+use std::{collections::HashMap, sync::Arc};
+
+use bevy::{
+    asset::RenderAssetUsages,
+    light::NotShadowCaster,
+    math::{DVec2, DVec3},
+    mesh::{Indices, PrimitiveTopology},
+    prelude::*,
+};
+use igor_renderer::planet_generation::Planet;
+use world_core::runtime::PlanetFixedCamera;
+
+use super::{planet_point, OrbitalTerrain};
+use crate::terrain_surface::{Tile, GRID};
+
+/// Least bankfull width drawn, as a fraction of the tile's sample spacing.
+const MIN_BANKFULL_FRACTION: f64 = 0.02;
+/// Least drawn half-width, as a fraction of the sample spacing (one to two
+/// pixels between the split and merge thresholds).
+const MIN_HALF_WIDTH_FRACTION: f64 = 0.2;
+/// Most pieces per reach segment.
+const MAX_PIECES: usize = 4_096;
+
+/// River water ribbon of one tile, in tile-local coordinates.
+pub(super) struct WaterMesh {
+    positions: Vec<[f32; 3]>,
+    normals: Vec<[f32; 3]>,
+    colors: Vec<[f32; 4]>,
+    indices: Vec<u32>,
+}
+
+impl WaterMesh {
+    fn mesh(&self) -> Mesh {
+        Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, self.positions.clone())
+            .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, self.normals.clone())
+            .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, self.colors.clone())
+            .with_inserted_indices(Indices::U32(self.indices.clone()))
+    }
+}
+
+fn glam(v: DVec3) -> igor_renderer::glam::DVec3 {
+    igor_renderer::glam::DVec3::from_array(v.to_array())
+}
+fn bevy_vec(v: igor_renderer::glam::DVec3) -> DVec3 {
+    DVec3::from_array(v.to_array())
+}
+
+/// Water colour (linear) by mean discharge: shallow streams lighter and
+/// greener, large rivers darker.
+fn color(discharge_m3_s: f64) -> [f32; 4] {
+    let t = ((discharge_m3_s.max(0.0) + 1.0).log10() / 4.3).clamp(0.0, 1.0) as f32;
+    let shallow = [0.16, 0.30, 0.30];
+    let deep = [0.025, 0.075, 0.11];
+    [
+        shallow[0] + (deep[0] - shallow[0]) * t,
+        shallow[1] + (deep[1] - shallow[1]) * t,
+        shallow[2] + (deep[2] - shallow[2]) * t,
+        1.0,
+    ]
+}
+
+/// Build the water ribbon of a tile, or `None` without wet reaches.
+/// `heights` are the tile's sampled grid elevations, row-major.
+pub(super) fn build(planet: &Planet, tile: Tile, footprint_m: f64, anchor: DVec3, heights: &[f64]) -> Option<Arc<WaterMesh>> {
+    let rivers = planet.rivers()?;
+    let radius = planet.sea_level_radius_m();
+    let center = tile.direction(DVec2::splat(0.5));
+    let cap_m = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)]
+        .map(|(x, y)| center.angle_between(tile.direction(DVec2::new(x, y))) * radius)
+        .into_iter()
+        .fold(0.0, f64::max)
+        + 2.0 * footprint_m;
+    let reaches = rivers.water_reaches(glam(center), cap_m, MIN_BANKFULL_FRACTION * footprint_m);
+    if reaches.is_empty() {
+        return None;
+    }
+    let lift = 0.3 + 0.03 * footprint_m;
+    let bilinear = |local: DVec2| {
+        let g = (local.clamp(DVec2::ZERO, DVec2::ONE) * GRID as f64).min(DVec2::splat(GRID as f64 - 1e-9));
+        let (x, y) = (g.x as usize, g.y as usize);
+        let (fx, fy) = (g.x - x as f64, g.y - y as f64);
+        let h = |x: usize, y: usize| heights[y * (GRID + 1) + x];
+        (h(x, y) * (1.0 - fx) + h(x + 1, y) * fx) * (1.0 - fy) + (h(x, y + 1) * (1.0 - fx) + h(x + 1, y + 1) * fx) * fy
+    };
+    let mut mesh = WaterMesh { positions: Vec::new(), normals: Vec::new(), colors: Vec::new(), indices: Vec::new() };
+    // One cross-section: left, centre and right vertices at one level, above
+    // the terrain at the centre and the tile's own surface there.
+    let section = |mesh: &mut WaterMesh, p: DVec3, across: DVec3, water: f64, half: f64, rgba: [f32; 4]| {
+        let terrain = planet.sample_terrain(planet_point(p), footprint_m).surface.bed_elevation_m;
+        let level = water.max(terrain.max(bilinear(tile.local_of(p))) + lift);
+        for side in [-1.0, 0.0, 1.0] {
+            let q = (p + across * (side * half / radius)).normalize();
+            mesh.positions.push((q * (radius + level) - anchor).as_vec3().to_array());
+            mesh.normals.push(q.as_vec3().to_array());
+            mesh.colors.push(rgba);
+        }
+    };
+    for reach in &reaches {
+        // Thin the vertices to about half the sample spacing on coarse
+        // tiles, on a grid of channel distance shared by every tile, so
+        // neighbouring tiles of one level keep the same vertices.
+        let step = (0.5 * footprint_m) as f32;
+        let bucket = |v: &igor_renderer::planet_generation::rivers::WaterVertex| (v.distance_m / step).floor();
+        let vertices = &reach.vertices;
+        let kept: Vec<_> = vertices
+            .iter()
+            .enumerate()
+            .filter(|&(i, v)| i == 0 || i + 1 == vertices.len() || bucket(v) != bucket(&vertices[i - 1]))
+            .map(|(_, v)| *v)
+            .collect();
+        if kept.len() < 2 {
+            continue;
+        }
+        // Mitred cross directions at the vertices, so consecutive segments
+        // share their end sections and bends close without wedges.
+        let points: Vec<DVec3> = kept.iter().map(|v| bevy_vec(v.point)).collect();
+        let tangent = |i: usize| (points[i + 1] - points[i]).normalize_or_zero();
+        let across: Vec<DVec3> = (0..points.len())
+            .map(|i| {
+                let t = match i {
+                    0 => tangent(0),
+                    i if i + 1 == points.len() => tangent(i - 1),
+                    i => (tangent(i - 1) + tangent(i)).normalize_or_zero(),
+                };
+                let normal = t.cross(points[i]).normalize_or_zero();
+                // Keep the ribbon's width through sharp bends, within limits.
+                let cos = if i == 0 || i + 1 == points.len() { 1.0 } else { tangent(i - 1).dot(t).abs().max(0.5) };
+                normal / cos
+            })
+            .collect();
+        let inside = |p: DVec3| {
+            let local = tile.local_of(p);
+            (0.0..1.0).contains(&local.x) && (0.0..1.0).contains(&local.y)
+        };
+        for k in 0..points.len() - 1 {
+            let (a, b) = (points[k], points[k + 1]);
+            let (ua, ub) = (across[k], across[k + 1]);
+            if ua == DVec3::ZERO || ub == DVec3::ZERO {
+                continue;
+            }
+            let length = a.angle_between(b) * radius;
+            let pieces = ((length / footprint_m.max(1.0)).ceil() as usize).clamp(1, MAX_PIECES);
+            let (va, vb) = (&kept[k], &kept[k + 1]);
+            let at = |t: f64| {
+                let lerp = |x: f32, y: f32| f64::from(x) + (f64::from(y) - f64::from(x)) * t;
+                let half_wet = lerp(va.half_wet_m, vb.half_wet_m);
+                let half_bankfull = lerp(va.half_bankfull_m, vb.half_bankfull_m);
+                (
+                    a.lerp(b, t).normalize(),
+                    ua.lerp(ub, t),
+                    lerp(va.water_surface_m, vb.water_surface_m),
+                    // A channel the tile resolves shows its own wetted width:
+                    // the banks rise above the water just beyond it and form
+                    // the shore. A narrower channel is drawn between the
+                    // wetted and bankfull widths and at least a fraction of
+                    // the sample spacing, so it stays visible.
+                    if half_bankfull >= footprint_m {
+                        1.1 * half_wet
+                    } else {
+                        (0.5 * (half_wet + half_bankfull)).max(MIN_HALF_WIDTH_FRACTION * footprint_m)
+                    },
+                    color(lerp(va.discharge_m3_s, vb.discharge_m3_s)),
+                )
+            };
+            // Where the segment crosses the tile's border between `t_in`
+            // (inside) and `t_out` (outside).
+            let crossing = |mut t_in: f64, mut t_out: f64| {
+                for _ in 0..24 {
+                    let t = 0.5 * (t_in + t_out);
+                    if inside(a.lerp(b, t).normalize()) {
+                        t_in = t;
+                    } else {
+                        t_out = t;
+                    }
+                }
+                t_in
+            };
+            for i in 0..pieces {
+                let (mut t0, mut t1) = (i as f64 / pieces as f64, (i + 1) as f64 / pieces as f64);
+                // Each tile draws exactly its own part of the segment, so
+                // neighbouring tiles of any level meet at the border.
+                match (inside(a.lerp(b, t0).normalize()), inside(a.lerp(b, t1).normalize())) {
+                    (true, true) => {}
+                    (true, false) => t1 = crossing(t0, t1),
+                    (false, true) => t0 = crossing(t1, t0),
+                    (false, false) => continue,
+                }
+                if t1 <= t0 {
+                    continue;
+                }
+                let base = mesh.positions.len() as u32;
+                for t in [t0, t1] {
+                    let (p, side, water, half, rgba) = at(t);
+                    section(&mut mesh, p, side, water, half, rgba);
+                }
+                let [l0, c0, r0, l1, c1, r1] = [0, 1, 2, 3, 4, 5].map(|k| base + k);
+                mesh.indices.extend_from_slice(&[l0, c0, l1, c0, c1, l1, c0, r0, c1, r0, r1, c1]);
+            }
+        }
+    }
+    (!mesh.indices.is_empty()).then(|| Arc::new(mesh))
+}
+
+/// Marks river water mesh entities.
+#[derive(Component)]
+pub(super) struct RiverWater;
+
+/// Water entities by tile, with the mesh they were made from.
+#[derive(Default)]
+pub(super) struct WaterEntities {
+    material: Option<Handle<StandardMaterial>>,
+    /// Entity and the address of its mesh data (identity only).
+    live: HashMap<Tile, (Entity, usize)>,
+}
+
+/// Keep one water mesh entity per drawn tile with water, placed relative
+/// to the camera like the rest of the render space.
+pub(super) fn sync(
+    mut commands: Commands,
+    terrain: Res<OrbitalTerrain>,
+    cameras: Query<&PlanetFixedCamera>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut state: Local<WaterEntities>,
+    mut transforms: Query<&mut Transform, With<RiverWater>>,
+) {
+    let Ok(eye) = cameras.single().map(|camera| camera.0) else {
+        return;
+    };
+    let material = state
+        .material
+        .get_or_insert_with(|| {
+            materials.add(StandardMaterial {
+                base_color: Color::WHITE,
+                perceptual_roughness: 0.12,
+                reflectance: 0.35,
+                double_sided: true,
+                cull_mode: None,
+                ..default()
+            })
+        })
+        .clone();
+    let mut keep: HashMap<Tile, (Entity, usize)> = HashMap::with_capacity(terrain.water.len());
+    for (tile, anchor, water) in &terrain.water {
+        let translation = (*anchor - eye).as_vec3();
+        let ptr = Arc::as_ptr(water) as usize;
+        match state.live.remove(tile) {
+            Some((entity, old)) if old == ptr => {
+                if let Ok(mut transform) = transforms.get_mut(entity) {
+                    transform.translation = translation;
+                }
+                keep.insert(*tile, (entity, ptr));
+            }
+            previous => {
+                if let Some((entity, _)) = previous {
+                    commands.entity(entity).despawn();
+                }
+                let entity = commands
+                    .spawn((
+                        Mesh3d(meshes.add(water.mesh())),
+                        MeshMaterial3d(material.clone()),
+                        Transform::from_translation(translation),
+                        NotShadowCaster,
+                        RiverWater,
+                    ))
+                    .id();
+                keep.insert(*tile, (entity, ptr));
+            }
+        }
+    }
+    for (_, (entity, _)) in state.live.drain() {
+        commands.entity(entity).despawn();
+    }
+    state.live = keep;
+}

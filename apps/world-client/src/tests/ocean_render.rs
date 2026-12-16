@@ -197,6 +197,7 @@ fn geography_coast_flight() {
     launch.pose = Pose {
         altitude_m: 180.0,
         tilt_deg: -90.0,
+        heading_deg: None,
     };
     let (sin_lat, cos_lat) = latitude.parse::<f64>().unwrap().to_radians().sin_cos();
     let (sin_lon, cos_lon) = longitude.parse::<f64>().unwrap().to_radians().sin_cos();
@@ -739,6 +740,131 @@ fn geography_free_flight() {
     capture(&mut app, &target, output.join("12-low-oblique.png"));
 }
 
+/// River terrain and preliminary river water in the game: for every view
+/// in `RIVER_VIEWS` (`name:lat:lon:heading[:eye]` separated by `;`, as
+/// written by the renderer's `river_terrain` example) capture a regional
+/// oblique, a valley oblique and a ground view looking along the river,
+/// after one orbit and one continental view over the first site. Prints
+/// settle times, frame times and GPU pass timings.
+#[test]
+#[ignore = "requires a Vulkan adapter, builds the river network and writes game screenshots"]
+fn geography_rivers() {
+    use crate::ocean_planet::{self, GeographyOrbit, Pose};
+    use std::time::Instant;
+    use world_terrain::OrbitalGeographyResidency;
+
+    let output = std::env::var_os("OCEAN_CAPTURE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(WORKSPACE_ROOT).join("target/geography-rivers"));
+    fs::create_dir_all(&output).unwrap();
+    let seed = std::env::var("GEOGRAPHY_SEED").unwrap_or_else(|_| "42".into());
+    let views: Vec<(String, f64, f64, f64, f64)> = std::env::var("RIVER_VIEWS")
+        .expect("RIVER_VIEWS=name:lat:lon:heading[:eye];…")
+        .split(';')
+        .filter(|view| !view.trim().is_empty())
+        .map(|view| {
+            let parts: Vec<&str> = view.trim().split(':').collect();
+            let number = |i: usize, default: f64| parts.get(i).map_or(default, |v| v.parse().expect("number"));
+            (parts[0].to_owned(), number(1, 0.0), number(2, 0.0), number(3, 0.0), number(4, 30.0))
+        })
+        .collect();
+    assert!(!views.is_empty());
+    let clock = Instant::now();
+    let launch = ocean_planet::Launch::parse(
+        [
+            "geography".into(),
+            "--seed".into(),
+            seed.clone(),
+            "--view".into(),
+            "orbit".into(),
+            "--latitude-deg".into(),
+            views[0].1.to_string(),
+            "--longitude-deg".into(),
+            views[0].2.to_string(),
+        ]
+        .into_iter(),
+    )
+    .unwrap();
+    println!("geography-rivers,launch,seconds={:.1}", clock.elapsed().as_secs_f64());
+    assert!(launch.planet.rivers().is_some(), "rivers are on by default");
+    let planet = launch.planet.clone();
+    let (mut app, target) = new_planet_app(launch);
+    let paths = [
+        "render/igor_terrain_visibility/elapsed_gpu",
+        "render/igor_terrain_material/elapsed_gpu",
+        "render/igor_ocean_prepare/elapsed_gpu",
+        "render/igor_ocean_draw/elapsed_gpu",
+    ];
+    let gpu = |app: &App| {
+        let diagnostics = app.world().resource::<DiagnosticsStore>();
+        paths.map(|path| {
+            diagnostics
+                .iter()
+                .find(|diagnostic| diagnostic.path().as_str() == path)
+                .and_then(|diagnostic| diagnostic.average())
+                .unwrap_or(f64::NAN)
+        })
+    };
+    let mut shoot = |app: &mut App, name: &str| {
+        let start = Instant::now();
+        let mut frames = 0;
+        loop {
+            render_frame(app);
+            frames += 1;
+            let residency = app.world().resource::<OrbitalGeographyResidency>();
+            if residency.ready && frames >= 4 {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(240), "{name} never settled");
+        }
+        let settle = start.elapsed().as_secs_f64();
+        let start = Instant::now();
+        for _ in 0..30 {
+            render_frame(app);
+        }
+        let frame_ms = start.elapsed().as_secs_f64() * 1e3 / 30.0;
+        let residency = app.world().resource::<OrbitalGeographyResidency>();
+        let [visibility, material, ocean_prepare, ocean_draw] = gpu(app);
+        println!(
+            "geography-rivers,{name},settle_s={settle:.2},frame_ms={frame_ms:.2},leaves={},drawn={},water_tiles={},finest={},gpu_terrain_ms={:.2},gpu_ocean_ms={:.2}",
+            residency.leaves,
+            residency.drawn,
+            residency.water_tiles,
+            residency.finest_level,
+            visibility + material,
+            ocean_prepare + ocean_draw,
+        );
+        capture(app, &target, output.join(format!("{name}.png")));
+    };
+    let ground_height = |lat: f64, lon: f64| {
+        let (sin_lat, cos_lat) = lat.to_radians().sin_cos();
+        let (sin_lon, cos_lon) = lon.to_radians().sin_cos();
+        let point = igor_renderer::planet_generation::PlanetPoint::from_cartesian(igor_renderer::glam::DVec3::new(
+            cos_lat * cos_lon,
+            sin_lat,
+            cos_lat * sin_lon,
+        ))
+        .unwrap();
+        let surface = planet.sample_terrain(point, 2.6).surface;
+        if surface.marine { surface.bed_elevation_m.max(0.0) } else { surface.bed_elevation_m }
+    };
+    let (_, lat0, lon0, _, _) = views[0].clone();
+    app.insert_resource(GeographyOrbit { latitude_deg: lat0, longitude_deg: lon0 });
+    app.insert_resource(Pose::ORBIT);
+    shoot(&mut app, &format!("{seed}-00-orbit"));
+    app.insert_resource(Pose { altitude_m: 1_150_000.0, tilt_deg: -90.0, heading_deg: None });
+    shoot(&mut app, &format!("{seed}-01-continental"));
+    for (name, lat, lon, heading, eye) in &views {
+        app.insert_resource(GeographyOrbit { latitude_deg: *lat, longitude_deg: *lon });
+        app.insert_resource(Pose { altitude_m: 90_000.0, tilt_deg: -55.0, heading_deg: None });
+        shoot(&mut app, &format!("{seed}-{name}-1-regional"));
+        app.insert_resource(Pose { altitude_m: ground_height(*lat, *lon).max(0.0) + 7_000.0, tilt_deg: -28.0, heading_deg: None });
+        shoot(&mut app, &format!("{seed}-{name}-2-valley"));
+        app.insert_resource(Pose { altitude_m: ground_height(*lat, *lon) + eye, tilt_deg: -6.0, heading_deg: Some(*heading) });
+        shoot(&mut app, &format!("{seed}-{name}-3-ground"));
+    }
+}
+
 #[test]
 #[ignore = "requires a Vulkan adapter and writes game screenshots"]
 fn geography_inspection_flight() {
@@ -982,6 +1108,7 @@ fn ocean_planet_sweep() {
             Pose {
                 altitude_m: 1199.0,
                 tilt_deg: -22.0,
+                heading_deg: None,
             },
         ),
         (
@@ -989,6 +1116,7 @@ fn ocean_planet_sweep() {
             Pose {
                 altitude_m: 1201.0,
                 tilt_deg: -22.0,
+                heading_deg: None,
             },
         ),
         ("orbit", Pose::ORBIT),
