@@ -1,6 +1,6 @@
 //! Analytical ephemeris expressed in the planet-fixed gameplay frame.
 
-use std::f64::consts::{PI, TAU};
+use std::f64::consts::PI;
 
 use bevy::{
     asset::RenderAssetUsages,
@@ -16,16 +16,20 @@ use bevy::{
     },
     shader::ShaderRef,
 };
+use igor_renderer::planet_generation::climate::astronomy;
 use world_core::{
     planet::RADIUS,
     runtime::{CameraMotion, WorldMovement, GridCell, PlanetRoot, ReferenceFrame, WorldCamera, WorldReady},
 };
 
-const DAY: f64 = 86_400.0;
-const YEAR: f64 = 365.25 * DAY;
-const STAR_DISTANCE: f64 = 149.6e9;
+// The spin, orbit and axial tilt are shared with the planetary climate, so
+// the rendered sun and the sun that drives the seasons are the same.
 // Planet-fixed +Y at the epoch is the spin axis; all orbit angles are radians.
-const AXIAL_TILT: f64 = 23.5 * PI / 180.0;
+const DAY: f64 = astronomy::DAY_S;
+#[cfg(test)]
+const YEAR: f64 = astronomy::YEAR_S;
+#[cfg(test)]
+const AXIAL_TILT: f64 = astronomy::AXIAL_TILT_RAD;
 const RATES: [f64; 4] = [1.0, 60.0, 600.0, 3_600.0];
 const MOONS: [MoonOrbit; 2] = [
     MoonOrbit {
@@ -107,39 +111,35 @@ impl MoonOrbit {
     }
 }
 
+// The renderer's glam is an older release than Bevy's; values cross the
+// boundary as plain arrays.
+fn vector(v: [f64; 3]) -> DVec3 {
+    DVec3::from_array(v)
+}
+
 fn angle(seconds: f64, period: f64) -> f64 {
-    TAU * (seconds.rem_euclid(period) / period)
+    astronomy::angle(seconds, period)
 }
 
 fn inertial_to_surface(seconds: f64) -> DQuat {
     // Rotate the sky into the surface frame instead of spinning the terrain
     // grid, which also contains the explorer, ocean and floating origin.
-    DQuat::from_rotation_y(-angle(seconds, DAY))
-}
-
-// Preserve the previous sun's horizontal heading at the epoch. Start at
-// northern summer solstice, so its declination is exactly the axial tilt.
-fn solstice_heading() -> DVec3 {
-    DVec3::new(-0.78, 0.0, -0.18).normalize()
+    DQuat::from_array(astronomy::inertial_to_surface(seconds).to_array())
 }
 
 fn ecliptic_normal() -> DVec3 {
-    let (sin, cos) = AXIAL_TILT.sin_cos();
-    (DVec3::Y * cos - solstice_heading() * sin).normalize()
+    vector(astronomy::ecliptic_normal().to_array())
 }
 
 // Zero longitude in the orbital plane, chosen near the old moon epoch.
 fn ecliptic_reference() -> DVec3 {
-    let normal = ecliptic_normal();
-    (DVec3::X - normal * normal.dot(DVec3::X)).normalize()
+    vector(astronomy::ecliptic_reference().to_array())
 }
 
+// The epoch is the northern summer solstice, so the sun's declination there
+// is exactly the axial tilt.
 fn star_direction(seconds: f64) -> DVec3 {
-    let (sin, cos) = AXIAL_TILT.sin_cos();
-    let initial = solstice_heading() * cos + DVec3::Y * sin;
-    let star_to_planet = DQuat::from_axis_angle(ecliptic_normal(), angle(seconds, YEAR))
-        * (-initial * STAR_DISTANCE);
-    -star_to_planet.normalize()
+    vector(astronomy::star_direction(seconds).to_array())
 }
 
 fn light_rotation(direction: DVec3) -> Quat {
@@ -405,6 +405,7 @@ fn starfield() -> Image {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const EPHEMERIS_FINGERPRINT: u64 = 0x4e52_9365_7929_e6fd;
 
     #[test]
     fn independent_circular_orbits_and_rotation_close_at_their_periods() {
@@ -431,6 +432,27 @@ mod tests {
         assert!(star_direction(t).dot(star_direction(t + YEAR * 0.5)) < -0.999);
         let direction = inertial_to_surface(t) * DVec3::X;
         assert!(direction.dot(inertial_to_surface(t + DAY * 0.5) * DVec3::X) < -0.999);
+    }
+
+    /// Bit-exact fingerprint of the sun and moon ephemeris, pinned before
+    /// the orbital mathematics moved to `planet_generation::climate`.
+    #[test]
+    fn ephemeris_is_bit_identical_to_the_pre_climate_snapshot() {
+        let mut h = 0u64;
+        let mut mix = |x: f64| h = (h ^ x.to_bits()).wrapping_mul(0x100_0000_01b3).rotate_left(17);
+        for i in 0..2_000 {
+            let t = f64::from(i) * 7_919.37 - 3.0e5;
+            let sun = sun_direction_at(t);
+            let star = star_direction(t);
+            let spin = inertial_to_surface(t) * DVec3::new(0.2, 0.5, -0.8);
+            for v in [sun, star, spin, MOONS[0].inertial_position(t), MOONS[1].inertial_position(t), ecliptic_normal(), ecliptic_reference()] {
+                mix(v.x);
+                mix(v.y);
+                mix(v.z);
+            }
+        }
+        println!("ephemeris fingerprint {h:#018x}");
+        assert_eq!(h, EPHEMERIS_FINGERPRINT);
     }
 
     #[test]

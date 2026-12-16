@@ -42,16 +42,13 @@ const VARIANTS: [(CloudArchetype, u32); 10] = [
 
 // --------------------------------------------------------------- hashing
 
-fn mix(mut z: u64) -> u64 {
-    z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    z ^ (z >> 31)
-}
+// Hashing, noise and the circulation belts are shared with the planetary
+// climate (`igor_renderer::planet_generation::climate`), so the rendered
+// cloud belts and the simulated precipitation belts agree. The renderer's
+// glam is an older release than Bevy's: vectors cross as plain arrays.
+use igor_renderer::planet_generation::climate::{belts, noise};
 
-fn hash(parts: &[u64]) -> u64 {
-    parts.iter().fold(0x51_7c_c1_b7_27_22_0a_95, |h, &p| mix(h ^ p))
-}
+use noise::{hash, mix, smoothstep};
 
 /// Small deterministic generator for per-cloud choices.
 struct Rng(u64);
@@ -77,36 +74,12 @@ impl Rng {
 
 /// Smooth value noise in about [-1, 1].
 fn value_noise(p: DVec3, seed: u64) -> f64 {
-    let i = p.floor();
-    let f = p - i;
-    let w = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
-    let corner = |x: f64, y: f64, z: f64| {
-        let h = hash(&[seed, (i.x + x) as i64 as u64, (i.y + y) as i64 as u64, (i.z + z) as i64 as u64]);
-        (h >> 11) as f64 / (1u64 << 52) as f64 - 1.0
-    };
-    let lerp = |a: f64, b: f64, t: f64| a + (b - a) * t;
-    let x00 = lerp(corner(0.0, 0.0, 0.0), corner(1.0, 0.0, 0.0), w.x);
-    let x10 = lerp(corner(0.0, 1.0, 0.0), corner(1.0, 1.0, 0.0), w.x);
-    let x01 = lerp(corner(0.0, 0.0, 1.0), corner(1.0, 0.0, 1.0), w.x);
-    let x11 = lerp(corner(0.0, 1.0, 1.0), corner(1.0, 1.0, 1.0), w.x);
-    lerp(lerp(x00, x10, w.y), lerp(x01, x11, w.y), w.z)
+    noise::value_noise(p.to_array().into(), seed)
 }
 
 /// Normalized fractal sum of value noise.
 fn fbm(p: DVec3, octaves: u32, seed: u64) -> f64 {
-    let (mut sum, mut amplitude, mut norm, mut q) = (0.0, 1.0, 0.0, p);
-    for o in 0..octaves {
-        sum += amplitude * value_noise(q, seed.wrapping_add(u64::from(o) * 0x632b_e59b));
-        norm += amplitude;
-        amplitude *= 0.5;
-        q = DVec3::new(q.y * 1.6 + q.z * 1.2, q.z * 1.6 - q.x * 1.2, q.x * 1.6 + q.y * 1.2) * 1.02;
-    }
-    sum / norm
-}
-
-fn smoothstep(e0: f64, e1: f64, x: f64) -> f64 {
-    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
+    noise::fbm(p.to_array().into(), octaves, seed)
 }
 
 pub(crate) mod far;
@@ -229,9 +202,9 @@ impl Weather {
         // tracks, meandering with a low-frequency warp.
         let warp = fbm(dir * 2.1, 3, s ^ 0x11) * 0.32;
         let lat = dir.y.clamp(-1.0, 1.0).asin() + warp;
-        let tropical = (-(lat / 0.16).powi(2)).exp();
-        let storm = (-((lat.abs() - 0.86) / 0.2).powi(2)).exp();
-        let subtropic = (-((lat.abs() - 0.45) / 0.14).powi(2)).exp();
+        let tropical = belts::tropical(lat);
+        let storm = belts::storm_track(lat);
+        let subtropic = belts::subtropical(lat);
         let belt = 0.34 * tropical + 0.3 * storm - 0.18 * subtropic;
         // Synoptic, mesoscale and local variation.
         let synoptic = fbm(dir * 5.0, 4, s ^ 0x22);
@@ -300,8 +273,7 @@ const LAYER_ALTITUDE: [f64; 6] = [1_500.0, 2_200.0, 3_000.0, 3_600.0, 5_000.0, 1
 const MAX_VEER: f64 = 40.0;
 
 fn local_north(up: DVec3) -> DVec3 {
-    let pole = if up.y.abs() > 0.999 { DVec3::Z } else { DVec3::Y };
-    (pole - up * pole.dot(up)).normalize()
+    DVec3::from_array(noise::local_north(up.to_array().into()).to_array())
 }
 
 impl WindConfig {
@@ -1413,6 +1385,8 @@ impl Population {
 mod tests {
     use super::*;
 
+    const WEATHER_FINGERPRINT: u64 = 0xd201_8677_abaa_6061;
+
     fn wind() -> WindConfig {
         WindConfig { speed: 10.0, heading: 60.0, shear_per_km: 0.2, veer_per_km: 8.0 }
     }
@@ -1427,6 +1401,27 @@ mod tests {
 
     fn flat(_: DVec3, _: f64) -> (f64, f64) {
         (0.0, 0.0)
+    }
+
+    /// Bit-exact fingerprint of the weather fields, pinned before their
+    /// shared mathematics moved to `planet_generation::climate`: cloud
+    /// placement must not change because of that extraction.
+    #[test]
+    fn weather_fields_are_bit_identical_to_the_pre_climate_snapshot() {
+        let mut w = Weather::new(7, 0.05);
+        w.set_axis(DVec3::new(0.3, 0.9, -0.2));
+        let mut r = Rng::new(11);
+        let mut h = 0u64;
+        for _ in 0..4_000 {
+            let d = DVec3::new(r.normal(), r.normal(), r.normal()).normalize();
+            let c = w.sample(d);
+            let b = w.flow_basis(d, 2);
+            for x in [c.coverage, c.convective, c.decay, c.base_agl, c.organization, w.cloudiness(d, &c), w.high_cloudiness(d, &c), b[0].x, b[1].z, w.downwind(d).y, local_north(d).x] {
+                h = mix(h ^ x.to_bits());
+            }
+        }
+        println!("weather fingerprint {h:#018x}");
+        assert_eq!(h, WEATHER_FINGERPRINT);
     }
 
     #[test]
