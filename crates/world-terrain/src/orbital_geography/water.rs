@@ -87,7 +87,11 @@ fn color(discharge_m3_s: f64) -> [f32; 4] {
 /// Build the water ribbon of a tile, or `None` without wet reaches.
 /// `heights` are the tile's sampled grid elevations, row-major.
 pub(super) fn build(planet: &Planet, tile: Tile, footprint_m: f64, anchor: DVec3, heights: &[f64]) -> Option<Arc<WaterMesh>> {
-    let rivers = planet.rivers()?;
+    let rivers = planet.rivers();
+    let watershed = planet.watershed_pilot();
+    if rivers.is_none() && watershed.is_none() {
+        return None;
+    }
     let radius = planet.sea_level_radius_m();
     let center = tile.direction(DVec2::splat(0.5));
     let cap_m = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)]
@@ -95,9 +99,15 @@ pub(super) fn build(planet: &Planet, tile: Tile, footprint_m: f64, anchor: DVec3
         .into_iter()
         .fold(0.0, f64::max)
         + 2.0 * footprint_m;
-    let reaches = rivers.water_reaches(glam(center), cap_m, MIN_BANKFULL_FRACTION * footprint_m);
-    let network = rivers.network();
-    let has_lakes = network.lakes_near(planet_point(center), cap_m).next().is_some();
+    let min_width = MIN_BANKFULL_FRACTION * footprint_m;
+    let reaches = if let Some(watershed) = watershed {
+        watershed.water_reaches(glam(center), cap_m, 0.26 * footprint_m)
+    } else {
+        rivers?.water_reaches(glam(center), cap_m, min_width)
+    };
+    let has_lakes = rivers.is_some_and(|rivers| {
+        rivers.network().lakes_near(planet_point(center), cap_m).next().is_some()
+    });
     if reaches.is_empty() && !has_lakes {
         return None;
     }

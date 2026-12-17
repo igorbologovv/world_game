@@ -13,7 +13,7 @@ use bevy::{
 };
 use igor_renderer::planet_generation::{
     climate::{Climate, ClimateConfig},
-    rivers::{RiverConfig, RiverMorphology, RiverNetwork, RiverRouting, RiverTerrain},
+    rivers::{RiverConfig, RiverMorphology, RiverNetwork, RiverRouting, RiverTerrain, WatershedErosion, WatershedPilot},
     GeographyConfig, Planet, PlanetConfig, PlanetPoint, TerrainDeformation,
 };
 use std::sync::Arc;
@@ -24,7 +24,7 @@ pub(super) const USAGE: &str = "Usage: world-client --planet ocean [--seed N] [-
                                world-client --planet geography [--seed N] [--depth-m M] [--view orbit|continental|regional|aerial] \
                                [--latitude-deg DEG] [--longitude-deg DEG] [--land-scale S] \
                                [--coast-roughness S] [--archipelagos N] [--terrain-deformation multiscale|ridges] \
-                               [--hydrology on|off] [--river-morphology baseline|wfc] [--river-routing skeleton|terrain] [--view ground --eye-height-m H] [--heading-deg DEG] [--tilt-deg DEG]";
+                               [--hydrology on|off|watershed] [--watershed-erosion analytical|evolved] [--river-morphology baseline|wfc] [--river-routing skeleton|terrain] [--view ground --eye-height-m H] [--heading-deg DEG] [--tilt-deg DEG]";
 
 #[derive(Clone, Copy, Resource)]
 pub(super) struct GeographyOrbit {
@@ -150,6 +150,13 @@ impl Pose {
     }
 }
 
+#[derive(Clone, Copy)]
+enum HydrologyMode {
+    Off,
+    On,
+    Watershed,
+}
+
 pub(super) struct Launch {
     pub planet: Planet,
     pub pose: Pose,
@@ -178,7 +185,8 @@ impl Launch {
         // Hydrology: the climate-driven rivers and lakes and their terrain
         // deformation. Off, the planet keeps its native terrain, as before
         // any river work (`--rivers on|off` is an older alias).
-        let mut hydrology = geography_enabled;
+        let mut hydrology = if geography_enabled { HydrologyMode::On } else { HydrologyMode::Off };
+        let mut watershed_erosion = WatershedErosion::default();
         let mut morphology = RiverMorphology::Baseline;
         let mut routing = RiverRouting::Skeleton;
         let mut ground_height: Option<f64> = None;
@@ -227,9 +235,17 @@ impl Launch {
                 }
                 "--hydrology" | "--rivers" if geography_enabled => {
                     hydrology = match value.as_str() {
-                        "on" => true,
-                        "off" => false,
-                        _ => return Err(format!("Expected {flag} on|off, not {value}")),
+                        "on" => HydrologyMode::On,
+                        "off" => HydrologyMode::Off,
+                        "watershed" if flag == "--hydrology" => HydrologyMode::Watershed,
+                        _ => return Err(format!("Unsupported hydrology mode {value} for {flag}")),
+                    };
+                }
+                "--watershed-erosion" if geography_enabled => {
+                    watershed_erosion = match value.as_str() {
+                        "analytical" => WatershedErosion::Analytical,
+                        "evolved" => WatershedErosion::Evolved,
+                        _ => return Err("Expected --watershed-erosion analytical|evolved".into()),
                     };
                 }
                 "--river-morphology" if geography_enabled => {
@@ -290,10 +306,12 @@ impl Launch {
                 .with_terrain_deformation(deformation)
                 .with_geography(geography)
                 .map_err(|error| error.to_string())?;
-            if hydrology {
-                planet = with_rivers(planet, morphology, routing)?;
-            } else {
-                eprintln!("Hydrology off: native terrain without rivers, lakes, valley carving or river water.");
+            match hydrology {
+                HydrologyMode::On => planet = with_rivers(planet, morphology, routing)?,
+                HydrologyMode::Watershed => planet = with_watershed(planet, watershed_erosion)?,
+                HydrologyMode::Off => {
+                    eprintln!("Hydrology off: native terrain without rivers, lakes, valley carving or river water.");
+                }
             }
             if let Some(degrees) = tilt {
                 pose.tilt_deg = degrees;
@@ -318,6 +336,16 @@ impl Launch {
             orbit: geography_enabled.then_some(orbit),
         })
     }
+}
+
+fn with_watershed(planet: Planet, erosion: WatershedErosion) -> Result<Planet, String> {
+    WatershedPilot::validate_planet(&planet)?;
+    let start = std::time::Instant::now();
+    eprintln!("Building seed-42 watershed pilot ({erosion:?})…");
+    let climate = Climate::build(&planet, ClimateConfig::default()).map_err(|error| error.to_string())?;
+    let watershed = WatershedPilot::build(&planet, &climate, erosion)?;
+    eprintln!("Watershed ready in {:.1} s: {:?}", start.elapsed().as_secs_f64(), watershed.stats());
+    Ok(planet.with_watershed_pilot(Arc::new(watershed)))
 }
 
 /// Build the climate, the climate-driven river network and its terrain

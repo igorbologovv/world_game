@@ -789,13 +789,43 @@ fn geography_rivers() {
             std::env::var("RIVER_ROUTING").unwrap_or_else(|_| "skeleton".into()),
             "--hydrology".into(),
             hydrology.clone(),
+            "--watershed-erosion".into(),
+            std::env::var("WATERSHED_EROSION").unwrap_or_else(|_| "evolved".into()),
         ]
         .into_iter(),
     )
     .unwrap();
     println!("geography-rivers,launch,seconds={:.1}", clock.elapsed().as_secs_f64());
     assert_eq!(launch.planet.rivers().is_some(), hydrology == "on");
+    assert_eq!(launch.planet.watershed_pilot().is_some(), hydrology == "watershed");
     let planet = launch.planet.clone();
+    let native = planet.without_rivers();
+    if let Some(pilot) = planet.watershed_pilot() {
+        let stats = pilot.stats();
+        assert!(stats.reaches >= 20 && stats.trunk_km > 35.0 && stats.outlet_discharge_m3_s > 0.0);
+        let reaches = pilot.water_reaches(stats.mouth.at_radius(1.0), 115_000.0, 0.0);
+        assert!(reaches.len() > stats.reaches);
+        for reach in reaches {
+            for pair in reach.vertices.windows(2) {
+                assert!(pair[0].water_surface_m <= pair[1].water_surface_m,
+                    "river {:?} climbs downstream", reach.river);
+            }
+        }
+        let mouth = native.sample_terrain(stats.mouth, 16.0).surface;
+        assert!(!mouth.marine && mouth.bed_elevation_m.abs() < 0.5);
+        for j in 0..600 {
+            let lat = f64::from(j % 60).to_radians() - 0.8;
+            let lon = (f64::from(j) * 2.39996323).rem_euclid(std::f64::consts::TAU);
+            let dir = igor_renderer::glam::DVec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin());
+            let p = igor_renderer::planet_generation::PlanetPoint::from_cartesian(dir).unwrap();
+            if p.at_radius(1.0).angle_between(stats.mouth.at_radius(1.0)) < 0.04 {
+                continue;
+            }
+            for footprint in [2.6, 42.0, 210.0, 4_000.0] {
+                assert_eq!(native.sample_terrain(p, footprint), planet.sample_terrain(p, footprint));
+            }
+        }
+    }
     let (mut app, target) = new_planet_app(launch);
     let paths = [
         "render/igor_terrain_visibility/elapsed_gpu",
@@ -813,7 +843,7 @@ fn geography_rivers() {
                 .unwrap_or(f64::NAN)
         })
     };
-    let mut shoot = |app: &mut App, name: &str| {
+    let shoot = |app: &mut App, name: &str| {
         let start = Instant::now();
         let mut frames = 0;
         loop {
@@ -844,6 +874,8 @@ fn geography_rivers() {
         );
         capture(app, &target, output.join(format!("{name}.png")));
     };
+    // Fix the camera elevation to the native bed for the watershed A/B.
+    let camera_bed = if hydrology == "watershed" { &native } else { &planet };
     let ground_height = |lat: f64, lon: f64| {
         let (sin_lat, cos_lat) = lat.to_radians().sin_cos();
         let (sin_lon, cos_lon) = lon.to_radians().sin_cos();
@@ -853,7 +885,7 @@ fn geography_rivers() {
             cos_lat * sin_lon,
         ))
         .unwrap();
-        let surface = planet.sample_terrain(point, 2.6).surface;
+        let surface = camera_bed.sample_terrain(point, 2.6).surface;
         if surface.marine { surface.bed_elevation_m.max(0.0) } else { surface.bed_elevation_m }
     };
     let (_, lat0, lon0, _, _) = views[0].clone();
