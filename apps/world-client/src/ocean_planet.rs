@@ -24,7 +24,7 @@ pub(super) const USAGE: &str = "Usage: world-client --planet ocean [--seed N] [-
                                world-client --planet geography [--seed N] [--depth-m M] [--view orbit|continental|regional|aerial] \
                                [--latitude-deg DEG] [--longitude-deg DEG] [--land-scale S] \
                                [--coast-roughness S] [--archipelagos N] [--terrain-deformation multiscale|ridges] \
-                               [--rivers on|off] [--river-morphology baseline|wfc] [--river-routing skeleton|terrain] [--view ground --eye-height-m H] [--heading-deg DEG] [--tilt-deg DEG]";
+                               [--hydrology on|off] [--river-morphology baseline|wfc] [--river-routing skeleton|terrain] [--view ground --eye-height-m H] [--heading-deg DEG] [--tilt-deg DEG]";
 
 #[derive(Clone, Copy, Resource)]
 pub(super) struct GeographyOrbit {
@@ -175,7 +175,10 @@ impl Launch {
         } else {
             Pose::SURFACE
         };
-        let mut rivers = geography_enabled;
+        // Hydrology: the climate-driven rivers and lakes and their terrain
+        // deformation. Off, the planet keeps its native terrain, as before
+        // any river work (`--rivers on|off` is an older alias).
+        let mut hydrology = geography_enabled;
         let mut morphology = RiverMorphology::Baseline;
         let mut routing = RiverRouting::Skeleton;
         let mut ground_height: Option<f64> = None;
@@ -222,11 +225,11 @@ impl Launch {
                     geography.archipelagos =
                         value.parse().map_err(|_| "Invalid archipelago count")?
                 }
-                "--rivers" if geography_enabled => {
-                    rivers = match value.as_str() {
+                "--hydrology" | "--rivers" if geography_enabled => {
+                    hydrology = match value.as_str() {
                         "on" => true,
                         "off" => false,
-                        _ => return Err(format!("Expected --rivers on|off, not {value}")),
+                        _ => return Err(format!("Expected {flag} on|off, not {value}")),
                     };
                 }
                 "--river-morphology" if geography_enabled => {
@@ -287,8 +290,10 @@ impl Launch {
                 .with_terrain_deformation(deformation)
                 .with_geography(geography)
                 .map_err(|error| error.to_string())?;
-            if rivers {
+            if hydrology {
                 planet = with_rivers(planet, morphology, routing)?;
+            } else {
+                eprintln!("Hydrology off: native terrain without rivers, lakes, valley carving or river water.");
             }
             if let Some(degrees) = tilt {
                 pose.tilt_deg = degrees;
@@ -499,6 +504,40 @@ mod tests {
         assert!(parse("ocean --depth-m 0").is_err());
         assert!(parse("ocean --view seabed").is_err());
         assert!(parse("ocean --spawn palm-coast").is_err());
+    }
+
+    /// `--hydrology off` is the native planet: no rivers, lakes or water,
+    /// and every terrain sample identical to the planet built without any
+    /// hydrology step.
+    #[test]
+    fn hydrology_off_keeps_the_native_terrain() {
+        let parse = |args: &str| Launch::parse(args.split_whitespace().map(str::to_owned));
+        let off = parse("geography --seed 42 --hydrology off --river-morphology wfc --river-routing terrain").unwrap();
+        assert!(off.planet.rivers().is_none());
+        assert!(parse("geography --hydrology maybe").is_err());
+        assert!(parse("ocean --hydrology off").is_err());
+        let rivers_off = parse("geography --seed 42 --rivers off").unwrap();
+        let native = Planet::new(PlanetConfig { seed: 42, ..PlanetConfig::default() })
+            .unwrap()
+            .with_terrain_deformation(TerrainDeformation::default())
+            .with_geography(GeographyConfig::default())
+            .unwrap();
+        assert_eq!(off.planet.output_namespace(), native.output_namespace());
+        assert_eq!(rivers_off.planet.output_namespace(), native.output_namespace());
+        assert!(!off.planet.output_namespace().contains("rivers"));
+        for i in 0..4_000u32 {
+            let u = |k: u32| f64::from((i.wrapping_mul(0x9E37_79B9) ^ k.wrapping_mul(0x85EB_CA6B)) % 1_000_003) / 1_000_003.0 - 0.5;
+            let direction = igor_renderer::glam::DVec3::new(u(1), u(2), u(3));
+            let Some(point) = PlanetPoint::from_cartesian(direction) else { continue };
+            for footprint_m in [2.0, 120.0, 3_000.0] {
+                let a = off.planet.sample_terrain(point, footprint_m);
+                let b = native.sample_terrain(point, footprint_m);
+                assert_eq!(a.surface.bed_elevation_m.to_bits(), b.surface.bed_elevation_m.to_bits());
+                assert_eq!(a.surface.marine, b.surface.marine);
+                assert_eq!(a.river_m, 0.0);
+                assert!(a.river_water.is_none());
+            }
+        }
     }
 
     #[test]

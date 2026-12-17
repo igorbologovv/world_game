@@ -769,6 +769,8 @@ fn geography_rivers() {
         })
         .collect();
     assert!(!views.is_empty());
+    // HYDROLOGY=off captures the same views on the native planet.
+    let hydrology = std::env::var("HYDROLOGY").unwrap_or_else(|_| "on".into());
     let clock = Instant::now();
     let launch = ocean_planet::Launch::parse(
         [
@@ -785,12 +787,14 @@ fn geography_rivers() {
             std::env::var("RIVER_MORPHOLOGY").unwrap_or_else(|_| "baseline".into()),
             "--river-routing".into(),
             std::env::var("RIVER_ROUTING").unwrap_or_else(|_| "skeleton".into()),
+            "--hydrology".into(),
+            hydrology.clone(),
         ]
         .into_iter(),
     )
     .unwrap();
     println!("geography-rivers,launch,seconds={:.1}", clock.elapsed().as_secs_f64());
-    assert!(launch.planet.rivers().is_some(), "rivers are on by default");
+    assert_eq!(launch.planet.rivers().is_some(), hydrology == "on");
     let planet = launch.planet.clone();
     let (mut app, target) = new_planet_app(launch);
     let paths = [
