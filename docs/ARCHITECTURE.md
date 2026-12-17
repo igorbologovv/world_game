@@ -120,8 +120,9 @@ The generator builds without the Bevy renderer or the path crate.
 
 ## Adding a subsystem or region
 
-1. Agree on ownership and start in a separate feature worktree. Extend an
-   existing crate if the subsystem belongs to its responsibility.
+1. Agree on ownership and use a regular Git branch in the designated checkout
+   as described in [the agent rules](../AGENTS.md). Extend an existing crate if
+   the subsystem belongs to its responsibility.
 2. Put new region data in `world-regions`. Define the authored coordinates
    there and pass shared data through the client composition root. Avoid
    dependencies from the region catalog into rendering or player internals.
