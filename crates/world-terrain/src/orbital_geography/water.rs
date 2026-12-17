@@ -9,18 +9,22 @@
 //! thread system keeps one opaque mesh entity per drawn tile with water at
 //! its camera-relative position; the terrain pass depth-tests against it.
 //!
-//! A tile that resolves a channel draws its water exactly at the reconciled
-//! level and leaves out sections whose channel centre stands above it, so
-//! water never drapes over banks or dry beds. Coarse tiles filter channels
+//! For the legacy planetary rivers, a tile that resolves a channel draws
+//! water at the reconciled level and omits sections whose centre is dry.
+//! Coarse tiles filter channels
 //! narrower than their sample spacing out of the terrain, so the ribbon is
 //! widened to stay visible (about two pixels) and lifted above the tile's
 //! own surface where the filtered banks would bury it. Reaches taper to a
 //! point where the river dries or begins. Final river optics, flow and foam
 //! are later work.
+//! The watershed pilot draws water at the fitted stage and clips its full
+//! surface at each tile boundary.
 //!
 //! Lakes of the terrain routing are flat sheets at their level over the
 //! tile's vertex grid wherever a lake's region covers a quad holding terrain
 //! below the level; the depth test against the terrain draws the shore.
+
+mod watershed;
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -88,8 +92,8 @@ fn color(discharge_m3_s: f64) -> [f32; 4] {
 /// `heights` are the tile's sampled grid elevations, row-major.
 pub(super) fn build(planet: &Planet, tile: Tile, footprint_m: f64, anchor: DVec3, heights: &[f64]) -> Option<Arc<WaterMesh>> {
     let rivers = planet.rivers();
-    let watershed = planet.watershed_pilot();
-    if rivers.is_none() && watershed.is_none() {
+    let pilot = planet.watershed_pilot();
+    if rivers.is_none() && pilot.is_none() {
         return None;
     }
     let radius = planet.sea_level_radius_m();
@@ -99,16 +103,15 @@ pub(super) fn build(planet: &Planet, tile: Tile, footprint_m: f64, anchor: DVec3
         .into_iter()
         .fold(0.0, f64::max)
         + 2.0 * footprint_m;
+    if let Some(pilot) = pilot {
+        let min_width = watershed::MIN_BANKFULL_FRACTION * footprint_m;
+        let reaches = pilot.water_reaches(glam(center), cap_m, min_width);
+        return watershed::build(tile, anchor, radius, footprint_m, &reaches).map(Arc::new);
+    }
+    let rivers = rivers?;
     let min_width = MIN_BANKFULL_FRACTION * footprint_m;
-    let pilot_min_width = if watershed.is_some() { 0.26 * footprint_m } else { 0.0 };
-    let reaches = if let Some(watershed) = watershed {
-        watershed.water_reaches(glam(center), cap_m, pilot_min_width)
-    } else {
-        rivers?.water_reaches(glam(center), cap_m, min_width)
-    };
-    let has_lakes = rivers.is_some_and(|rivers| {
-        rivers.network().lakes_near(planet_point(center), cap_m).next().is_some()
-    });
+    let reaches = rivers.water_reaches(glam(center), cap_m, min_width);
+    let has_lakes = rivers.network().lakes_near(planet_point(center), cap_m).next().is_some();
     if reaches.is_empty() && !has_lakes {
         return None;
     }
@@ -191,9 +194,6 @@ pub(super) fn build(planet: &Planet, tile: Tile, footprint_m: f64, anchor: DVec3
             let tip = |v: &igor_renderer::planet_generation::rivers::WaterVertex| if v.half_bankfull_m > 0.0 { 1.0 } else { 0.0 };
             let (tip_a, tip_b) = (tip(va), tip(vb));
             let resolved_bankfull = va.half_bankfull_m.max(vb.half_bankfull_m);
-            if 2.0 * f64::from(resolved_bankfull) < pilot_min_width {
-                continue;
-            }
             let at = |t: f64| {
                 let lerp = |x: f32, y: f32| f64::from(x) + (f64::from(y) - f64::from(x)) * t;
                 let taper = tip_a + (tip_b - tip_a) * t;

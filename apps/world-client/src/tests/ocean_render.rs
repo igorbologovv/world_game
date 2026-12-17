@@ -769,6 +769,8 @@ fn geography_rivers() {
         })
         .collect();
     assert!(!views.is_empty());
+    let ground_tilt = std::env::var("RIVER_GROUND_TILT")
+        .map_or(-6.0, |value| value.parse().expect("RIVER_GROUND_TILT in degrees"));
     // HYDROLOGY=off captures the same views on the native planet.
     let hydrology = std::env::var("HYDROLOGY").unwrap_or_else(|_| "on".into());
     let clock = Instant::now();
@@ -802,10 +804,23 @@ fn geography_rivers() {
     let native = planet.without_rivers();
     if let Some(pilot) = planet.watershed_pilot() {
         let stats = pilot.stats();
-        assert!(stats.reaches >= 20 && stats.trunk_km > 35.0 && stats.outlet_discharge_m3_s > 0.0);
+        assert!(stats.reaches >= 20 && stats.trunk_km > 35.0);
+        if std::env::var("WATERSHED_EROSION").as_deref() != Ok("analytical") {
+            assert_eq!(stats.reaches, 48);
+            assert!((stats.trunk_km - 50.08675).abs() < 0.002);
+        }
+        assert!((stats.outlet_discharge_m3_s - 37.21642).abs() < 0.001);
         let reaches = pilot.water_reaches(stats.mouth.at_radius(1.0), 115_000.0, 0.0);
         assert_eq!(reaches.len(), stats.reaches);
+        let mut springs = 0;
         for reach in reaches {
+            let head = reach.vertices.last().unwrap();
+            assert_eq!(
+                head.half_wet_m, 0.0,
+                "river {:?} has an open cap", reach.river
+            );
+            let first_wet = reach.vertices.iter().rfind(|v| v.half_wet_m > 0.0).unwrap();
+            springs += usize::from(head.distance_m - first_wet.distance_m > 12.0);
             for vertex in &reach.vertices {
                 if vertex.half_wet_m < 0.5 {
                     continue;
@@ -818,8 +833,19 @@ fn geography_rivers() {
             for pair in reach.vertices.windows(2) {
                 assert!(pair[0].water_surface_m <= pair[1].water_surface_m,
                     "river {:?} climbs downstream", reach.river);
+                if head.distance_m - pair[0].distance_m <= 620.0
+                    && pair.iter().all(|v| v.half_wet_m >= 0.5)
+                {
+                    let mid = pair[0].point.lerp(pair[1].point, 0.5);
+                    let point = igor_renderer::planet_generation::PlanetPoint::from_cartesian(mid).unwrap();
+                    let bed = planet.sample_terrain(point, 0.0).surface.bed_elevation_m;
+                    let stage = f64::from(pair[0].water_surface_m + pair[1].water_surface_m) * 0.5;
+                    assert!(bed < stage + 0.01,
+                        "river {:?} has a dry gap after {} m", reach.river, pair[0].distance_m);
+                }
             }
         }
+        assert!(springs > 0 && springs < stats.reaches, "expected springs and diffuse headwaters");
         let mouth = native.sample_terrain(stats.mouth, 16.0).surface;
         assert!(!mouth.marine && mouth.bed_elevation_m.abs() < 0.5);
         for j in 0..600 {
@@ -909,7 +935,7 @@ fn geography_rivers() {
         shoot(&mut app, &format!("{seed}-{name}-1-regional"));
         app.insert_resource(Pose { altitude_m: ground_height(*lat, *lon).max(0.0) + 7_000.0, tilt_deg: -28.0, heading_deg: None });
         shoot(&mut app, &format!("{seed}-{name}-2-valley"));
-        app.insert_resource(Pose { altitude_m: ground_height(*lat, *lon) + eye, tilt_deg: -6.0, heading_deg: Some(*heading) });
+        app.insert_resource(Pose { altitude_m: ground_height(*lat, *lon) + eye, tilt_deg: ground_tilt, heading_deg: Some(*heading) });
         shoot(&mut app, &format!("{seed}-{name}-3-ground"));
     }
 }
