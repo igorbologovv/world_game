@@ -100,8 +100,9 @@ pub(super) fn build(planet: &Planet, tile: Tile, footprint_m: f64, anchor: DVec3
         .fold(0.0, f64::max)
         + 2.0 * footprint_m;
     let min_width = MIN_BANKFULL_FRACTION * footprint_m;
+    let pilot_min_width = if watershed.is_some() { 0.26 * footprint_m } else { 0.0 };
     let reaches = if let Some(watershed) = watershed {
-        watershed.water_reaches(glam(center), cap_m, 0.26 * footprint_m)
+        watershed.water_reaches(glam(center), cap_m, pilot_min_width)
     } else {
         rivers?.water_reaches(glam(center), cap_m, min_width)
     };
@@ -190,6 +191,9 @@ pub(super) fn build(planet: &Planet, tile: Tile, footprint_m: f64, anchor: DVec3
             let tip = |v: &igor_renderer::planet_generation::rivers::WaterVertex| if v.half_bankfull_m > 0.0 { 1.0 } else { 0.0 };
             let (tip_a, tip_b) = (tip(va), tip(vb));
             let resolved_bankfull = va.half_bankfull_m.max(vb.half_bankfull_m);
+            if 2.0 * f64::from(resolved_bankfull) < pilot_min_width {
+                continue;
+            }
             let at = |t: f64| {
                 let lerp = |x: f32, y: f32| f64::from(x) + (f64::from(y) - f64::from(x)) * t;
                 let taper = tip_a + (tip_b - tip_a) * t;

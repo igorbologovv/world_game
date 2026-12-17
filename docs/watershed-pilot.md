@@ -36,7 +36,8 @@ The refined survey selects a 368 km² catchment with a 50 km main stem and
   sediment export and deposition with longitudinal hillslope relaxation.
   Survey each bank independently for confinement. At the rendering footprint,
   blend rock-wall toes, broad alluvial floors, and channel beds into the native
-  terrain. Close or unsurveyed divides limit the deformation.
+  terrain. Divide crests limit broad deformation. A narrow, surveyed
+  channel can clip a corner of the coarse basin mask.
 - Reuse the renderer's bend synthesis where the surveyed floor has room.
   Damp bends locally against banks and around confluences. Discard paths that
   still cross an accepted course and retain their catchment runoff. Stream the
@@ -46,8 +47,9 @@ The pilot is a regional experiment in mean-flow morphology. The rendered
 channel lacks a transient flood or sediment simulation. The selected basin
 connects to one sea outlet and does not exercise lake, braid, or delta
 generation. The native terrain and cloud and ocean systems serve both A/B
-views. Outside the pilot's watershed and immediate outlet apron the
-terrain sampling path returns the native elevation bit for bit.
+views. Outside the pilot's watershed, surveyed channel sections, and
+immediate outlet apron, terrain samples match the native elevation
+bit for bit.
 
 ## Repeat the visual comparison
 

@@ -804,8 +804,17 @@ fn geography_rivers() {
         let stats = pilot.stats();
         assert!(stats.reaches >= 20 && stats.trunk_km > 35.0 && stats.outlet_discharge_m3_s > 0.0);
         let reaches = pilot.water_reaches(stats.mouth.at_radius(1.0), 115_000.0, 0.0);
-        assert!(reaches.len() > stats.reaches);
+        assert_eq!(reaches.len(), stats.reaches);
         for reach in reaches {
+            for vertex in &reach.vertices {
+                if vertex.half_wet_m < 0.5 {
+                    continue;
+                }
+                let point = igor_renderer::planet_generation::PlanetPoint::from_cartesian(vertex.point).unwrap();
+                let bed = planet.sample_terrain(point, 0.0).surface.bed_elevation_m;
+                assert!(bed < f64::from(vertex.water_surface_m) + 0.01,
+                    "river {:?} has a dry centerline at {} m", reach.river, vertex.distance_m);
+            }
             for pair in reach.vertices.windows(2) {
                 assert!(pair[0].water_surface_m <= pair[1].water_surface_m,
                     "river {:?} climbs downstream", reach.river);
