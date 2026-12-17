@@ -17,6 +17,10 @@
 //! own surface where the filtered banks would bury it. Reaches taper to a
 //! point where the river dries or begins. Final river optics, flow and foam
 //! are later work.
+//!
+//! Lakes of the terrain routing are flat sheets at their level over the
+//! tile's vertex grid wherever a lake's region covers a quad holding terrain
+//! below the level; the depth test against the terrain draws the shore.
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -92,7 +96,9 @@ pub(super) fn build(planet: &Planet, tile: Tile, footprint_m: f64, anchor: DVec3
         .fold(0.0, f64::max)
         + 2.0 * footprint_m;
     let reaches = rivers.water_reaches(glam(center), cap_m, MIN_BANKFULL_FRACTION * footprint_m);
-    if reaches.is_empty() {
+    let network = rivers.network();
+    let has_lakes = network.lakes_near(planet_point(center), cap_m).next().is_some();
+    if reaches.is_empty() && !has_lakes {
         return None;
     }
     let lift = 0.3 + 0.03 * footprint_m;
@@ -239,7 +245,44 @@ pub(super) fn build(planet: &Planet, tile: Tile, footprint_m: f64, anchor: DVec3
             }
         }
     }
+    if has_lakes {
+        lakes(planet, tile, anchor, heights, &mut mesh);
+    }
     (!mesh.indices.is_empty()).then(|| Arc::new(mesh))
+}
+
+/// Lake sheets over the tile's vertex grid: a quad at a lake's level where
+/// one of its corners lies in the lake's region and the terrain at one of
+/// them lies below the level.
+fn lakes(planet: &Planet, tile: Tile, anchor: DVec3, heights: &[f64], mesh: &mut WaterMesh) {
+    let Some(rivers) = planet.rivers() else { return };
+    let network = rivers.network();
+    let radius = planet.sea_level_radius_m();
+    let n = GRID + 1;
+    let directions: Vec<DVec3> = (0..n * n)
+        .map(|i| tile.direction(DVec2::new((i % n) as f64 / GRID as f64, (i / n) as f64 / GRID as f64)))
+        .collect();
+    let lake: Vec<Option<(u32, f64, f64)>> = directions
+        .iter()
+        .map(|&p| network.lake_at(planet_point(p)).map(|l| (l.id, l.level_m, l.inflow_m3_s)))
+        .collect();
+    for y in 0..GRID {
+        for x in 0..GRID {
+            let corners = [y * n + x, y * n + x + 1, (y + 1) * n + x, (y + 1) * n + x + 1];
+            let Some((_, level, inflow)) = corners.iter().find_map(|&i| lake[i]) else { continue };
+            if !corners.iter().any(|&i| heights[i] < level) {
+                continue;
+            }
+            let base = mesh.positions.len() as u32;
+            for &i in &corners {
+                let q = directions[i];
+                mesh.positions.push((q * (radius + level) - anchor).as_vec3().to_array());
+                mesh.normals.push(q.as_vec3().to_array());
+                mesh.colors.push(color(inflow.max(1_000.0)));
+            }
+            mesh.indices.extend_from_slice(&[base, base + 2, base + 1, base + 1, base + 2, base + 3]);
+        }
+    }
 }
 
 /// Marks river water mesh entities.
