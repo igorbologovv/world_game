@@ -455,7 +455,14 @@ pub(super) struct OrbitalTerrain {
     /// River water of the drawn tiles: tile, anchor and ribbon.
     water: Vec<(Tile, DVec3, std::sync::Arc<water::WaterMesh>)>,
     drawn_mode: GeologyDebugMode,
+    /// Children removed by recent merges, by parent, with a use stamp: a
+    /// split of the same parent reuses them instead of sampling again.
+    retired: HashMap<Tile, (u64, Vec<(Tile, Node)>)>,
+    retired_clock: u64,
 }
+
+/// Most retired child groups kept (four tiles each).
+const RETIRED_GROUPS: usize = 96;
 
 /// Payload index carrying a diagnostic mode's values.
 fn payload_of(mode: GeologyDebugMode) -> usize {
@@ -489,6 +496,8 @@ impl Plugin for OrbitalGeographyPlugin {
             drawn: Vec::new(),
             water: Vec::new(),
             drawn_mode: GeologyDebugMode::Normal,
+            retired: HashMap::new(),
+            retired_clock: 0,
         })
         .init_resource::<OrbitalGeographyResidency>()
         .add_systems(Startup, load_material)
@@ -615,8 +624,16 @@ fn stream_tiles(
         MAX_LEAVES,
     );
     for &parent in &plan.merges {
-        if terrain.tree.merge(parent) {
+        if let Some(children) = terrain.tree.merge_retaining(parent) {
             changed.push(parent);
+            terrain.retired_clock += 1;
+            terrain.retired.insert(parent, (terrain.retired_clock, children));
+            if terrain.retired.len() > RETIRED_GROUPS {
+                let oldest = terrain.retired.iter().min_by_key(|(_, (stamp, _))| *stamp).map(|(&tile, _)| tile);
+                if let Some(tile) = oldest {
+                    terrain.retired.remove(&tile);
+                }
+            }
         }
     }
     for &tile in &plan.splits {
@@ -624,6 +641,12 @@ fn stream_tiles(
             break;
         }
         if !terrain.tree.is_leaf(tile) || !terrain.tree.split_blockers(tile).is_empty() {
+            continue;
+        }
+        if let Some((_, children)) = terrain.retired.remove(&tile) {
+            if terrain.tree.split(tile, children) {
+                changed.extend(tile.children());
+            }
             continue;
         }
         let planet = terrain.planet.clone();

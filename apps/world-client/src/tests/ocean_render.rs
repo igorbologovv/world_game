@@ -781,6 +781,8 @@ fn geography_rivers() {
             views[0].1.to_string(),
             "--longitude-deg".into(),
             views[0].2.to_string(),
+            "--river-morphology".into(),
+            std::env::var("RIVER_MORPHOLOGY").unwrap_or_else(|_| "baseline".into()),
         ]
         .into_iter(),
     )

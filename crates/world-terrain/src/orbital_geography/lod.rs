@@ -191,17 +191,23 @@ impl Quadtree {
 
     /// Replace four leaves with their retained parent.
     pub fn merge(&mut self, parent: Tile) -> bool {
+        self.merge_retaining(parent).is_some()
+    }
+
+    /// [`Self::merge`], returning the four children it removed so that a
+    /// later split of the same parent can reuse their samples.
+    pub fn merge_retaining(&mut self, parent: Tile) -> Option<Vec<(Tile, Node)>> {
         if !self.can_merge(parent, |_| false) {
-            return false;
+            return None;
         }
-        let Some(node) = self.parents.remove(&parent) else {
-            return false;
-        };
-        for child in parent.children() {
-            self.leaves.remove(&child);
-        }
+        let node = self.parents.remove(&parent)?;
+        let children = parent
+            .children()
+            .into_iter()
+            .filter_map(|child| self.leaves.remove(&child).map(|leaf| (child, leaf.node)))
+            .collect();
         self.insert(parent, node);
-        true
+        Some(children)
     }
 
     /// Add a payload sampled later, to a leaf or a retained parent.

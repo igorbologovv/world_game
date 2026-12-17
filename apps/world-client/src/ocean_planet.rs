@@ -13,7 +13,7 @@ use bevy::{
 };
 use igor_renderer::planet_generation::{
     climate::{Climate, ClimateConfig},
-    rivers::{RiverConfig, RiverNetwork, RiverTerrain},
+    rivers::{RiverConfig, RiverMorphology, RiverNetwork, RiverTerrain},
     GeographyConfig, Planet, PlanetConfig, PlanetPoint, TerrainDeformation,
 };
 use std::sync::Arc;
@@ -24,7 +24,7 @@ pub(super) const USAGE: &str = "Usage: world-client --planet ocean [--seed N] [-
                                world-client --planet geography [--seed N] [--depth-m M] [--view orbit|continental|regional|aerial] \
                                [--latitude-deg DEG] [--longitude-deg DEG] [--land-scale S] \
                                [--coast-roughness S] [--archipelagos N] [--terrain-deformation multiscale|ridges] \
-                               [--rivers on|off] [--view ground --eye-height-m H] [--heading-deg DEG] [--tilt-deg DEG]";
+                               [--rivers on|off] [--river-morphology baseline|wfc] [--view ground --eye-height-m H] [--heading-deg DEG] [--tilt-deg DEG]";
 
 #[derive(Clone, Copy, Resource)]
 pub(super) struct GeographyOrbit {
@@ -176,6 +176,7 @@ impl Launch {
             Pose::SURFACE
         };
         let mut rivers = geography_enabled;
+        let mut morphology = RiverMorphology::Baseline;
         let mut ground_height: Option<f64> = None;
         let mut heading: Option<f64> = None;
         let mut tilt: Option<f32> = None;
@@ -227,6 +228,13 @@ impl Launch {
                         _ => return Err(format!("Expected --rivers on|off, not {value}")),
                     };
                 }
+                "--river-morphology" if geography_enabled => {
+                    morphology = match value.as_str() {
+                        "baseline" => RiverMorphology::Baseline,
+                        "wfc" => RiverMorphology::Wfc,
+                        _ => return Err(format!("Expected --river-morphology baseline|wfc, not {value}")),
+                    };
+                }
                 "--eye-height-m" if geography_enabled => {
                     let height: f64 = value.parse().map_err(|_| "Invalid eye height")?;
                     if !(height.is_finite() && height > 0.0) {
@@ -272,7 +280,7 @@ impl Launch {
                 .with_geography(geography)
                 .map_err(|error| error.to_string())?;
             if rivers {
-                planet = with_rivers(planet)?;
+                planet = with_rivers(planet, morphology)?;
             }
             if let Some(degrees) = tilt {
                 pose.tilt_deg = degrees;
@@ -301,18 +309,19 @@ impl Launch {
 
 /// Build the climate, the climate-driven river network and its terrain
 /// deformation, and carve it into the planet. Deterministic for the seed.
-fn with_rivers(planet: Planet) -> Result<Planet, String> {
+fn with_rivers(planet: Planet, morphology: RiverMorphology) -> Result<Planet, String> {
     let clock = std::time::Instant::now();
     eprintln!("Building the climate, the river network and the river terrain (about a minute)…");
     let climate = Climate::build(&planet, ClimateConfig::default()).map_err(|error| error.to_string())?;
     let climate_s = clock.elapsed().as_secs_f64();
-    let network = RiverNetwork::build_with_climate(&planet, RiverConfig::default(), &climate)
+    let config = RiverConfig { morphology, ..RiverConfig::default() };
+    let network = RiverNetwork::build_with_climate(&planet, config, &climate)
         .map_err(|error| error.to_string())?;
     drop(climate);
     let network_s = clock.elapsed().as_secs_f64() - climate_s;
     let terrain = RiverTerrain::build(&planet, Arc::new(network))?;
     eprintln!(
-        "Rivers ready in {:.1} s (climate {climate_s:.1} s, network {network_s:.1} s, terrain {:.1} s): {} stations, {:.0} MiB retained",
+        "Rivers ({morphology:?}) ready in {:.1} s (climate {climate_s:.1} s, network {network_s:.1} s, terrain {:.1} s): {} stations, {:.0} MiB retained",
         clock.elapsed().as_secs_f64(),
         clock.elapsed().as_secs_f64() - climate_s - network_s,
         terrain.stats().stations,
@@ -498,6 +507,8 @@ mod tests {
         let orbit = launch.orbit.unwrap();
         assert_eq!(orbit.latitude_deg, 90.0);
         assert_eq!(launch.pose.altitude_m, Pose::ORBIT.altitude_m);
+        assert!(parse("geography --rivers off --river-morphology wfc").is_ok());
+        assert!(parse("geography --rivers off --river-morphology sine").is_err());
         assert_eq!(
             parse("geography --view continental --rivers off")
                 .unwrap()

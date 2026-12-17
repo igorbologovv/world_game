@@ -9,10 +9,14 @@
 //! thread system keeps one opaque mesh entity per drawn tile with water at
 //! its camera-relative position; the terrain pass depth-tests against it.
 //!
-//! Coarse tiles filter channels narrower than their sample spacing out of
-//! the terrain, so the ribbon is widened to stay visible (about two pixels)
-//! and lifted above the tile's own surface where the filtered banks would
-//! bury it. Final river optics, flow and foam are later work.
+//! A tile that resolves a channel draws its water exactly at the reconciled
+//! level and leaves out sections whose channel centre stands above it, so
+//! water never drapes over banks or dry beds. Coarse tiles filter channels
+//! narrower than their sample spacing out of the terrain, so the ribbon is
+//! widened to stay visible (about two pixels) and lifted above the tile's
+//! own surface where the filtered banks would bury it. Reaches taper to a
+//! point where the river dries or begins. Final river optics, flow and foam
+//! are later work.
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -100,11 +104,19 @@ pub(super) fn build(planet: &Planet, tile: Tile, footprint_m: f64, anchor: DVec3
         (h(x, y) * (1.0 - fx) + h(x + 1, y) * fx) * (1.0 - fy) + (h(x, y + 1) * (1.0 - fx) + h(x + 1, y + 1) * fx) * fy
     };
     let mut mesh = WaterMesh { positions: Vec::new(), normals: Vec::new(), colors: Vec::new(), indices: Vec::new() };
-    // One cross-section: left, centre and right vertices at one level, above
-    // the terrain at the centre and the tile's own surface there.
-    let section = |mesh: &mut WaterMesh, p: DVec3, across: DVec3, water: f64, half: f64, rgba: [f32; 4]| {
+    // One cross-section: left, centre and right vertices at one level. A
+    // resolved channel lies at its water surface, or not at all where the
+    // ground at its centre stands above it (a dry gap); an unresolved one is
+    // lifted above the terrain at the centre and the tile's own surface.
+    let level_at = |p: DVec3, water: f64, resolved: bool| {
         let terrain = planet.sample_terrain(planet_point(p), footprint_m).surface.bed_elevation_m;
-        let level = water.max(terrain.max(bilinear(tile.local_of(p))) + lift);
+        if resolved {
+            (terrain <= water + 0.25).then_some(water)
+        } else {
+            Some(water.max(terrain.max(bilinear(tile.local_of(p))) + lift))
+        }
+    };
+    let section = |mesh: &mut WaterMesh, p: DVec3, across: DVec3, level: f64, half: f64, rgba: [f32; 4]| {
         for side in [-1.0, 0.0, 1.0] {
             let q = (p + across * (side * half / radius)).normalize();
             mesh.positions.push((q * (radius + level) - anchor).as_vec3().to_array());
@@ -158,10 +170,17 @@ pub(super) fn build(planet: &Planet, tile: Tile, footprint_m: f64, anchor: DVec3
             let length = a.angle_between(b) * radius;
             let pieces = ((length / footprint_m.max(1.0)).ceil() as usize).clamp(1, MAX_PIECES);
             let (va, vb) = (&kept[k], &kept[k + 1]);
+            // Zero-width end vertices taper the ribbon to a point.
+            let tip = |v: &igor_renderer::planet_generation::rivers::WaterVertex| if v.half_bankfull_m > 0.0 { 1.0 } else { 0.0 };
+            let (tip_a, tip_b) = (tip(va), tip(vb));
+            let resolved_bankfull = va.half_bankfull_m.max(vb.half_bankfull_m);
             let at = |t: f64| {
                 let lerp = |x: f32, y: f32| f64::from(x) + (f64::from(y) - f64::from(x)) * t;
-                let half_wet = lerp(va.half_wet_m, vb.half_wet_m);
-                let half_bankfull = lerp(va.half_bankfull_m, vb.half_bankfull_m);
+                let taper = tip_a + (tip_b - tip_a) * t;
+                // Widths of the open end of a tapered segment.
+                let (wa, wb) = (if tip_a > 0.0 { va } else { vb }, if tip_b > 0.0 { vb } else { va });
+                let half_wet = lerp(wa.half_wet_m, wb.half_wet_m);
+                let half_bankfull = lerp(wa.half_bankfull_m, wb.half_bankfull_m);
                 (
                     a.lerp(b, t).normalize(),
                     ua.lerp(ub, t),
@@ -171,11 +190,12 @@ pub(super) fn build(planet: &Planet, tile: Tile, footprint_m: f64, anchor: DVec3
                     // the shore. A narrower channel is drawn between the
                     // wetted and bankfull widths and at least a fraction of
                     // the sample spacing, so it stays visible.
-                    if half_bankfull >= footprint_m {
-                        1.1 * half_wet
-                    } else {
-                        (0.5 * (half_wet + half_bankfull)).max(MIN_HALF_WIDTH_FRACTION * footprint_m)
-                    },
+                    taper
+                        * if half_bankfull >= footprint_m {
+                            1.1 * half_wet
+                        } else {
+                            (0.5 * (half_wet + half_bankfull)).max(MIN_HALF_WIDTH_FRACTION * footprint_m)
+                        },
                     color(lerp(va.discharge_m3_s, vb.discharge_m3_s)),
                 )
             };
@@ -205,10 +225,14 @@ pub(super) fn build(planet: &Planet, tile: Tile, footprint_m: f64, anchor: DVec3
                 if t1 <= t0 {
                     continue;
                 }
+                let resolved = f64::from(resolved_bankfull) >= footprint_m;
+                let (s0, s1) = (at(t0), at(t1));
+                let (Some(level0), Some(level1)) = (level_at(s0.0, s0.2, resolved), level_at(s1.0, s1.2, resolved)) else {
+                    continue;
+                };
                 let base = mesh.positions.len() as u32;
-                for t in [t0, t1] {
-                    let (p, side, water, half, rgba) = at(t);
-                    section(&mut mesh, p, side, water, half, rgba);
+                for ((p, side, _, half, rgba), level) in [(s0, level0), (s1, level1)] {
+                    section(&mut mesh, p, side, level, half, rgba);
                 }
                 let [l0, c0, r0, l1, c1, r1] = [0, 1, 2, 3, 4, 5].map(|k| base + k);
                 mesh.indices.extend_from_slice(&[l0, c0, l1, c0, c1, l1, c0, r0, c1, r0, r1, c1]);
