@@ -638,7 +638,7 @@ mod tests {
         assert!(structural.planet.rivers().is_none());
         assert_ne!(structural.planet.coast_refinement_key(), 0);
         let ground = parse("geography --seed 42 --terrain-deformation structural-ground --hydrology off").unwrap();
-        assert_eq!(ground.planet.generation_version(), 20);
+        assert_eq!(ground.planet.generation_version(), 21);
         assert!(ground.planet.ground_detail_enabled());
         assert!(!structural.planet.ground_detail_enabled());
         assert_eq!(parse("ocean").unwrap().planet.generation_version(), 1);
