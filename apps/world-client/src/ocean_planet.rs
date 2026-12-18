@@ -23,7 +23,7 @@ use world_water::{OceanPlanetCamera, OceanPlanetPlugin};
 pub(super) const USAGE: &str = "Usage: world-client --planet ocean [--seed N] [--depth-m M] [--view surface|flight|orbit]\n\
                                world-client --planet geography [--seed N] [--depth-m M] [--view orbit|continental|regional|aerial] \
                                [--latitude-deg DEG] [--longitude-deg DEG] [--land-scale S] \
-                               [--coast-roughness S] [--archipelagos N] [--terrain-deformation multiscale|ridges] \
+                               [--coast-roughness S] [--archipelagos N] [--terrain-deformation multiscale|ridges|structural] \
                                [--hydrology on|off|watershed] [--watershed-erosion analytical|evolved] [--river-morphology baseline|wfc] [--river-routing skeleton|terrain] [--view ground --eye-height-m H] [--heading-deg DEG] [--tilt-deg DEG]";
 
 #[derive(Clone, Copy, Resource)]
@@ -287,6 +287,7 @@ impl Launch {
                     deformation = match value.as_str() {
                         "multiscale" => TerrainDeformation::Multiscale,
                         "ridges" => TerrainDeformation::RidgeProfiles,
+                        "structural" => TerrainDeformation::Structural,
                         _ => return Err(format!("Unknown terrain deformation {value}")),
                     };
                 }
@@ -624,6 +625,11 @@ mod tests {
                 .generation_version(),
             12
         );
+        let structural =
+            parse("geography --seed 42 --terrain-deformation structural --hydrology off").unwrap();
+        assert_eq!(structural.planet.generation_version(), 18);
+        assert!(structural.planet.rivers().is_none());
+        assert_ne!(structural.planet.coast_refinement_key(), 0);
         assert_eq!(parse("ocean").unwrap().planet.generation_version(), 1);
     }
 }
