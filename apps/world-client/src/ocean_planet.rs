@@ -23,7 +23,7 @@ use world_water::{OceanPlanetCamera, OceanPlanetPlugin};
 pub(super) const USAGE: &str = "Usage: world-client --planet ocean [--seed N] [--depth-m M] [--view surface|flight|orbit]\n\
                                world-client --planet geography [--seed N] [--depth-m M] [--view orbit|continental|regional|aerial] \
                                [--latitude-deg DEG] [--longitude-deg DEG] [--land-scale S] \
-                               [--coast-roughness S] [--archipelagos N] [--terrain-deformation multiscale|ridges|structural] \
+                               [--coast-roughness S] [--archipelagos N] [--terrain-deformation multiscale|ridges|structural|structural-ground] \
                                [--hydrology on|off|watershed] [--watershed-erosion analytical|evolved] [--river-morphology baseline|wfc] [--river-routing skeleton|terrain] [--view ground --eye-height-m H] [--heading-deg DEG] [--tilt-deg DEG]";
 
 #[derive(Clone, Copy, Resource)]
@@ -173,6 +173,7 @@ impl Launch {
         let mut config = PlanetConfig::default();
         let mut geography = GeographyConfig::default();
         let mut deformation = TerrainDeformation::default();
+        let mut ground_detail = false;
         let mut orbit = GeographyOrbit {
             latitude_deg: 15.0,
             longitude_deg: 0.0,
@@ -284,10 +285,11 @@ impl Launch {
                     tilt = Some(degrees);
                 }
                 "--terrain-deformation" if geography_enabled => {
+                    ground_detail = value == "structural-ground";
                     deformation = match value.as_str() {
                         "multiscale" => TerrainDeformation::Multiscale,
                         "ridges" => TerrainDeformation::RidgeProfiles,
-                        "structural" => TerrainDeformation::Structural,
+                        "structural" | "structural-ground" => TerrainDeformation::Structural,
                         _ => return Err(format!("Unknown terrain deformation {value}")),
                     };
                 }
@@ -305,8 +307,12 @@ impl Launch {
             }
             planet = planet
                 .with_terrain_deformation(deformation)
+                .with_ground_detail(ground_detail)
                 .with_geography(geography)
                 .map_err(|error| error.to_string())?;
+            if ground_detail && !matches!(hydrology, HydrologyMode::Off) {
+                return Err("structural-ground is a terrain-only experiment; pass --hydrology off".into());
+            }
             match hydrology {
                 HydrologyMode::On => planet = with_rivers(planet, morphology, routing)?,
                 HydrologyMode::Watershed => planet = with_watershed(planet, watershed_erosion)?,
@@ -322,7 +328,8 @@ impl Launch {
                 let (radial, _, _) = orbit.axes();
                 let point = PlanetPoint::from_cartesian(igor_renderer::glam::DVec3::from_array(radial.to_array()))
                     .ok_or("Invalid target")?;
-                let surface = planet.sample_terrain(point, 2.6).surface;
+                let footprint = if planet.ground_detail_enabled() { 0.65 } else { 2.6 };
+                let surface = planet.sample_terrain(point, footprint).surface;
                 let ground = if surface.marine { surface.bed_elevation_m.max(0.0) } else { surface.bed_elevation_m };
                 pose.altitude_m = ground + height;
                 pose.tilt_deg = tilt.unwrap_or(-6.0);
@@ -630,6 +637,10 @@ mod tests {
         assert_eq!(structural.planet.generation_version(), 18);
         assert!(structural.planet.rivers().is_none());
         assert_ne!(structural.planet.coast_refinement_key(), 0);
+        let ground = parse("geography --seed 42 --terrain-deformation structural-ground --hydrology off").unwrap();
+        assert_eq!(ground.planet.generation_version(), 19);
+        assert!(ground.planet.ground_detail_enabled());
+        assert!(!structural.planet.ground_detail_enabled());
         assert_eq!(parse("ocean").unwrap().planet.generation_version(), 1);
     }
 }

@@ -44,6 +44,8 @@ use world_core::runtime::PlanetFixedCamera;
 
 /// Finest subdivision, about 2.6 m between samples on the production planet.
 const MAX_LEVEL: u8 = 17;
+/// Opt-in local ground geometry: nominal 0.65 m spacing.
+const GROUND_MAX_LEVEL: u8 = 19;
 /// Leaves of the quadtree, visible or not. A drawn tile is 2·GRID² GPU
 /// regions, and one indirect dispatch takes at most 65535·256/16 of them.
 const MAX_LEAVES: usize = 1_200;
@@ -186,13 +188,14 @@ fn plan(
     pending: &dyn Fn(Tile) -> bool,
     splitting: usize,
     budget: usize,
+    max_level: u8,
 ) -> Plan {
     let errors: HashMap<Tile, f64> = tree
         .leaves()
         .map(|(tile, node, _)| (tile, view.error(tile, node, radius)))
         .collect();
     let wants = |tile: Tile| {
-        tile.level() < MAX_LEVEL && errors.get(&tile).is_some_and(|&error| error > SPLIT_PIXELS)
+        tile.level() < max_level && errors.get(&tile).is_some_and(|&error| error > SPLIT_PIXELS)
     };
     let mut wanted: Vec<(f64, Tile)> = errors
         .iter()
@@ -622,6 +625,7 @@ fn stream_tiles(
         &|tile| jobs.contains_key(&tile),
         splitting,
         MAX_LEAVES,
+        if terrain.planet.ground_detail_enabled() { GROUND_MAX_LEVEL } else { MAX_LEVEL },
     );
     for &parent in &plan.merges {
         if let Some(children) = terrain.tree.merge_retaining(parent) {
@@ -850,7 +854,7 @@ mod tests {
     /// Converge the quadtree for a view with synchronous jobs.
     fn converge(tree: &mut Quadtree, view: &View, budget: usize) -> usize {
         for round in 0.. {
-            let plan = plan(tree, view, RADIUS, &|_| false, 0, budget);
+            let plan = plan(tree, view, RADIUS, &|_| false, 0, budget, MAX_LEVEL);
             if plan.merges.is_empty() && plan.splits.is_empty() {
                 return round;
             }
