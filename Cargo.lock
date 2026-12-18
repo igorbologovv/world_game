@@ -3619,6 +3619,7 @@ dependencies = [
  "glam 0.27.0",
  "gltf",
  "image",
+ "noise",
  "wgpu",
 ]
 

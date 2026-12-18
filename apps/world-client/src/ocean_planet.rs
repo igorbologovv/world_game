@@ -23,7 +23,7 @@ use world_water::{OceanPlanetCamera, OceanPlanetPlugin};
 pub(super) const USAGE: &str = "Usage: world-client --planet ocean [--seed N] [--depth-m M] [--view surface|flight|orbit]\n\
                                world-client --planet geography [--seed N] [--depth-m M] [--view orbit|continental|regional|aerial] \
                                [--latitude-deg DEG] [--longitude-deg DEG] [--land-scale S] \
-                               [--coast-roughness S] [--archipelagos N] [--terrain-deformation multiscale|ridges|structural|structural-ground|constructive|constructive-ground] \
+                               [--coast-roughness S] [--archipelagos N] [--terrain-deformation multiscale|ridges|structural|structural-ground|constructive|constructive-ground|legacy] \
                                [--hydrology on|off|watershed] [--watershed-erosion analytical|evolved] [--river-morphology baseline|wfc] [--river-routing skeleton|terrain] [--view ground --eye-height-m H] [--heading-deg DEG] [--tilt-deg DEG]";
 
 #[derive(Clone, Copy, Resource)]
@@ -291,6 +291,7 @@ impl Launch {
                         "ridges" => TerrainDeformation::RidgeProfiles,
                         "structural" | "structural-ground" => TerrainDeformation::Structural,
                         "constructive" | "constructive-ground" => TerrainDeformation::Constructive,
+                        "legacy" => TerrainDeformation::Legacy,
                         _ => return Err(format!("Unknown terrain deformation {value}")),
                     };
                 }
@@ -305,6 +306,9 @@ impl Launch {
                 return Err(
                     "Orbit latitude must be in [-90, 90] and longitude in [-180, 180]".into(),
                 );
+            }
+            if deformation == TerrainDeformation::Legacy && !matches!(hydrology, HydrologyMode::Off) {
+                return Err("legacy terrain is a terrain-only experiment; pass --hydrology off".into());
             }
             planet = planet
                 .with_terrain_deformation(deformation)
@@ -578,6 +582,18 @@ mod tests {
                 assert!(a.river_water.is_none());
             }
         }
+    }
+
+    #[test]
+    fn legacy_launch_disables_hydrology_and_uses_ground_lod() {
+        let parse = |args: &str| Launch::parse(args.split_whitespace().map(str::to_owned));
+        let launch = parse("geography --seed 42 --terrain-deformation legacy --hydrology off").unwrap();
+        assert_eq!(launch.planet.generation_version(), 24);
+        assert!(launch.planet.ground_detail_enabled());
+        assert!(launch.planet.rivers().is_none());
+        assert!(launch.planet.watershed_pilot().is_none());
+        assert_ne!(launch.planet.coast_refinement_key(), 0);
+        assert!(parse("geography --terrain-deformation legacy --hydrology on").is_err());
     }
 
     #[test]
