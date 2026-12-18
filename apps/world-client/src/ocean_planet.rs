@@ -23,7 +23,7 @@ use world_water::{OceanPlanetCamera, OceanPlanetPlugin};
 pub(super) const USAGE: &str = "Usage: world-client --planet ocean [--seed N] [--depth-m M] [--view surface|flight|orbit]\n\
                                world-client --planet geography [--seed N] [--depth-m M] [--view orbit|continental|regional|aerial] \
                                [--latitude-deg DEG] [--longitude-deg DEG] [--land-scale S] \
-                               [--coast-roughness S] [--archipelagos N] [--terrain-deformation multiscale|ridges|structural|structural-ground] \
+                               [--coast-roughness S] [--archipelagos N] [--terrain-deformation multiscale|ridges|structural|structural-ground|constructive|constructive-ground] \
                                [--hydrology on|off|watershed] [--watershed-erosion analytical|evolved] [--river-morphology baseline|wfc] [--river-routing skeleton|terrain] [--view ground --eye-height-m H] [--heading-deg DEG] [--tilt-deg DEG]";
 
 #[derive(Clone, Copy, Resource)]
@@ -285,11 +285,12 @@ impl Launch {
                     tilt = Some(degrees);
                 }
                 "--terrain-deformation" if geography_enabled => {
-                    ground_detail = value == "structural-ground";
+                    ground_detail = matches!(value.as_str(), "structural-ground" | "constructive-ground");
                     deformation = match value.as_str() {
                         "multiscale" => TerrainDeformation::Multiscale,
                         "ridges" => TerrainDeformation::RidgeProfiles,
                         "structural" | "structural-ground" => TerrainDeformation::Structural,
+                        "constructive" | "constructive-ground" => TerrainDeformation::Constructive,
                         _ => return Err(format!("Unknown terrain deformation {value}")),
                     };
                 }
@@ -312,6 +313,9 @@ impl Launch {
                 .map_err(|error| error.to_string())?;
             if ground_detail && !matches!(hydrology, HydrologyMode::Off) {
                 return Err("structural-ground is a terrain-only experiment; pass --hydrology off".into());
+            }
+            if deformation == TerrainDeformation::Constructive && !matches!(hydrology, HydrologyMode::Off) {
+                return Err("constructive mountains are a terrain-only experiment; pass --hydrology off".into());
             }
             match hydrology {
                 HydrologyMode::On => planet = with_rivers(planet, morphology, routing)?,
@@ -641,6 +645,13 @@ mod tests {
         assert_eq!(ground.planet.generation_version(), 21);
         assert!(ground.planet.ground_detail_enabled());
         assert!(!structural.planet.ground_detail_enabled());
+        let constructive =
+            parse("geography --seed 42 --terrain-deformation constructive-ground --hydrology off").unwrap();
+        assert_eq!(constructive.planet.generation_version(), 23);
+        assert!(constructive.planet.ground_detail_enabled());
+        assert!(constructive.planet.constructive_stats().is_some_and(|stats| stats.kinds[2] > 0));
+        assert_ne!(constructive.planet.output_namespace(), ground.planet.output_namespace());
+        assert!(parse("geography --seed 42 --terrain-deformation constructive").is_err());
         assert_eq!(parse("ocean").unwrap().planet.generation_version(), 1);
     }
 }
