@@ -94,7 +94,10 @@ fn color(discharge_m3_s: f64) -> [f32; 4] {
 /// `heights` are the tile's sampled grid elevations, row-major.
 pub(super) fn build(planet: &Planet, tile: Tile, footprint_m: f64, anchor: DVec3, heights: &[f64]) -> Option<Arc<WaterMesh>> {
     if let Some(water) = planet.regional_water() {
-        return regional::build(water, tile, footprint_m, anchor, heights).map(Arc::new);
+        let hydraulic_surface = planet.regional_erosion().is_some_and(|erosion| {
+            erosion.config().algorithm == igor_renderer::planet_generation::surface_water::erosion::ErosionAlgorithm::Coupled
+        });
+        return regional::build(water, tile, footprint_m, anchor, heights, hydraulic_surface).map(Arc::new);
     }
     let rivers = planet.rivers();
     let pilot = planet.watershed_pilot();

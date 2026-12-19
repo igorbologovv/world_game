@@ -56,6 +56,39 @@ fn clip(polygon: &mut Vec<Vertex>, scratch: &mut Vec<Vertex>, distance: impl Fn(
     std::mem::swap(polygon, scratch);
 }
 
+// Reconstruct each shoreline on its shared simulation edge using the wet
+// endpoint's hydraulic head. A dry bank contributes its bed to the
+// intersection test, never a water-surface height. Adjacent triangles
+// therefore agree even when a dry cell is many meters above the water.
+fn hydraulic_shore(triangle: [Vertex; 3], polygon: &mut Vec<Vertex>) {
+    polygon.clear();
+    let mut previous = triangle[2];
+    for current in triangle {
+        let p_wet = previous.depth >= WET_DEPTH_M;
+        let c_wet = current.depth >= WET_DEPTH_M;
+        if p_wet != c_wet {
+            let (wet, dry) = if p_wet {
+                (previous, current)
+            } else {
+                (current, previous)
+            };
+            let bank = dry.stage - dry.depth;
+            let bank_depth = (wet.stage - bank).min(dry.depth.min(WET_DEPTH_M - 1e-9));
+            let t = (wet.depth - WET_DEPTH_M) / (wet.depth - bank_depth);
+            polygon.push(Vertex {
+                local: wet.local.lerp(dry.local, t),
+                depth: WET_DEPTH_M,
+                stage: wet.stage,
+                discharge: wet.discharge,
+            });
+        }
+        if c_wet {
+            polygon.push(current);
+        }
+        previous = current;
+    }
+}
+
 // Same diagonal and vertex elevations as the terrain tile, for showing the
 // simulated wet footprint over coarse terrain that cannot resolve its bed.
 fn tile_height(heights: &[f64], local: DVec2) -> f64 {
@@ -80,6 +113,7 @@ pub(super) fn build(
     footprint_m: f64,
     anchor: DVec3,
     heights: &[f64],
+    hydraulic_surface: bool,
 ) -> Option<WaterMesh> {
     if footprint_m > MAX_FOOTPRINT_M {
         return None;
@@ -110,7 +144,11 @@ pub(super) fn build(
     // lift. At resolved LODs the mesh uses the stored absolute water stages.
     // At coarse LODs it displays the same wet footprint and depth against the
     // tile's filtered ground, which would otherwise bury narrow streams.
-    let coarse = (footprint_m / SPACING_M - 1.0).clamp(0.0, 1.0);
+    let coarse = if hydraulic_surface {
+        0.0
+    } else {
+        (footprint_m / SPACING_M - 1.0).clamp(0.0, 1.0)
+    };
     let lift = 0.3 + 0.03 * footprint_m;
     let mut mesh = WaterMesh {
         positions: Vec::new(),
@@ -148,9 +186,14 @@ pub(super) fn build(
                 [[0, 2, 3], [0, 3, 1]]
             };
             for triangle in triangles {
-                polygon.clear();
-                polygon.extend(triangle.map(|i| corners[i]));
-                clip(&mut polygon, &mut scratch, |v| v.depth - WET_DEPTH_M);
+                let vertices = triangle.map(|i| corners[i]);
+                if hydraulic_surface {
+                    hydraulic_shore(vertices, &mut polygon);
+                } else {
+                    polygon.clear();
+                    polygon.extend(vertices);
+                    clip(&mut polygon, &mut scratch, |v| v.depth - WET_DEPTH_M);
+                }
                 clip(&mut polygon, &mut scratch, |v| v.local.x);
                 clip(&mut polygon, &mut scratch, |v| 1.0 - v.local.x);
                 clip(&mut polygon, &mut scratch, |v| v.local.y);
@@ -192,6 +235,51 @@ pub(super) fn build(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dry_bank_does_not_raise_hydraulic_surface() {
+        let wet = Vertex {
+            local: DVec2::ZERO,
+            depth: 0.2,
+            stage: 100.2,
+            discharge: 1.0,
+        };
+        let bank = Vertex {
+            local: DVec2::X,
+            depth: 0.0,
+            stage: 140.0,
+            discharge: 0.0,
+        };
+        let other_bank = Vertex {
+            local: DVec2::Y,
+            depth: 0.0,
+            stage: 120.0,
+            discharge: 0.0,
+        };
+        let mut polygon = Vec::new();
+        hydraulic_shore([wet, bank, other_bank], &mut polygon);
+        assert_eq!(polygon.len(), 3);
+        assert!(polygon.iter().all(|v| v.stage == wet.stage));
+        assert!(polygon.iter().all(|v| v.local.length() < 0.01));
+        // Sharing the same bank edge from a different triangle produces
+        // exactly the same shoreline point.
+        let mut adjacent = Vec::new();
+        hydraulic_shore(
+            [
+                bank,
+                wet,
+                Vertex {
+                    local: -DVec2::Y,
+                    ..other_bank
+                },
+            ],
+            &mut adjacent,
+        );
+        assert_eq!(
+            polygon.iter().find(|v| v.local.x > 0.0).unwrap().local,
+            adjacent.iter().find(|v| v.local.x > 0.0).unwrap().local
+        );
+    }
 
     #[test]
     fn wet_contour_and_tile_clip_interpolate_stage() {

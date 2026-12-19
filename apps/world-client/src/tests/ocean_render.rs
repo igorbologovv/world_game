@@ -986,13 +986,13 @@ fn regional_surface_water() {
 #[test]
 #[ignore = "requires a Vulkan adapter and the regional erosion snapshot"]
 fn regional_erosion_render() {
-    use crate::ocean_planet;
+    use crate::ocean_planet::{self, GeographyOrbit, Pose};
     use igor_renderer::planet_generation::{surface_water, PlanetPoint};
     use world_terrain::OrbitalGeographyResidency;
 
     let launch = |hydrology| ocean_planet::Launch::parse([
         "geography", "--seed", "42", "--terrain-deformation", "legacy",
-        "--erosion-iterations", "4", "--erosion-time-scale", "40",
+        "--erosion-iterations", "20", "--erosion-time-scale", "40",
         "--hydrology", hydrology, "--view", "ground", "--eye-height-m", "28000",
         "--tilt-deg", "-90", "--latitude-deg", "44.759469", "--longitude-deg", "140.132351",
     ].map(str::to_owned).into_iter()).unwrap();
@@ -1002,7 +1002,7 @@ fn regional_erosion_render() {
     assert!(dry.planet.regional_water().is_none());
     assert!(wet.planet.regional_water().is_some());
     assert_eq!(dry.planet.regional_erosion().unwrap().stats(), evolved.stats());
-    let water = evolved.water();
+    let water = evolved.water().clone();
     let mut changed = 0;
     for y in (0..surface_water::SIDE).step_by(100) {
         for x in (0..surface_water::SIDE).step_by(100) {
@@ -1019,6 +1019,7 @@ fn regional_erosion_render() {
     assert!(water.persistent_mask().unwrap().iter().any(|&v| v == 1));
     assert!(water.persistent_mask().unwrap().iter().any(|&v| v == 0));
     drop(dry);
+    let wet_planet = wet.planet.clone();
     let (mut app, target) = new_planet_app(wet);
     let start = std::time::Instant::now();
     loop {
@@ -1031,7 +1032,24 @@ fn regional_erosion_render() {
         }
         assert!(start.elapsed() < Duration::from_secs(180), "evolved terrain never settled");
     }
-    capture(&mut app, &target, Path::new(WORKSPACE_ROOT).join("target/regional-erosion.png"));
+    capture(&mut app, &target, Path::new(WORKSPACE_ROOT).join("target/regional-erosion-coupled-20.png"));
+    // Inspect an actual flowing cell near the survey center from an oblique,
+    // ground-adjacent view, where the old water triangles were most evident.
+    let p = PlanetPoint::from_cartesian(water.direction(990.0, 1059.0)).unwrap();
+    let ground = wet_planet.sample(p).bed_elevation_m;
+    app.insert_resource(GeographyOrbit { latitude_deg: 44.769527, longitude_deg: 140.130089 });
+    app.insert_resource(Pose { altitude_m: ground + 350.0, tilt_deg: -25.0, heading_deg: Some(185.0) });
+    let start = std::time::Instant::now();
+    loop {
+        render_frame(&mut app);
+        let residency = app.world().resource::<OrbitalGeographyResidency>();
+        if residency.ready {
+            assert!(residency.water_tiles > 0);
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(180), "close evolved terrain never settled");
+    }
+    capture(&mut app, &target, Path::new(WORKSPACE_ROOT).join("target/regional-erosion-coupled-20-close.png"));
 }
 
 #[test]

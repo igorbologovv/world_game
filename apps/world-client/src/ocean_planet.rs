@@ -14,7 +14,7 @@ use bevy::{
 use igor_renderer::planet_generation::{
     climate::{Climate, ClimateConfig},
     rivers::{RiverConfig, RiverMorphology, RiverNetwork, RiverRouting, RiverTerrain, WatershedErosion, WatershedPilot},
-    surface_water::erosion::ErosionConfig,
+    surface_water::erosion::{ErosionAlgorithm, ErosionConfig},
     GeographyConfig, Planet, PlanetConfig, PlanetPoint, TerrainDeformation,
 };
 use std::sync::Arc;
@@ -25,7 +25,7 @@ pub(super) const USAGE: &str = "Usage: world-client --planet ocean [--seed N] [-
                                world-client --planet geography [--seed N] [--depth-m M] [--view orbit|continental|regional|aerial] \
                                [--latitude-deg DEG] [--longitude-deg DEG] [--land-scale S] \
                                [--coast-roughness S] [--archipelagos N] [--terrain-deformation multiscale|ridges|structural|structural-ground|constructive|constructive-ground|legacy] \
-                               [--hydrology on|off|watershed|regional-water] [--erosion-iterations N] [--erosion-time-scale F] [--watershed-erosion analytical|evolved] [--river-morphology baseline|wfc] [--river-routing skeleton|terrain] [--view ground --eye-height-m H] [--heading-deg DEG] [--tilt-deg DEG]";
+                               [--hydrology on|off|watershed|regional-water] [--erosion-iterations N] [--erosion-time-scale F] [--erosion-algorithm coupled|reference] [--watershed-erosion analytical|evolved] [--river-morphology baseline|wfc] [--river-routing skeleton|terrain] [--view ground --eye-height-m H] [--heading-deg DEG] [--tilt-deg DEG]";
 
 #[derive(Clone, Copy, Resource)]
 pub(super) struct GeographyOrbit {
@@ -249,6 +249,13 @@ impl Launch {
                 }
                 "--erosion-iterations" if geography_enabled => {
                     erosion.iterations = value.parse().map_err(|_| "Invalid erosion iteration count")?;
+                }
+                "--erosion-algorithm" if geography_enabled => {
+                    erosion.algorithm = match value.as_str() {
+                        "coupled" => ErosionAlgorithm::Coupled,
+                        "reference" => ErosionAlgorithm::Reference,
+                        _ => return Err("Expected --erosion-algorithm coupled|reference".into()),
+                    };
                 }
                 "--erosion-time-scale" if geography_enabled => {
                     erosion.time_scale = value.parse().map_err(|_| "Invalid erosion time scale")?;
