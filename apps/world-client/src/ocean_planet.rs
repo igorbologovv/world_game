@@ -25,7 +25,7 @@ use world_water::{OceanPlanetCamera, OceanPlanetPlugin};
 pub(super) const USAGE: &str = "Usage: world-client --planet ocean [--seed N] [--depth-m M] [--view surface|flight|orbit]\n\
                                world-client --planet geography [--seed N] [--depth-m M] [--view orbit|continental|regional|aerial] \
                                [--latitude-deg DEG] [--longitude-deg DEG] [--land-scale S] \
-                               [--coast-roughness S] [--archipelagos N] [--terrain-deformation multiscale|ridges|structural|structural-ground|constructive|constructive-ground|legacy] \
+                               [--coast-roughness S] [--archipelagos N] [--terrain-deformation multiscale|ridges|structural|structural-ground|constructive|constructive-ground|legacy|revised] \
                                [--hydrology on|off|watershed|regional-water|global] [--erosion-iterations N] [--erosion-time-scale F] [--rainfall-multiplier F] [--erosion-algorithm coupled|reference] [--watershed-erosion analytical|evolved] [--river-morphology baseline|wfc] [--river-routing skeleton|terrain] [--view ground --eye-height-m H] [--heading-deg DEG] [--tilt-deg DEG]";
 
 #[derive(Clone, Copy, Resource)]
@@ -320,6 +320,7 @@ impl Launch {
                         "structural" | "structural-ground" => TerrainDeformation::Structural,
                         "constructive" | "constructive-ground" => TerrainDeformation::Constructive,
                         "legacy" => TerrainDeformation::Legacy,
+                        "revised" => TerrainDeformation::Revised,
                         _ => return Err(format!("Unknown terrain deformation {value}")),
                     };
                 }
@@ -340,8 +341,13 @@ impl Launch {
             {
                 return Err("legacy terrain supports --hydrology off, regional-water or global".into());
             }
-            if matches!(hydrology, HydrologyMode::Global) && deformation != TerrainDeformation::Legacy {
-                return Err("global hydrology requires --terrain-deformation legacy".into());
+            if deformation == TerrainDeformation::Revised && !matches!(hydrology, HydrologyMode::Off | HydrologyMode::Global) {
+                return Err("revised terrain supports --hydrology off or global".into());
+            }
+            if matches!(hydrology, HydrologyMode::Global)
+                && !matches!(deformation, TerrainDeformation::Legacy | TerrainDeformation::Revised)
+            {
+                return Err("global hydrology requires --terrain-deformation legacy or revised".into());
             }
             if matches!(hydrology, HydrologyMode::RegionalWater) && deformation != TerrainDeformation::Legacy {
                 return Err("regional-water requires --terrain-deformation legacy".into());
@@ -703,6 +709,11 @@ mod tests {
         assert!(parse("geography --hydrology global").is_err());
         assert!(parse("geography --terrain-deformation structural --hydrology global").is_err());
         assert!(parse("ocean --hydrology global").is_err());
+        // Revised terrain: the corrected legacy bake, with or without global drainage.
+        let revised = parse("geography --seed 42 --terrain-deformation revised --hydrology off").unwrap();
+        assert_eq!(revised.planet.generation_version(), 25);
+        assert!(revised.planet.ground_detail_enabled());
+        assert!(parse("geography --terrain-deformation revised --hydrology regional-water").is_err());
     }
 
     #[test]
