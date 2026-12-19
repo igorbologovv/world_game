@@ -15,6 +15,8 @@ IGOR_METRICS_TERRAIN=revised cargo test --release --lib seed_42_terrain_closure 
 # Phase 4 onward: evolve the landscape first (cached after the first run)
 IGOR_METRICS_EVOLUTION=1 cargo test --release --lib seed_42_terrain_metrics -- --ignored --nocapture
 IGOR_METRICS_EVOLUTION=1 cargo test --release --lib seed_42_terrain_closure -- --ignored --nocapture
+# Phase 6: the river network of the evolved planet
+cargo test --release --lib seed_42_global_rivers -- --ignored --nocapture
 ```
 
 The second test needs no climate. It measures ground-level closure: the
@@ -341,3 +343,93 @@ cache key, because its water comes from the same code.
   corrected terrain already re-evaluates it.
 - Glacier discharge is still 19 % of runoff. It follows from the remaining
   high terrain and the 2,000 mm glacier limit, not from a conversion error.
+
+## Phase 6: river rendering
+
+`GlobalRivers` (`hydrology/global/rivers.rs`) turns the routed drainage into
+drawn rivers. The client builds it whenever `--hydrology global` is
+selected, after the global hydrology is attached, so it follows the final
+terrain: evolved, and regionally eroded if requested. The network takes
+about 9 s to build for seed 42 and is not cached.
+
+**Network.** The network is the routed drainage itself:
+- Every cell with a mean discharge of at least 10 m³/s drains along its
+  receiver.
+- Every overflowing lake leaves through its spill edge, carrying the lake's
+  outflow.
+- Cells inundated by a lake are lake water, not river.
+
+Edges join into reaches between headwaters, confluences, lake inflows,
+lake outflows and mouths.
+
+**Centrelines.**
+- Each node snaps to the lowest ground within 5 km of its cell centre.
+  Nodes are shared, so tributaries meet their trunk exactly.
+- Between nodes, a least-cost path crosses a 10 km corridor on a 600 m
+  grid. Ground above the edge's lower node costs one extra step per 50 m,
+  so the river takes the valley floor and the lowest pass.
+- Paths are smoothed along whole reaches, keeping confluences, lake shores
+  and mouths fixed.
+- Each river ends at the shore of the lake or sea it enters, or starts at
+  the shore of the lake it leaves. The sea here is the fine coastline, not
+  the coarse grid's: a river that reaches the sea between grid cells ends
+  there as a mouth and does not continue offshore.
+
+**Profiles.**
+- Channel width is `4.8 Q^0.5` and depth `0.27 Q^0.39`.
+- The bed is the least-squares non-increasing fit of the ground a channel
+  depth below it, sampled at 650 m. It cuts rises and fills hollows in
+  balance, and never stands above the bed arriving from upstream.
+- The water surface lies one depth above the bed:
+  - It is held at the stage where a river leaves or enters a lake, and at
+    sea level at a mouth.
+  - Backwater raises a river to the level of the water it enters.
+  - No water surface or bed rises downstream (checked over the whole
+    network).
+
+**Terrain.** `Planet::with_global_rivers` grades the ground to the bed in
+every terrain query:
+- Across the channel, the ground is cut to the bed or filled up to it.
+- Over a bank width, the ground blends back to its native height.
+- Where a cut is deep, the walls are never steeper than the 0.6 threshold
+  slope of the landscape evolution, so the cut leaves a gorge.
+- The grading fades out between a quarter and one times the channel's
+  influence radius (half-width plus bank or gorge wall). The banks widen
+  by the footprint, so a tile mesh samples the channel smoothly or not at
+  all.
+
+**Drawing.** The ribbon builder of the legacy rivers was factored out and
+now draws both networks. A tile that resolves a channel draws it at its
+water surface, and leaves gaps where the ground stands above that surface.
+A coarser tile lifts the ribbon above its filtered ground, as before.
+Lakes are drawn as in Phase 5.
+
+| Seed-42 river network (evolved terrain) | Value |
+|---|---|
+| Edges / reaches / vertices | 68,046 / 31,583 / 1,255,633 |
+| Length | 748,700 km |
+| Mouths / lake inflows / lake outflows | 2,863 / 6,419 / 1,399 |
+| Bed cut below the 650 m ground, p50 / p90 / p99 / max | 18 / 488 / 1,140 / 3,328 m |
+| Bed fill above the 650 m ground, p99 | 371 m |
+
+**What the cuts show.** Most rivers lie in their valleys: the median cut
+is 18 m. The long tail comes from places where 10.4 km routing crosses
+ridges finer than its grid. Within its 10 km corridor, a centreline finds
+no lower way around such a ridge, so the river cuts an antecedent gorge
+through it. This is a limit of the routing resolution, which the phase was
+not allowed to raise, not an error in the drawing. The gorges at least
+keep a physical wall slope and a continuous water surface.
+
+**Metrics.** The table's terrain and water metrics are unchanged by this
+phase. The grading fades out at footprints of the channel's influence
+radius, at most a few kilometres for the deepest gorges, so the 10.4 km
+drainage grid does not see it. The closure test also runs without rivers.
+
+**Tests.**
+- Profiles never rise downstream.
+- Valley rivers follow the valley floor.
+- Channels carve only at footprints that resolve them.
+- Outflows start and inflows end at the lake stage.
+- Ridge crossings leave gorges no steeper than the wall slope.
+- Rivers end at a fine coast that the drainage grid missed.
+- The segment index covers the antimeridian.

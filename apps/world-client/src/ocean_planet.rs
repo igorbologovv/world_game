@@ -13,7 +13,7 @@ use bevy::{
 };
 use igor_renderer::planet_generation::{
     climate::{Climate, ClimateConfig},
-    hydrology::global::{EvolutionConfig, GlobalConfig, GlobalHydrology, LandscapeEvolution},
+    hydrology::global::{EvolutionConfig, GlobalConfig, GlobalHydrology, GlobalRiverConfig, GlobalRivers, LandscapeEvolution},
     rivers::{RiverConfig, RiverMorphology, RiverNetwork, RiverRouting, RiverTerrain, WatershedErosion, WatershedPilot},
     surface_water::erosion::{ErosionAlgorithm, ErosionConfig},
     GeographyConfig, Planet, PlanetConfig, PlanetPoint, TerrainDeformation,
@@ -414,7 +414,25 @@ impl Launch {
                         .join("../../.igor-cache/regional-water");
                     planet = planet.with_regional_water(&cache)?;
                 }
-                HydrologyMode::Global => planet = planet.with_global_hydrology(global.expect("built above")),
+                HydrologyMode::Global => {
+                    let global = global.expect("built above");
+                    planet = planet.with_global_hydrology(global.clone());
+                    // Rivers are drawn on the final terrain, regional
+                    // erosion included.
+                    let clock = std::time::Instant::now();
+                    let rivers = GlobalRivers::build(&planet, &global, GlobalRiverConfig::default())?;
+                    let stats = rivers.stats();
+                    eprintln!(
+                        "Global rivers in {:.1} s: {} reaches, {:.0} km, {} mouths, {} lake inflows, {} lake outflows",
+                        clock.elapsed().as_secs_f64(),
+                        stats.reaches,
+                        stats.length_m / 1e3,
+                        stats.mouths,
+                        stats.lake_inflows,
+                        stats.lake_outflows
+                    );
+                    planet = planet.with_global_rivers(Arc::new(rivers));
+                }
                 HydrologyMode::Off => {
                     eprintln!("Inland water display off.");
                 }

@@ -25,7 +25,11 @@
 //! tile's vertex grid wherever a lake's region covers a quad holding terrain
 //! below the level; the depth test against the terrain draws the shore.
 //! Lakes of the global hydrology are drawn the same way at their steady
-//! stage; its rivers have no centerlines and are not drawn.
+//! stage. Its rivers ([`igor_renderer::planet_generation::hydrology::global::GlobalRivers`])
+//! follow the routed drainage on graded channels that the terrain carves,
+//! and are drawn as the same ribbons as the legacy planetary rivers: at
+//! their water surface where the tile resolves the channel, lifted above
+//! the filtered ground where it does not.
 
 mod regional;
 mod watershed;
@@ -101,16 +105,6 @@ pub(super) fn build(planet: &Planet, tile: Tile, footprint_m: f64, anchor: DVec3
         });
         return regional::build(water, tile, footprint_m, anchor, heights, hydraulic_surface).map(Arc::new);
     }
-    if let Some(global) = planet.global_hydrology() {
-        let mut mesh = WaterMesh { positions: Vec::new(), normals: Vec::new(), colors: Vec::new(), indices: Vec::new() };
-        global_lakes(global, planet.sea_level_radius_m(), tile, anchor, heights, &mut mesh);
-        return (!mesh.indices.is_empty()).then(|| Arc::new(mesh));
-    }
-    let rivers = planet.rivers();
-    let pilot = planet.watershed_pilot();
-    if rivers.is_none() && pilot.is_none() {
-        return None;
-    }
     let radius = planet.sea_level_radius_m();
     let center = tile.direction(DVec2::splat(0.5));
     let cap_m = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)]
@@ -118,6 +112,20 @@ pub(super) fn build(planet: &Planet, tile: Tile, footprint_m: f64, anchor: DVec3
         .into_iter()
         .fold(0.0, f64::max)
         + 2.0 * footprint_m;
+    if let Some(global) = planet.global_hydrology() {
+        let mut mesh = WaterMesh { positions: Vec::new(), normals: Vec::new(), colors: Vec::new(), indices: Vec::new() };
+        if let Some(rivers) = planet.global_rivers() {
+            let reaches = rivers.water_reaches(glam(center), cap_m, MIN_BANKFULL_FRACTION * footprint_m);
+            ribbons(planet, tile, footprint_m, anchor, heights, &reaches, &mut mesh);
+        }
+        global_lakes(global, radius, tile, anchor, heights, &mut mesh);
+        return (!mesh.indices.is_empty()).then(|| Arc::new(mesh));
+    }
+    let rivers = planet.rivers();
+    let pilot = planet.watershed_pilot();
+    if rivers.is_none() && pilot.is_none() {
+        return None;
+    }
     if let Some(pilot) = pilot {
         let min_width = watershed::MIN_BANKFULL_FRACTION * footprint_m;
         let reaches = pilot.water_reaches(glam(center), cap_m, min_width);
@@ -130,6 +138,25 @@ pub(super) fn build(planet: &Planet, tile: Tile, footprint_m: f64, anchor: DVec3
     if reaches.is_empty() && !has_lakes {
         return None;
     }
+    let mut mesh = WaterMesh { positions: Vec::new(), normals: Vec::new(), colors: Vec::new(), indices: Vec::new() };
+    ribbons(planet, tile, footprint_m, anchor, heights, &reaches, &mut mesh);
+    if has_lakes {
+        lakes(planet, tile, anchor, heights, &mut mesh);
+    }
+    (!mesh.indices.is_empty()).then(|| Arc::new(mesh))
+}
+
+/// River ribbons of `reaches` inside the tile, clipped at its border.
+fn ribbons(
+    planet: &Planet,
+    tile: Tile,
+    footprint_m: f64,
+    anchor: DVec3,
+    heights: &[f64],
+    reaches: &[igor_renderer::planet_generation::rivers::WaterReach],
+    mesh: &mut WaterMesh,
+) {
+    let radius = planet.sea_level_radius_m();
     let lift = 0.3 + 0.03 * footprint_m;
     let bilinear = |local: DVec2| {
         let g = (local.clamp(DVec2::ZERO, DVec2::ONE) * GRID as f64).min(DVec2::splat(GRID as f64 - 1e-9));
@@ -138,7 +165,6 @@ pub(super) fn build(planet: &Planet, tile: Tile, footprint_m: f64, anchor: DVec3
         let h = |x: usize, y: usize| heights[y * (GRID + 1) + x];
         (h(x, y) * (1.0 - fx) + h(x + 1, y) * fx) * (1.0 - fy) + (h(x, y + 1) * (1.0 - fx) + h(x + 1, y + 1) * fx) * fy
     };
-    let mut mesh = WaterMesh { positions: Vec::new(), normals: Vec::new(), colors: Vec::new(), indices: Vec::new() };
     // One cross-section: left, centre and right vertices at one level. A
     // resolved channel lies at its water surface, or not at all where the
     // ground at its centre stands above it (a dry gap); an unresolved one is
@@ -159,7 +185,7 @@ pub(super) fn build(planet: &Planet, tile: Tile, footprint_m: f64, anchor: DVec3
             mesh.colors.push(rgba);
         }
     };
-    for reach in &reaches {
+    for reach in reaches {
         // Thin the vertices to about half the sample spacing on coarse
         // tiles, on a grid of channel distance shared by every tile, so
         // neighbouring tiles of one level keep the same vertices.
@@ -267,17 +293,13 @@ pub(super) fn build(planet: &Planet, tile: Tile, footprint_m: f64, anchor: DVec3
                 };
                 let base = mesh.positions.len() as u32;
                 for ((p, side, _, half, rgba), level) in [(s0, level0), (s1, level1)] {
-                    section(&mut mesh, p, side, level, half, rgba);
+                    section(mesh, p, side, level, half, rgba);
                 }
                 let [l0, c0, r0, l1, c1, r1] = [0, 1, 2, 3, 4, 5].map(|k| base + k);
                 mesh.indices.extend_from_slice(&[l0, c0, l1, c0, c1, l1, c0, r0, c1, r0, r1, c1]);
             }
         }
     }
-    if has_lakes {
-        lakes(planet, tile, anchor, heights, &mut mesh);
-    }
-    (!mesh.indices.is_empty()).then(|| Arc::new(mesh))
 }
 
 /// Lake sheets over the tile's vertex grid: a quad at a lake's level where
