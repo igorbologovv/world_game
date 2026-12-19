@@ -32,24 +32,24 @@ Definitions:
 
 ## Metrics by phase
 
-| | Legacy | Phase 1 | Phase 2 | Phase 3 | Phase 4 |
-|---|---|---|---|---|---|
-| Elevation p5 / p25 / p50 / p75 / p95 (m) | −1,204 / 1,709 / 3,997 / 5,216 / 7,575 | −1,204 / 474 / 1,237 / 2,232 / 4,310 | −344 / 474 / 1,237 / 2,232 / 4,310 | −344 / 432 / 1,192 / 2,209 / 4,405 | −221 / 518 / 1,189 / 2,162 / 4,102 |
-| Land above 3 km | 64 % | 14 % | 14 % | 14 % | 13 % |
-| Local relief over 50 km, p50 / p90 (m) | 1,994 / 4,247 | 1,242 / 3,267 | 1,129 / 3,174 | 1,400 / 3,662 | 1,222 / 3,031 |
-| Summits ≥ 300 m / ≥ 1 km prominence | 3,867 / 1,190 | 3,427 / 1,020 | 3,405 / 1,012 | 4,264 / 1,674 | 3,851 / 1,387 |
-| Median prominence (m) | 671 | 654 | 654 | 781 | 736 |
-| Depression capacity (share of land, volume) | 29.2 %, 2.19 × 10¹⁶ m³ | 36.0 %, 1.71 × 10¹⁶ m³ | 36.0 %, 1.12 × 10¹⁶ m³ | 33.5 %, 9.6 × 10¹⁵ m³ | 24.6 %, 6.7 × 10¹⁵ m³ |
-| Lakes (share of land, volume) | 17.8 %, 6.5 × 10¹⁵ m³ | 21.5 %, 7.6 × 10¹⁵ m³ | 21.3 %, 4.8 × 10¹⁵ m³ | 21.2 %, 4.6 × 10¹⁵ m³ | 13.1 %, 2.2 × 10¹⁵ m³ |
-| Lakes overflowing / terminal | 3,976 / 902 | 3,134 / 1,016 | 3,144 / 1,013 | 4,455 / 1,278 | 1,774 / 954 |
-| Land draining to the ocean | 58 % | 51 % | 51 % | 50 % | 56 % |
-| Ocean catchments > 10⁵ km² | 33 | 39 | 39 | 35 | 42 |
-| Largest ocean discharge (m³/s) | 15,022 | 51,404 | 48,494 | 44,787 | 59,066 |
-| Cells with Q ≥ 100 m³/s inside lakes | 82 % | 90 % | 90 % | 90 % | 73 % |
-| Runoff / precipitation | 0.84 | 0.59 | 0.60 | 0.60 | 0.58 |
-| Snow share of precipitation | 0.68 | 0.21 | 0.21 | 0.21 | 0.18 |
-| Glacier share of runoff | 0.70 | 0.21 | 0.21 | 0.22 | 0.16 |
-| Ground-level closure, 120 km windows at 2.6 km / 0.65 km | 13.4 / 23.0 % | — | 19.3 / 29.1 % | 15.5 / 23.6 % | 17.3 / 24.8 % |
+| | Legacy | Phase 1 | Phase 2 | Phase 3 | Phase 4 | Phase 5 |
+|---|---|---|---|---|---|---|
+| Elevation p5 / p25 / p50 / p75 / p95 (m) | −1,204 / 1,709 / 3,997 / 5,216 / 7,575 | −1,204 / 474 / 1,237 / 2,232 / 4,310 | −344 / 474 / 1,237 / 2,232 / 4,310 | −344 / 432 / 1,192 / 2,209 / 4,405 | −221 / 518 / 1,189 / 2,162 / 4,102 | −310 / 500 / 1,164 / 2,149 / 4,284 |
+| Land above 3 km | 64 % | 14 % | 14 % | 14 % | 13 % | 13 % |
+| Local relief over 50 km, p50 / p90 (m) | 1,994 / 4,247 | 1,242 / 3,267 | 1,129 / 3,174 | 1,400 / 3,662 | 1,222 / 3,031 | 1,248 / 3,469 |
+| Summits ≥ 300 m / ≥ 1 km prominence | 3,867 / 1,190 | 3,427 / 1,020 | 3,405 / 1,012 | 4,264 / 1,674 | 3,851 / 1,387 | 4,146 / 1,648 |
+| Median prominence (m) | 671 | 654 | 654 | 781 | 736 | 797 |
+| Depression capacity (share of land, volume) | 29.2 %, 2.19 × 10¹⁶ m³ | 36.0 %, 1.71 × 10¹⁶ m³ | 36.0 %, 1.12 × 10¹⁶ m³ | 33.5 %, 9.6 × 10¹⁵ m³ | 24.6 %, 6.7 × 10¹⁵ m³ | 27.2 %, 7.6 × 10¹⁵ m³ |
+| Lakes (share of land, volume) | 17.8 %, 6.5 × 10¹⁵ m³ | 21.5 %, 7.6 × 10¹⁵ m³ | 21.3 %, 4.8 × 10¹⁵ m³ | 21.2 %, 4.6 × 10¹⁵ m³ | 13.1 %, 2.2 × 10¹⁵ m³ | 11.8 %, 2.1 × 10¹⁵ m³ |
+| Lakes overflowing / terminal | 3,976 / 902 | 3,134 / 1,016 | 3,144 / 1,013 | 4,455 / 1,278 | 1,774 / 954 | 1,954 / 1,155 |
+| Land draining to the ocean | 58 % | 51 % | 51 % | 50 % | 56 % | 48 % |
+| Ocean catchments > 10⁵ km² | 33 | 39 | 39 | 35 | 42 | 34 |
+| Largest ocean discharge (m³/s) | 15,022 | 51,404 | 48,494 | 44,787 | 59,066 | 54,603 |
+| Cells with Q ≥ 100 m³/s inside lakes | 82 % | 90 % | 90 % | 90 % | 73 % | 71 % |
+| Runoff / precipitation | 0.84 | 0.59 | 0.60 | 0.60 | 0.58 | 0.58 |
+| Snow share of precipitation | 0.68 | 0.21 | 0.21 | 0.21 | 0.18 | 0.19 |
+| Glacier share of runoff | 0.70 | 0.21 | 0.21 | 0.22 | 0.16 | 0.19 |
+| Ground-level closure, 120 km windows at 2.6 km / 0.65 km | 13.4 / 23.0 % | — | 19.3 / 29.1 % | 15.5 / 23.6 % | 17.3 / 24.8 % | 17.7 / 25.5 % |
 
 ## Phase 1: continental baseline
 
@@ -269,3 +269,75 @@ deposited, 3.0 × 10¹⁵ m³ of it in lakes and closed bowls, and
   with longer runs, but the duration was not tuned to a target.
 - **Resolution.** The evolution resolves 10 km valleys only. Finer valleys
   remain those of Phase 3.
+
+## Phase 5: water physics
+
+**Changes.** All of them are in the global hydrology's water derivation
+(`hydrology/global.rs`, `climate/water.rs`), versioned as global hydrology
+v2. The climate model and the other hydrology modes keep the original
+bucket bit for bit through its plain `step` and `periodic` functions.
+1. **Sublimation.** The snow surface's share of evaporative demand, 30 % of
+   PET over the snow-covered fraction, now draws on the snowpack itself.
+   Before, it met only rain, melt and soil water, so glaciers and cold
+   deserts had R/P = 1.
+2. **Glacier flow.** Ice discharge used to become runoff in its accumulation
+   cell. It now flows down the steepest descent of the terrain and melts
+   where the degree-day capacity left after the local snowmelt allows, in
+   the months of that capacity. Ice reaching the sea calves; ice reaching a
+   pit melts there. Runoff is moved, never created.
+3. **Lake evaporation.** Lake evaporation was `1.15 ×` the climate grid's
+   land PET, not lapsed to the lake. It is now the Priestley–Taylor rate of
+   a water surface (albedo 0.06) at the lake's own elevation and
+   temperature. Frozen months sublimate at the snow share. The guard
+   `E ≥ P − R` stays, so a lake never yields more water than the land it
+   covers.
+4. **Seasonal lake storage.** Overflowing lakes used to flatten their
+   outflow completely. Each one is now a linear reservoir with time
+   constant `A h / (1.5 Q)`, from an outlet weir `Q = 1.7 w h^1.5` with
+   `w = 4.8 Q^0.5`. Ponds pass the seasons through, inland seas even them
+   out, and annual means are unchanged.
+
+The landscape evolution now includes the global hydrology version in its
+cache key, because its water comes from the same code.
+
+**Effect** on the evolved terrain, re-evolved with the new water:
+
+| Flux (m³/s) | Value |
+|---|---|
+| Precipitation | 1,691,931 |
+| Snowfall | 319,435 |
+| Sublimation | 14,049 |
+| Glacier discharge | 182,563 |
+| — melting downslope of its accumulation cell | 117,364 |
+| — calving | 8,552 |
+| Runoff | 979,829 |
+| Lake evaporation | 283,158 |
+| To the ocean | 736,189 |
+| Closure | −1.2 × 10⁻⁹ |
+
+- **Glaciers.** About two thirds of the ice discharge now melts below the
+  glacier, in the ablation season, instead of on the accumulation zone.
+- **Sublimation.** Sublimation is energy-limited by the low PET of cold
+  surfaces: 4 % of snowfall.
+- **Lake evaporation.** Open water evaporates 1.2–1.4 times the old
+  convention below 2 km (1,675 against 1,362 mm/yr at 0–1 km), and less
+  between 3 and 4 km. Lakes lie lower and warmer than the climate grid's
+  mean, and water is darker than land.
+  - More closed basins now balance as terminal lakes: 1,155 against 954.
+  - Endorheic land rises, and the ocean-drained share falls from 56 % to
+    48 %.
+  - On the Phase 3 terrain alone, the new water gives lakes on 16.9 % of
+    land (against 21.2 %) and an ocean-drained share of 41 % (against
+    50 %).
+- **Evolution.** With less overflow and lower runoff, the 2 Myr evolution
+  erodes less: 4.4 × 10¹⁵ against 6.4 × 10¹⁵ m³. Mountains therefore keep
+  more relief: median prominence 797 m, p95 elevation 4.3 km. Lakes end at
+  11.8 % of land.
+
+**What is unchanged.**
+- The runoff ratio stays at 0.58: sublimation is small, and the extra lake
+  evaporation counts separately.
+- Precipitation is the climate model's own, rebuilt on each terrain, so the
+  corrected terrain already re-evaluates it.
+- Glacier discharge is still 19 % of runoff. It follows from the remaining
+  high terrain and the 2,000 mm glacier limit, not from a conversion error.

@@ -470,13 +470,17 @@ fn global_hydrology(planet: &Planet) -> Result<Arc<GlobalHydrology>, String> {
     let global = GlobalHydrology::load_or_build(planet, GlobalConfig::default(), &cache)?;
     let b = global.balance();
     eprintln!(
-        "Global water (m³/s): precipitation {:.0}, snowfall {:.0}, snowmelt {:.0}, evapotranspiration {:.0}, runoff {:.0}, \
-         lake evaporation {:.0}, to ocean {:.0}; closure {:.2e}",
+        "Global water (m³/s): precipitation {:.0}, snowfall {:.0}, snowmelt {:.0}, sublimation {:.0}, evapotranspiration {:.0}, runoff {:.0}, \
+         glacier discharge {:.0} ({:.0} melting downslope, {:.0} calving), lake evaporation {:.0}, to ocean {:.0}; closure {:.2e}",
         b.precipitation_m3_s,
         b.snowfall_m3_s,
         b.snowmelt_m3_s,
+        b.sublimation_m3_s,
         b.evapotranspiration_m3_s,
         b.runoff_m3_s,
+        b.glacier_m3_s,
+        b.glacier_transferred_m3_s,
+        b.glacier_calving_m3_s,
         b.lake_evaporation_m3_s,
         b.ocean_m3_s,
         b.closure_m3_s()
