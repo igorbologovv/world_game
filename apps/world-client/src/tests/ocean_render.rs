@@ -984,6 +984,57 @@ fn regional_surface_water() {
 }
 
 #[test]
+#[ignore = "requires a Vulkan adapter and the regional erosion snapshot"]
+fn regional_erosion_render() {
+    use crate::ocean_planet;
+    use igor_renderer::planet_generation::{surface_water, PlanetPoint};
+    use world_terrain::OrbitalGeographyResidency;
+
+    let launch = |hydrology| ocean_planet::Launch::parse([
+        "geography", "--seed", "42", "--terrain-deformation", "legacy",
+        "--erosion-iterations", "4", "--erosion-time-scale", "40",
+        "--hydrology", hydrology, "--view", "ground", "--eye-height-m", "28000",
+        "--tilt-deg", "-90", "--latitude-deg", "44.759469", "--longitude-deg", "140.132351",
+    ].map(str::to_owned).into_iter()).unwrap();
+    let dry = launch("off");
+    let wet = launch("regional-water");
+    let evolved = wet.planet.regional_erosion().unwrap();
+    assert!(dry.planet.regional_water().is_none());
+    assert!(wet.planet.regional_water().is_some());
+    assert_eq!(dry.planet.regional_erosion().unwrap().stats(), evolved.stats());
+    let water = evolved.water();
+    let mut changed = 0;
+    for y in (0..surface_water::SIDE).step_by(100) {
+        for x in (0..surface_water::SIDE).step_by(100) {
+            let p = PlanetPoint::from_cartesian(water.direction(x as f64, y as f64)).unwrap();
+            let cell = water.cells()[y * surface_water::SIDE + x];
+            assert!((wet.planet.sample(p).bed_elevation_m - cell.bed_m).abs() < 1e-6);
+            changed += usize::from(evolved.displacement_m(p, 0.0).abs() > 0.01);
+            for footprint in [0.0, 0.65, 10.0, 100.0, 1000.0] {
+                assert_eq!(wet.planet.sample_terrain(p, footprint), dry.planet.sample_terrain(p, footprint));
+            }
+        }
+    }
+    assert!(changed > 20);
+    assert!(water.persistent_mask().unwrap().iter().any(|&v| v == 1));
+    assert!(water.persistent_mask().unwrap().iter().any(|&v| v == 0));
+    drop(dry);
+    let (mut app, target) = new_planet_app(wet);
+    let start = std::time::Instant::now();
+    loop {
+        render_frame(&mut app);
+        let residency = app.world().resource::<OrbitalGeographyResidency>();
+        if residency.ready {
+            assert!(residency.water_tiles > 0);
+            println!("evolved regional surface water: {} drawn water tiles", residency.water_tiles);
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(180), "evolved terrain never settled");
+    }
+    capture(&mut app, &target, Path::new(WORKSPACE_ROOT).join("target/regional-erosion.png"));
+}
+
+#[test]
 #[ignore = "requires a Vulkan adapter and writes game screenshots"]
 fn geography_inspection_flight() {
     use crate::ocean_planet;

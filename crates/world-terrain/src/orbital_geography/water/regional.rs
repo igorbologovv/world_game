@@ -125,18 +125,19 @@ pub(super) fn build(
     for y in low.y as usize..high.y as usize {
         for x in low.x as usize..high.x as usize {
             let coords = [(x, y), (x + 1, y), (x, y + 1), (x + 1, y + 1)];
-            let samples = coords.map(|(x, y)| cells[y * SIDE + x]);
-            if samples.iter().all(|cell| cell.depth_m < WET_DEPTH_M) {
+            let indices = coords.map(|(x, y)| y * SIDE + x);
+            let depths = indices.map(|i| water.display_depth_m(i));
+            if depths.iter().all(|&depth| depth < WET_DEPTH_M) {
                 continue;
             }
             let corners = std::array::from_fn::<_, 4, _>(|i| {
                 let (x, y) = coords[i];
-                let cell = samples[i];
+                let cell = cells[indices[i]];
                 Vertex {
                     local: tile.local_of(bevy_vec(water.direction(x as f64, y as f64))),
-                    depth: cell.depth_m,
-                    stage: cell.stage_m(),
-                    discharge: cell.mean_discharge_m3_s(),
+                    depth: depths[i],
+                    stage: cell.bed_m + depths[i],
+                    discharge: water.mean_discharge_m3_s(indices[i]),
                 }
             });
             // Alternate diagonals to avoid imposing a preferred drawing

@@ -14,6 +14,7 @@ use bevy::{
 use igor_renderer::planet_generation::{
     climate::{Climate, ClimateConfig},
     rivers::{RiverConfig, RiverMorphology, RiverNetwork, RiverRouting, RiverTerrain, WatershedErosion, WatershedPilot},
+    surface_water::erosion::ErosionConfig,
     GeographyConfig, Planet, PlanetConfig, PlanetPoint, TerrainDeformation,
 };
 use std::sync::Arc;
@@ -24,7 +25,7 @@ pub(super) const USAGE: &str = "Usage: world-client --planet ocean [--seed N] [-
                                world-client --planet geography [--seed N] [--depth-m M] [--view orbit|continental|regional|aerial] \
                                [--latitude-deg DEG] [--longitude-deg DEG] [--land-scale S] \
                                [--coast-roughness S] [--archipelagos N] [--terrain-deformation multiscale|ridges|structural|structural-ground|constructive|constructive-ground|legacy] \
-                               [--hydrology on|off|watershed|regional-water] [--watershed-erosion analytical|evolved] [--river-morphology baseline|wfc] [--river-routing skeleton|terrain] [--view ground --eye-height-m H] [--heading-deg DEG] [--tilt-deg DEG]";
+                               [--hydrology on|off|watershed|regional-water] [--erosion-iterations N] [--erosion-time-scale F] [--watershed-erosion analytical|evolved] [--river-morphology baseline|wfc] [--river-routing skeleton|terrain] [--view ground --eye-height-m H] [--heading-deg DEG] [--tilt-deg DEG]";
 
 #[derive(Clone, Copy, Resource)]
 pub(super) struct GeographyOrbit {
@@ -189,6 +190,8 @@ impl Launch {
         // any river work (`--rivers on|off` is an older alias).
         let mut hydrology = if geography_enabled { HydrologyMode::On } else { HydrologyMode::Off };
         let mut watershed_erosion = WatershedErosion::default();
+        let mut erosion = ErosionConfig { iterations: 0, ..Default::default() };
+        let mut erosion_scale_set = false;
         let mut morphology = RiverMorphology::Baseline;
         let mut routing = RiverRouting::Skeleton;
         let mut ground_height: Option<f64> = None;
@@ -243,6 +246,13 @@ impl Launch {
                         "regional-water" if flag == "--hydrology" => HydrologyMode::RegionalWater,
                         _ => return Err(format!("Unsupported hydrology mode {value} for {flag}")),
                     };
+                }
+                "--erosion-iterations" if geography_enabled => {
+                    erosion.iterations = value.parse().map_err(|_| "Invalid erosion iteration count")?;
+                }
+                "--erosion-time-scale" if geography_enabled => {
+                    erosion.time_scale = value.parse().map_err(|_| "Invalid erosion time scale")?;
+                    erosion_scale_set = true;
                 }
                 "--watershed-erosion" if geography_enabled => {
                     watershed_erosion = match value.as_str() {
@@ -317,6 +327,16 @@ impl Launch {
             if matches!(hydrology, HydrologyMode::RegionalWater) && deformation != TerrainDeformation::Legacy {
                 return Err("regional-water requires --terrain-deformation legacy".into());
             }
+            if erosion.iterations > 0 {
+                erosion.validate()?;
+                if deformation != TerrainDeformation::Legacy
+                    || !matches!(hydrology, HydrologyMode::Off | HydrologyMode::RegionalWater)
+                {
+                    return Err("regional erosion requires legacy terrain and hydrology off or regional-water".into());
+                }
+            } else if erosion_scale_set {
+                return Err("set a positive --erosion-iterations to use an erosion time scale".into());
+            }
             planet = planet
                 .with_terrain_deformation(deformation)
                 .with_ground_detail(ground_detail)
@@ -328,6 +348,13 @@ impl Launch {
             if deformation == TerrainDeformation::Constructive && !matches!(hydrology, HydrologyMode::Off) {
                 return Err("constructive mountains are a terrain-only experiment; pass --hydrology off".into());
             }
+            if erosion.iterations > 0 {
+                let cache = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../.igor-cache/regional-erosion");
+                planet = planet.with_regional_erosion(
+                    erosion, &cache, matches!(hydrology, HydrologyMode::RegionalWater),
+                )?;
+            }
             match hydrology {
                 HydrologyMode::On => planet = with_rivers(planet, morphology, routing)?,
                 HydrologyMode::Watershed => planet = with_watershed(planet, watershed_erosion)?,
@@ -337,7 +364,7 @@ impl Launch {
                     planet = planet.with_regional_water(&cache)?;
                 }
                 HydrologyMode::Off => {
-                    eprintln!("Hydrology off: native terrain without rivers, lakes, valley carving or river water.");
+                    eprintln!("Inland water display off.");
                 }
             }
             if let Some(degrees) = tilt {
