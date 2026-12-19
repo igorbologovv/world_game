@@ -1053,6 +1053,61 @@ fn regional_erosion_render() {
 }
 
 #[test]
+#[ignore = "requires a Vulkan adapter and builds or loads the global hydrology cache"]
+fn global_hydrology_render() {
+    use crate::ocean_planet;
+    use igor_renderer::planet_generation::{surface_water, PlanetPoint};
+    use world_terrain::OrbitalGeographyResidency;
+
+    let launch = |extra: &[&str]| {
+        let mut args = vec![
+            "geography", "--seed", "42", "--terrain-deformation", "legacy", "--view", "regional",
+            "--latitude-deg", "44.759469", "--longitude-deg", "140.132351",
+        ];
+        args.extend_from_slice(extra);
+        ocean_planet::Launch::parse(args.into_iter().map(str::to_owned)).unwrap()
+    };
+    let global = launch(&["--hydrology", "global"]);
+    let native = launch(&["--hydrology", "off"]);
+    let hydrology = global.planet.global_hydrology().unwrap().clone();
+    let report = hydrology.validate().unwrap();
+    assert!(report.closure_m3_s.abs() < 1e-6);
+    assert!(hydrology.stats().lakes > 0);
+    // Analysis only: the terrain and the marine domain are untouched.
+    for y in (0..surface_water::SIDE).step_by(400) {
+        for x in (0..surface_water::SIDE).step_by(400) {
+            let p = PlanetPoint::from_cartesian(
+                igor_renderer::glam::DVec3::new(0.3 + x as f64 * 1e-4, 0.7, 0.6 + y as f64 * 1e-4),
+            )
+            .unwrap();
+            for footprint in [0.0, 0.65, 100.0, 10_000.0] {
+                assert_eq!(global.planet.sample_terrain(p, footprint), native.planet.sample_terrain(p, footprint));
+            }
+        }
+    }
+    // The regional erosion experiment stays available and composes: the
+    // global drainage is built on the native terrain before erosion.
+    let eroded = launch(&["--hydrology", "global", "--erosion-iterations", "20", "--erosion-time-scale", "40"]);
+    assert!(eroded.planet.regional_erosion().is_some());
+    assert_eq!(eroded.planet.global_hydrology().unwrap().fingerprint(), hydrology.fingerprint());
+    drop((native, eroded));
+
+    let (mut app, target) = new_planet_app(global);
+    let start = std::time::Instant::now();
+    loop {
+        render_frame(&mut app);
+        let residency = app.world().resource::<OrbitalGeographyResidency>();
+        if residency.ready {
+            assert!(residency.water_tiles > 0, "no global lake meshes were drawn");
+            println!("global hydrology: {} drawn lake tiles", residency.water_tiles);
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(180), "global hydrology view never settled");
+    }
+    capture(&mut app, &target, Path::new(WORKSPACE_ROOT).join("target/global-hydrology.png"));
+}
+
+#[test]
 #[ignore = "requires a Vulkan adapter and writes game screenshots"]
 fn geography_inspection_flight() {
     use crate::ocean_planet;

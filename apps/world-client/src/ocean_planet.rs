@@ -13,6 +13,7 @@ use bevy::{
 };
 use igor_renderer::planet_generation::{
     climate::{Climate, ClimateConfig},
+    hydrology::global::{GlobalConfig, GlobalHydrology},
     rivers::{RiverConfig, RiverMorphology, RiverNetwork, RiverRouting, RiverTerrain, WatershedErosion, WatershedPilot},
     surface_water::erosion::{ErosionAlgorithm, ErosionConfig},
     GeographyConfig, Planet, PlanetConfig, PlanetPoint, TerrainDeformation,
@@ -25,7 +26,7 @@ pub(super) const USAGE: &str = "Usage: world-client --planet ocean [--seed N] [-
                                world-client --planet geography [--seed N] [--depth-m M] [--view orbit|continental|regional|aerial] \
                                [--latitude-deg DEG] [--longitude-deg DEG] [--land-scale S] \
                                [--coast-roughness S] [--archipelagos N] [--terrain-deformation multiscale|ridges|structural|structural-ground|constructive|constructive-ground|legacy] \
-                               [--hydrology on|off|watershed|regional-water] [--erosion-iterations N] [--erosion-time-scale F] [--rainfall-multiplier F] [--erosion-algorithm coupled|reference] [--watershed-erosion analytical|evolved] [--river-morphology baseline|wfc] [--river-routing skeleton|terrain] [--view ground --eye-height-m H] [--heading-deg DEG] [--tilt-deg DEG]";
+                               [--hydrology on|off|watershed|regional-water|global] [--erosion-iterations N] [--erosion-time-scale F] [--rainfall-multiplier F] [--erosion-algorithm coupled|reference] [--watershed-erosion analytical|evolved] [--river-morphology baseline|wfc] [--river-routing skeleton|terrain] [--view ground --eye-height-m H] [--heading-deg DEG] [--tilt-deg DEG]";
 
 #[derive(Clone, Copy, Resource)]
 pub(super) struct GeographyOrbit {
@@ -157,6 +158,8 @@ enum HydrologyMode {
     On,
     Watershed,
     RegionalWater,
+    /// Global terrain-driven drainage and lakes on native legacy terrain.
+    Global,
 }
 
 pub(super) struct Launch {
@@ -245,6 +248,7 @@ impl Launch {
                         "off" => HydrologyMode::Off,
                         "watershed" if flag == "--hydrology" => HydrologyMode::Watershed,
                         "regional-water" if flag == "--hydrology" => HydrologyMode::RegionalWater,
+                        "global" if flag == "--hydrology" => HydrologyMode::Global,
                         _ => return Err(format!("Unsupported hydrology mode {value} for {flag}")),
                     };
                 }
@@ -332,9 +336,12 @@ impl Launch {
                 );
             }
             if deformation == TerrainDeformation::Legacy
-                && !matches!(hydrology, HydrologyMode::Off | HydrologyMode::RegionalWater)
+                && !matches!(hydrology, HydrologyMode::Off | HydrologyMode::RegionalWater | HydrologyMode::Global)
             {
-                return Err("legacy terrain supports --hydrology off or regional-water".into());
+                return Err("legacy terrain supports --hydrology off, regional-water or global".into());
+            }
+            if matches!(hydrology, HydrologyMode::Global) && deformation != TerrainDeformation::Legacy {
+                return Err("global hydrology requires --terrain-deformation legacy".into());
             }
             if matches!(hydrology, HydrologyMode::RegionalWater) && deformation != TerrainDeformation::Legacy {
                 return Err("regional-water requires --terrain-deformation legacy".into());
@@ -342,9 +349,9 @@ impl Launch {
             if erosion.iterations > 0 {
                 erosion.validate()?;
                 if deformation != TerrainDeformation::Legacy
-                    || !matches!(hydrology, HydrologyMode::Off | HydrologyMode::RegionalWater)
+                    || !matches!(hydrology, HydrologyMode::Off | HydrologyMode::RegionalWater | HydrologyMode::Global)
                 {
-                    return Err("regional erosion requires legacy terrain and hydrology off or regional-water".into());
+                    return Err("regional erosion requires legacy terrain and hydrology off, regional-water or global".into());
                 }
             } else if erosion_scale_set || rainfall_multiplier_set {
                 return Err("set a positive --erosion-iterations to use an erosion time scale or rainfall multiplier".into());
@@ -360,6 +367,13 @@ impl Launch {
             if deformation == TerrainDeformation::Constructive && !matches!(hydrology, HydrologyMode::Off) {
                 return Err("constructive mountains are a terrain-only experiment; pass --hydrology off".into());
             }
+            // Global drainage samples the native terrain, before any
+            // regional erosion displaces it; it is attached afterwards.
+            let global = if matches!(hydrology, HydrologyMode::Global) {
+                Some(global_hydrology(&planet)?)
+            } else {
+                None
+            };
             if erosion.iterations > 0 {
                 let cache = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                     .join("../../.igor-cache/regional-erosion");
@@ -375,6 +389,7 @@ impl Launch {
                         .join("../../.igor-cache/regional-water");
                     planet = planet.with_regional_water(&cache)?;
                 }
+                HydrologyMode::Global => planet = planet.with_global_hydrology(global.expect("built above")),
                 HydrologyMode::Off => {
                     eprintln!("Inland water display off.");
                 }
@@ -403,6 +418,45 @@ impl Launch {
             orbit: geography_enabled.then_some(orbit),
         })
     }
+}
+
+/// Load or build the cached global drainage of the native planet and report
+/// the boundary conditions it gives the regional erosion square.
+fn global_hydrology(planet: &Planet) -> Result<Arc<GlobalHydrology>, String> {
+    use igor_renderer::planet_generation::surface_water::{LATITUDE_DEG, LONGITUDE_DEG, SIDE, SPACING_M};
+    let cache = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.igor-cache/global-hydrology");
+    let global = GlobalHydrology::load_or_build(planet, GlobalConfig::default(), &cache)?;
+    let b = global.balance();
+    eprintln!(
+        "Global water (m³/s): precipitation {:.0}, snowfall {:.0}, snowmelt {:.0}, evapotranspiration {:.0}, runoff {:.0}, \
+         lake evaporation {:.0}, to ocean {:.0}; closure {:.2e}",
+        b.precipitation_m3_s,
+        b.snowfall_m3_s,
+        b.snowmelt_m3_s,
+        b.evapotranspiration_m3_s,
+        b.runoff_m3_s,
+        b.lake_evaporation_m3_s,
+        b.ocean_m3_s,
+        b.closure_m3_s()
+    );
+    let (lat, lon) = (LATITUDE_DEG.to_radians(), LONGITUDE_DEG.to_radians());
+    let center = PlanetPoint::from_cartesian(igor_renderer::glam::DVec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin()))
+        .ok_or("invalid regional centre")?;
+    let region = global.region_boundary(center, 0.5 * SIDE as f64 * SPACING_M);
+    let inflow: f64 = region.inflows.iter().map(|i| i.discharge_m3_s).sum();
+    let outflow: f64 = region.outflows.iter().map(|o| o.discharge_m3_s).sum();
+    eprintln!(
+        "Regional erosion square: {} drainage cells, local runoff {:.2} m³/s, {} inflows ({:.2} m³/s), {} outflows ({:.2} m³/s), {} lakes cut at stages {:?} m",
+        region.cells.len(),
+        region.local_runoff_m3_s,
+        region.inflows.len(),
+        inflow + 0.0,
+        region.outflows.len(),
+        outflow + 0.0,
+        region.lakes.len(),
+        region.lakes.iter().map(|l| l.stage_m.round()).collect::<Vec<_>>()
+    );
+    Ok(Arc::new(global))
 }
 
 fn with_watershed(planet: Planet, erosion: WatershedErosion) -> Result<Planet, String> {
@@ -645,6 +699,10 @@ mod tests {
         assert!(launch.planet.watershed_pilot().is_none());
         assert_ne!(launch.planet.coast_refinement_key(), 0);
         assert!(parse("geography --terrain-deformation legacy --hydrology on").is_err());
+        // Global drainage samples the native legacy terrain only.
+        assert!(parse("geography --hydrology global").is_err());
+        assert!(parse("geography --terrain-deformation structural --hydrology global").is_err());
+        assert!(parse("ocean --hydrology global").is_err());
     }
 
     #[test]

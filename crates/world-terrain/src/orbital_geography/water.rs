@@ -24,6 +24,8 @@
 //! Lakes of the terrain routing are flat sheets at their level over the
 //! tile's vertex grid wherever a lake's region covers a quad holding terrain
 //! below the level; the depth test against the terrain draws the shore.
+//! Lakes of the global hydrology are drawn the same way at their steady
+//! stage; its rivers have no centerlines and are not drawn.
 
 mod regional;
 mod watershed;
@@ -98,6 +100,11 @@ pub(super) fn build(planet: &Planet, tile: Tile, footprint_m: f64, anchor: DVec3
             erosion.config().algorithm == igor_renderer::planet_generation::surface_water::erosion::ErosionAlgorithm::Coupled
         });
         return regional::build(water, tile, footprint_m, anchor, heights, hydraulic_surface).map(Arc::new);
+    }
+    if let Some(global) = planet.global_hydrology() {
+        let mut mesh = WaterMesh { positions: Vec::new(), normals: Vec::new(), colors: Vec::new(), indices: Vec::new() };
+        global_lakes(global, planet.sea_level_radius_m(), tile, anchor, heights, &mut mesh);
+        return (!mesh.indices.is_empty()).then(|| Arc::new(mesh));
     }
     let rivers = planet.rivers();
     let pilot = planet.watershed_pilot();
@@ -292,6 +299,47 @@ fn lakes(planet: &Planet, tile: Tile, anchor: DVec3, heights: &[f64], mesh: &mut
         for x in 0..GRID {
             let corners = [y * n + x, y * n + x + 1, (y + 1) * n + x, (y + 1) * n + x + 1];
             let Some((_, level, inflow)) = corners.iter().find_map(|&i| lake[i]) else { continue };
+            if !corners.iter().any(|&i| heights[i] < level) {
+                continue;
+            }
+            let base = mesh.positions.len() as u32;
+            for &i in &corners {
+                let q = directions[i];
+                mesh.positions.push((q * (radius + level) - anchor).as_vec3().to_array());
+                mesh.normals.push(q.as_vec3().to_array());
+                mesh.colors.push(color(inflow.max(1_000.0)));
+            }
+            mesh.indices.extend_from_slice(&[base, base + 2, base + 1, base + 1, base + 2, base + 3]);
+        }
+    }
+}
+
+/// Lake sheets of the global hydrology at their steady stage, on the
+/// tile's vertex grid: a quad where a corner lies in an inundated drainage
+/// cell of a lake and the terrain at one corner lies below its stage.
+fn global_lakes(
+    global: &igor_renderer::planet_generation::hydrology::GlobalHydrology,
+    radius: f64,
+    tile: Tile,
+    anchor: DVec3,
+    heights: &[f64],
+    mesh: &mut WaterMesh,
+) {
+    let n = GRID + 1;
+    let directions: Vec<DVec3> = (0..n * n)
+        .map(|i| tile.direction(DVec2::new((i % n) as f64 / GRID as f64, (i / n) as f64 / GRID as f64)))
+        .collect();
+    let lake: Vec<Option<(f64, f64)>> = directions
+        .iter()
+        .map(|&p| global.lake_at(planet_point(p)).map(|(_, l)| (l.stage_m, l.inflow_m3_s)))
+        .collect();
+    if lake.iter().all(Option::is_none) {
+        return;
+    }
+    for y in 0..GRID {
+        for x in 0..GRID {
+            let corners = [y * n + x, y * n + x + 1, (y + 1) * n + x, (y + 1) * n + x + 1];
+            let Some((level, inflow)) = corners.iter().find_map(|&i| lake[i]) else { continue };
             if !corners.iter().any(|&i| heights[i] < level) {
                 continue;
             }
