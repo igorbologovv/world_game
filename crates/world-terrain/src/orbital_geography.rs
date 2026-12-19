@@ -425,7 +425,7 @@ pub struct OrbitalGeographyResidency {
     /// Diagnostic mode of the drawn tiles. It is production materials while
     /// a newly selected mode still waits for its tile payloads.
     pub drawn_mode: GeologyDebugMode,
-    /// Drawn tiles that carry river water.
+    /// Drawn tiles that carry inland water.
     pub water_tiles: usize,
 }
 
@@ -455,7 +455,7 @@ pub(super) struct OrbitalTerrain {
     inspection_light: InspectionLight,
     /// Tiles for the renderer and the mode they can show.
     drawn: Vec<Patch>,
-    /// River water of the drawn tiles: tile, anchor and ribbon.
+    /// Inland water of the drawn tiles: tile, anchor and mesh.
     water: Vec<(Tile, DVec3, std::sync::Arc<water::WaterMesh>)>,
     drawn_mode: GeologyDebugMode,
     /// Children removed by recent merges, by parent, with a use stamp: a

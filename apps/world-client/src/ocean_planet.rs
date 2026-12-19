@@ -24,7 +24,7 @@ pub(super) const USAGE: &str = "Usage: world-client --planet ocean [--seed N] [-
                                world-client --planet geography [--seed N] [--depth-m M] [--view orbit|continental|regional|aerial] \
                                [--latitude-deg DEG] [--longitude-deg DEG] [--land-scale S] \
                                [--coast-roughness S] [--archipelagos N] [--terrain-deformation multiscale|ridges|structural|structural-ground|constructive|constructive-ground|legacy] \
-                               [--hydrology on|off|watershed] [--watershed-erosion analytical|evolved] [--river-morphology baseline|wfc] [--river-routing skeleton|terrain] [--view ground --eye-height-m H] [--heading-deg DEG] [--tilt-deg DEG]";
+                               [--hydrology on|off|watershed|regional-water] [--watershed-erosion analytical|evolved] [--river-morphology baseline|wfc] [--river-routing skeleton|terrain] [--view ground --eye-height-m H] [--heading-deg DEG] [--tilt-deg DEG]";
 
 #[derive(Clone, Copy, Resource)]
 pub(super) struct GeographyOrbit {
@@ -155,6 +155,7 @@ enum HydrologyMode {
     Off,
     On,
     Watershed,
+    RegionalWater,
 }
 
 pub(super) struct Launch {
@@ -239,6 +240,7 @@ impl Launch {
                         "on" => HydrologyMode::On,
                         "off" => HydrologyMode::Off,
                         "watershed" if flag == "--hydrology" => HydrologyMode::Watershed,
+                        "regional-water" if flag == "--hydrology" => HydrologyMode::RegionalWater,
                         _ => return Err(format!("Unsupported hydrology mode {value} for {flag}")),
                     };
                 }
@@ -307,8 +309,13 @@ impl Launch {
                     "Orbit latitude must be in [-90, 90] and longitude in [-180, 180]".into(),
                 );
             }
-            if deformation == TerrainDeformation::Legacy && !matches!(hydrology, HydrologyMode::Off) {
-                return Err("legacy terrain is a terrain-only experiment; pass --hydrology off".into());
+            if deformation == TerrainDeformation::Legacy
+                && !matches!(hydrology, HydrologyMode::Off | HydrologyMode::RegionalWater)
+            {
+                return Err("legacy terrain supports --hydrology off or regional-water".into());
+            }
+            if matches!(hydrology, HydrologyMode::RegionalWater) && deformation != TerrainDeformation::Legacy {
+                return Err("regional-water requires --terrain-deformation legacy".into());
             }
             planet = planet
                 .with_terrain_deformation(deformation)
@@ -324,6 +331,11 @@ impl Launch {
             match hydrology {
                 HydrologyMode::On => planet = with_rivers(planet, morphology, routing)?,
                 HydrologyMode::Watershed => planet = with_watershed(planet, watershed_erosion)?,
+                HydrologyMode::RegionalWater => {
+                    let cache = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("../../.igor-cache/regional-water");
+                    planet = planet.with_regional_water(&cache)?;
+                }
                 HydrologyMode::Off => {
                     eprintln!("Hydrology off: native terrain without rivers, lakes, valley carving or river water.");
                 }

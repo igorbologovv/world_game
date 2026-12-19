@@ -18,12 +18,14 @@
 //! point where the river dries or begins. Final river optics, flow and foam
 //! are later work.
 //! The watershed pilot draws water at the fitted stage and clips its full
-//! surface at each tile boundary.
+//! surface at each tile boundary. Regional surface water meshes the cached
+//! depth grid, with no river centerlines or terrain deformation.
 //!
 //! Lakes of the terrain routing are flat sheets at their level over the
 //! tile's vertex grid wherever a lake's region covers a quad holding terrain
 //! below the level; the depth test against the terrain draws the shore.
 
+mod regional;
 mod watershed;
 
 use std::{collections::HashMap, sync::Arc};
@@ -49,7 +51,7 @@ const MIN_HALF_WIDTH_FRACTION: f64 = 0.2;
 /// Most pieces per reach segment.
 const MAX_PIECES: usize = 4_096;
 
-/// River water ribbon of one tile, in tile-local coordinates.
+/// Inland water surface of one tile, in tile-local coordinates.
 pub(super) struct WaterMesh {
     positions: Vec<[f32; 3]>,
     normals: Vec<[f32; 3]>,
@@ -88,9 +90,12 @@ fn color(discharge_m3_s: f64) -> [f32; 4] {
     ]
 }
 
-/// Build the water ribbon of a tile, or `None` without wet reaches.
+/// Build the inland water mesh of a tile, or `None` without visible water.
 /// `heights` are the tile's sampled grid elevations, row-major.
 pub(super) fn build(planet: &Planet, tile: Tile, footprint_m: f64, anchor: DVec3, heights: &[f64]) -> Option<Arc<WaterMesh>> {
+    if let Some(water) = planet.regional_water() {
+        return regional::build(water, tile, footprint_m, anchor, heights).map(Arc::new);
+    }
     let rivers = planet.rivers();
     let pilot = planet.watershed_pilot();
     if rivers.is_none() && pilot.is_none() {

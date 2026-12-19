@@ -941,6 +941,49 @@ fn geography_rivers() {
 }
 
 #[test]
+#[ignore = "requires a Vulkan adapter and the regional surface-water snapshot"]
+fn regional_surface_water() {
+    use crate::ocean_planet;
+    use igor_renderer::planet_generation::{surface_water, PlanetPoint};
+    use world_terrain::OrbitalGeographyResidency;
+
+    let launch = ocean_planet::Launch::parse([
+        "geography", "--seed", "42", "--terrain-deformation", "legacy",
+        "--hydrology", "regional-water", "--view", "ground", "--eye-height-m", "28000",
+        "--tilt-deg", "-90", "--latitude-deg", "44.759469", "--longitude-deg", "140.132351",
+    ].map(str::to_owned).into_iter()).unwrap();
+    let planet = launch.planet.clone();
+    let native = planet.without_rivers();
+    let water = planet.regional_water().unwrap();
+    assert!(planet.rivers().is_none() && planet.watershed_pilot().is_none());
+    assert_eq!(water.cells().len(), surface_water::SIDE * surface_water::SIDE);
+    assert!(water.stats().residual_m3.abs() < 0.01);
+    for y in (0..surface_water::SIDE).step_by(200) {
+        for x in (0..surface_water::SIDE).step_by(200) {
+            let p = PlanetPoint::from_cartesian(water.direction(x as f64, y as f64)).unwrap();
+            for footprint in [0.0, 0.65, 10.0, 100.0, 1000.0] {
+                assert_eq!(planet.sample_terrain(p, footprint), native.sample_terrain(p, footprint));
+            }
+        }
+    }
+
+    let (mut app, target) = new_planet_app(launch);
+    let start = std::time::Instant::now();
+    loop {
+        render_frame(&mut app);
+        let residency = app.world().resource::<OrbitalGeographyResidency>();
+        if residency.ready {
+            assert!(residency.water_tiles > 0, "no regional water meshes were drawn");
+            println!("regional surface water: {} drawn water tiles", residency.water_tiles);
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(180), "regional terrain never settled");
+    }
+    let output = Path::new(WORKSPACE_ROOT).join("target/regional-surface-water.png");
+    capture(&mut app, &target, output);
+}
+
+#[test]
 #[ignore = "requires a Vulkan adapter and writes game screenshots"]
 fn geography_inspection_flight() {
     use crate::ocean_planet;
