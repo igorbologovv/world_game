@@ -8,6 +8,7 @@ iterations are requested. It uses the seed-42 20 km square and initial
 cargo run --release --locked -p world-client -- \
   --planet geography --seed 42 --terrain-deformation legacy \
   --erosion-algorithm coupled --erosion-iterations 20 --erosion-time-scale 40 \
+  --rainfall-multiplier 1.0 \
   --hydrology regional-water --view ground --eye-height-m 350 --tilt-deg -25 \
   --heading-deg 185 --latitude-deg 44.769527 --longitude-deg 140.130089
 ```
@@ -21,6 +22,9 @@ regional-water experiment.
 The older v1 model and caches remain available with
 `--erosion-algorithm reference`. The two algorithms have different cache
 namespaces and binary magic. Existing v1 caches are never loaded as v2.
+`--rainfall-multiplier F` (default 1.0) scales all coupled rainfall
+intensities, including spin-up and final drainage. Each multiplier has a
+distinct cache namespace; existing unqualified v2 caches are reused at 1.0.
 
 ## Coupled integration
 

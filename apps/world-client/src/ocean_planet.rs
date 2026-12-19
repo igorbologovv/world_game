@@ -25,7 +25,7 @@ pub(super) const USAGE: &str = "Usage: world-client --planet ocean [--seed N] [-
                                world-client --planet geography [--seed N] [--depth-m M] [--view orbit|continental|regional|aerial] \
                                [--latitude-deg DEG] [--longitude-deg DEG] [--land-scale S] \
                                [--coast-roughness S] [--archipelagos N] [--terrain-deformation multiscale|ridges|structural|structural-ground|constructive|constructive-ground|legacy] \
-                               [--hydrology on|off|watershed|regional-water] [--erosion-iterations N] [--erosion-time-scale F] [--erosion-algorithm coupled|reference] [--watershed-erosion analytical|evolved] [--river-morphology baseline|wfc] [--river-routing skeleton|terrain] [--view ground --eye-height-m H] [--heading-deg DEG] [--tilt-deg DEG]";
+                               [--hydrology on|off|watershed|regional-water] [--erosion-iterations N] [--erosion-time-scale F] [--rainfall-multiplier F] [--erosion-algorithm coupled|reference] [--watershed-erosion analytical|evolved] [--river-morphology baseline|wfc] [--river-routing skeleton|terrain] [--view ground --eye-height-m H] [--heading-deg DEG] [--tilt-deg DEG]";
 
 #[derive(Clone, Copy, Resource)]
 pub(super) struct GeographyOrbit {
@@ -192,6 +192,7 @@ impl Launch {
         let mut watershed_erosion = WatershedErosion::default();
         let mut erosion = ErosionConfig { iterations: 0, ..Default::default() };
         let mut erosion_scale_set = false;
+        let mut rainfall_multiplier_set = false;
         let mut morphology = RiverMorphology::Baseline;
         let mut routing = RiverRouting::Skeleton;
         let mut ground_height: Option<f64> = None;
@@ -260,6 +261,10 @@ impl Launch {
                 "--erosion-time-scale" if geography_enabled => {
                     erosion.time_scale = value.parse().map_err(|_| "Invalid erosion time scale")?;
                     erosion_scale_set = true;
+                }
+                "--rainfall-multiplier" if geography_enabled => {
+                    erosion.rainfall_multiplier = value.parse().map_err(|_| "Invalid rainfall multiplier")?;
+                    rainfall_multiplier_set = true;
                 }
                 "--watershed-erosion" if geography_enabled => {
                     watershed_erosion = match value.as_str() {
@@ -341,8 +346,8 @@ impl Launch {
                 {
                     return Err("regional erosion requires legacy terrain and hydrology off or regional-water".into());
                 }
-            } else if erosion_scale_set {
-                return Err("set a positive --erosion-iterations to use an erosion time scale".into());
+            } else if erosion_scale_set || rainfall_multiplier_set {
+                return Err("set a positive --erosion-iterations to use an erosion time scale or rainfall multiplier".into());
             }
             planet = planet
                 .with_terrain_deformation(deformation)
