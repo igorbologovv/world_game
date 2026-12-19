@@ -12,11 +12,15 @@ global hydrology: 1024 × 2048 cells, about 10.4 km. Reproduce them with:
 cd vendor/igor-renderer
 IGOR_METRICS_TERRAIN=revised cargo test --release --lib seed_42_terrain_metrics -- --ignored --nocapture
 IGOR_METRICS_TERRAIN=revised cargo test --release --lib seed_42_terrain_closure -- --ignored --nocapture
+# Phase 4 onward: evolve the landscape first (cached after the first run)
+IGOR_METRICS_EVOLUTION=1 cargo test --release --lib seed_42_terrain_metrics -- --ignored --nocapture
+IGOR_METRICS_EVOLUTION=1 cargo test --release --lib seed_42_terrain_closure -- --ignored --nocapture
 ```
 
 The second test needs no climate. It measures ground-level closure: the
 depressed share of twelve 120 km land windows sampled at 2.6 km and
-0.65 km, with each window's boundary treated as its outlet.
+0.65 km, with each window's boundary treated as its outlet. Windows are
+chosen on the native terrain, so every variant measures the same windows.
 
 Definitions:
 - **Elevation** values are percentiles of land area.
@@ -28,24 +32,24 @@ Definitions:
 
 ## Metrics by phase
 
-| | Legacy | Phase 1 | Phase 2 | Phase 3 |
-|---|---|---|---|---|
-| Elevation p5 / p25 / p50 / p75 / p95 (m) | −1,204 / 1,709 / 3,997 / 5,216 / 7,575 | −1,204 / 474 / 1,237 / 2,232 / 4,310 | −344 / 474 / 1,237 / 2,232 / 4,310 | −344 / 432 / 1,192 / 2,209 / 4,405 |
-| Land above 3 km | 64 % | 14 % | 14 % | 14 % |
-| Local relief over 50 km, p50 / p90 (m) | 1,994 / 4,247 | 1,242 / 3,267 | 1,129 / 3,174 | 1,400 / 3,662 |
-| Summits ≥ 300 m / ≥ 1 km prominence | 3,867 / 1,190 | 3,427 / 1,020 | 3,405 / 1,012 | 4,264 / 1,674 |
-| Median prominence (m) | 671 | 654 | 654 | 781 |
-| Depression capacity (share of land, volume) | 29.2 %, 2.19 × 10¹⁶ m³ | 36.0 %, 1.71 × 10¹⁶ m³ | 36.0 %, 1.12 × 10¹⁶ m³ | 33.5 %, 9.6 × 10¹⁵ m³ |
-| Lakes (share of land, volume) | 17.8 %, 6.5 × 10¹⁵ m³ | 21.5 %, 7.6 × 10¹⁵ m³ | 21.3 %, 4.8 × 10¹⁵ m³ | 21.2 %, 4.6 × 10¹⁵ m³ |
-| Lakes overflowing / terminal | 3,976 / 902 | 3,134 / 1,016 | 3,144 / 1,013 | 4,455 / 1,278 |
-| Land draining to the ocean | 58 % | 51 % | 51 % | 50 % |
-| Ocean catchments > 10⁵ km² | 33 | 39 | 39 | 35 |
-| Largest ocean discharge (m³/s) | 15,022 | 51,404 | 48,494 | 44,787 |
-| Cells with Q ≥ 100 m³/s inside lakes | 82 % | 90 % | 90 % | 90 % |
-| Runoff / precipitation | 0.84 | 0.59 | 0.60 | 0.60 |
-| Snow share of precipitation | 0.68 | 0.21 | 0.21 | 0.21 |
-| Glacier share of runoff | 0.70 | 0.21 | 0.21 | 0.22 |
-| Ground-level closure, 120 km windows at 2.6 km / 0.65 km | 13.4 / 23.0 % | — | 19.3 / 29.1 % | 15.5 / 23.6 % |
+| | Legacy | Phase 1 | Phase 2 | Phase 3 | Phase 4 |
+|---|---|---|---|---|---|
+| Elevation p5 / p25 / p50 / p75 / p95 (m) | −1,204 / 1,709 / 3,997 / 5,216 / 7,575 | −1,204 / 474 / 1,237 / 2,232 / 4,310 | −344 / 474 / 1,237 / 2,232 / 4,310 | −344 / 432 / 1,192 / 2,209 / 4,405 | −221 / 518 / 1,189 / 2,162 / 4,102 |
+| Land above 3 km | 64 % | 14 % | 14 % | 14 % | 13 % |
+| Local relief over 50 km, p50 / p90 (m) | 1,994 / 4,247 | 1,242 / 3,267 | 1,129 / 3,174 | 1,400 / 3,662 | 1,222 / 3,031 |
+| Summits ≥ 300 m / ≥ 1 km prominence | 3,867 / 1,190 | 3,427 / 1,020 | 3,405 / 1,012 | 4,264 / 1,674 | 3,851 / 1,387 |
+| Median prominence (m) | 671 | 654 | 654 | 781 | 736 |
+| Depression capacity (share of land, volume) | 29.2 %, 2.19 × 10¹⁶ m³ | 36.0 %, 1.71 × 10¹⁶ m³ | 36.0 %, 1.12 × 10¹⁶ m³ | 33.5 %, 9.6 × 10¹⁵ m³ | 24.6 %, 6.7 × 10¹⁵ m³ |
+| Lakes (share of land, volume) | 17.8 %, 6.5 × 10¹⁵ m³ | 21.5 %, 7.6 × 10¹⁵ m³ | 21.3 %, 4.8 × 10¹⁵ m³ | 21.2 %, 4.6 × 10¹⁵ m³ | 13.1 %, 2.2 × 10¹⁵ m³ |
+| Lakes overflowing / terminal | 3,976 / 902 | 3,134 / 1,016 | 3,144 / 1,013 | 4,455 / 1,278 | 1,774 / 954 |
+| Land draining to the ocean | 58 % | 51 % | 51 % | 50 % | 56 % |
+| Ocean catchments > 10⁵ km² | 33 | 39 | 39 | 35 | 42 |
+| Largest ocean discharge (m³/s) | 15,022 | 51,404 | 48,494 | 44,787 | 59,066 |
+| Cells with Q ≥ 100 m³/s inside lakes | 82 % | 90 % | 90 % | 90 % | 73 % |
+| Runoff / precipitation | 0.84 | 0.59 | 0.60 | 0.60 | 0.58 |
+| Snow share of precipitation | 0.68 | 0.21 | 0.21 | 0.21 | 0.18 |
+| Glacier share of runoff | 0.70 | 0.21 | 0.21 | 0.22 | 0.16 |
+| Ground-level closure, 120 km windows at 2.6 km / 0.65 km | 13.4 / 23.0 % | — | 19.3 / 29.1 % | 15.5 / 23.6 % | 17.3 / 24.8 % |
 
 ## Phase 1: continental baseline
 
@@ -168,3 +172,100 @@ full amplitude.
 closed bowl fills to its sill whatever its depth. Noise shaping alone cannot
 integrate drainage: denser passes reduced volume but not area. This confirms
 the diagnosis that physical landscape evolution (Phase 4) is required.
+
+## Phase 4: landscape evolution
+
+**Change.** `LandscapeEvolution`, in
+`vendor/igor-renderer/src/planet_generation/hydrology/global/evolution.rs`,
+evolves the revised terrain on the global drainage grid. The client enables
+it with `--landscape-evolution on`, which requires `revised` terrain. The
+default configuration runs 2 Myr in 40 steps.
+
+Each step does the following:
+1. **Re-route.** Route the current terrain with the global hydrology itself:
+   climate-driven runoff, fill–spill–merge lakes, receivers and discharge.
+   The climate buckets are refreshed every 5 steps, because temperature is
+   lapsed to the evolving elevation.
+2. **Incise.** Apply stream power `∂h/∂t = −K Q^½ S`, solved implicitly
+   downstream-first, so it is unconditionally stable.
+   - `K` varies over one order of magnitude with the geological erosion
+     resistance.
+   - Base level is sea level for coastal cells and the water surface for
+     cells draining into a lake. Inundated cells do not incise.
+   - An overflowing lake's outlet carries the lake outflow, so natural sills
+     erode. Terminal lakes have no outflow and stay closed.
+3. **Transport sediment.** Route sediment upstream-first.
+   - Channels carry at most `K_t Q S Δt` and deposit the excess.
+   - Lakes trap sediment up to their water surface.
+   - Sediment that reaches a closed floor fills, spills and merges through
+     the depression hierarchy, like water: each bowl fills to its spill, the
+     excess passes to the merged parent bowl, and only a full root sends it
+     on toward the sea.
+4. **Relax hillslopes.** Apply linear diffusion, then relax slopes above
+   0.6 (gravitational failure). Both conserve volume.
+5. **Isostasy.** Rebound by `−(ρc/ρm)` times the load change smoothed over
+   120 km.
+
+Every step checks the sediment budget: the land volume change before
+isostasy plus the exported volume must be zero to round-off, or the run
+fails. The result is the elevation change and the net sediment cover on the
+grid. It is cached by planet, configuration and model version.
+
+**Ground composition.** The terrain adds the change to the native terrain,
+interpolated on the triangles the drainage routes on, so a valley that
+follows a diagonal stays one trough. The native terrain departs from the
+grid samples the evolution started from by up to hundreds of metres within
+a cell. Adding the change alone would leave those departures standing under
+an infill.
+- **Thin cover drapes.** A cover thinner than 100 m drapes the native
+  relief.
+- **Thick cover fills.** A cover thicker than 300 m fills the sub-grid
+  relief lows first, up to the level that holds its volume. Infills become
+  the graded plains the evolution built, and higher hills stand out
+  unchanged.
+- Ground microrelief is buried on those plains.
+- Grid samples keep their evolved elevation to a few metres.
+
+**Effect.** Over 2 Myr, 6.4 × 10¹⁵ m³ is eroded. 3.1 × 10¹⁵ m³ is
+deposited, 3.0 × 10¹⁵ m³ of it in lakes and closed bowls, and
+3.4 × 10¹⁵ m³ reaches the sea. Mean land elevation falls by 26 m.
+
+| Step | Lakes (Mkm²) | Overflowing / terminal | Ocean-drained (Mkm²) |
+|---|---|---|---|
+| 0 | 10.0 | 4,455 / 1,278 | 23.6 |
+| 10 | 7.2 | 1,799 / 1,097 | 24.3 |
+| 20 | 6.0 | 1,284 / 980 | 24.5 |
+| 39 | 5.0 | 843 / 863 | 25.2 |
+
+- **Lakes.** Lake area falls from 21 % to 13 % of land and lake volume
+  halves. Most of the change is in overflowing lakes: their sills are cut
+  down and they shrink or drain.
+- **Closed basins survive.** Terminal lakes drop only from 1,278 to about
+  950. Arid basins fill with sediment but stay closed.
+- **Drainage.** The ocean-drained share rises from 50 % to 56 %. The
+  largest river carries 59,000 m³/s. Large-discharge cells inside lakes fall
+  from 90 % to 73 %.
+- **Mountains.** Mountains are eroded, not flattened: median prominence is
+  736 m and p95 elevation 4.1 km. Rebound keeps peaks while valleys deepen.
+
+**Pitfalls fixed during the phase.**
+- **Bowl-filling artifact.** A first version filled closed bowls to their
+  spill and passed the excess to the neighbour beyond. Mutually spilling
+  terminal pits then ping-ponged sediment onto two cells, raising them by
+  more than 10 km. The fix was fill–spill–merge through the depression
+  hierarchy.
+- **Proportional burial.** Damping sub-grid relief by `e^(−D/λ)` left
+  pitted infills. The current model fills lows first.
+- **Same-window comparison.** The closure windows used to be chosen on the
+  measured terrain. They are now chosen on the native terrain, so every
+  variant is measured on the same windows.
+
+**Limits.**
+- **Ground closure.** Ground-level closure is 1.8 points above Phase 3
+  (17.3 % against 15.5 % at 2.6 km). Erosion alone leaves it unchanged.
+  The rise comes from thin draped sediment, whose elevation change varies
+  from cell to cell over the native sub-grid relief.
+- **Lake coverage.** Lake coverage is still high (13 %). It keeps falling
+  with longer runs, but the duration was not tuned to a target.
+- **Resolution.** The evolution resolves 10 km valleys only. Finer valleys
+  remain those of Phase 3.
