@@ -48,48 +48,51 @@ surface, whatever the post-processing.
   every resolution.
 - **Time step.** dt = 10 kyr is converged at 1 km (50, 10, 2.5 kyr agree
   within 1–2 % on every metric except the small lake numbers) and at 260 m
-  (10 and 2.5 kyr agree; 50 kyr leaves more lakes). 130 m was run at
-  10 kyr only.
+  (10 and 2.5 kyr agree; 50 kyr leaves more lakes). 130 m and 65 m were
+  run at 10 kyr only.
 
 ## Results
 
 Full tables: `metrics.md` and `common.md` in the run directory. Key rows
 (final state after 2 Myr, dt = 10 kyr):
 
-| | 10.4 km | 1.04 km | 520 m | 260 m | 130 m |
-|---|---|---|---|---|---|
-| eroded, km³ | 5132 | 1915 | 1296 | 839 | 524 |
-| mean land change, m | −231 | −74 | −46 | −27 | −15 |
-| slope p50 / p90 at a common 2.08 km scale | – | 0.069 / 0.192 | 0.069 / 0.192 | 0.070 / 0.193 | 0.071 / 0.194 |
-| valley depth p50 (A ≥ 10 km², highest ground within 2.5 km), m | – | 235 | 260 | 273 | 266 |
-| drainage density A ≥ 100 km², km/km² | – | 0.058 | 0.061 | 0.060 | 0.057 |
-| sea outlets A ≥ 100 km² | 44 | 21 | 20 | 19 | 20 |
-| lake share of land | 0 | 1.4 % | 1.9 % | 3.8 % | 6.1 % |
-| endorheic share of land | 0 | 0.9 % | 2.0 % | 3.6 % | 4.1 % |
-| initial lake share (before evolution) | 1.6 % | 14.1 % | 16.4 % | 18.0 % | 19.6 % |
+| | 10.4 km | 1.04 km | 520 m | 260 m | 130 m | 65 m |
+|---|---|---|---|---|---|---|
+| eroded, km³ | 5132 | 1915 | 1296 | 839 | 524 | 336 |
+| mean land change, m | −231 | −74 | −46 | −27 | −15 | −8.5 |
+| slope p50 / p90 at a common 2.08 km scale | – | 0.069 / 0.192 | 0.069 / 0.192 | 0.070 / 0.193 | 0.071 / 0.194 | 0.072 / 0.197 |
+| valley depth p50 (A ≥ 10 km², highest ground within 2.5 km), m | – | 235 | 260 | 273 | 266 | 247 |
+| drainage density A ≥ 100 km², km/km² | – | 0.058 | 0.061 | 0.060 | 0.057 | 0.049 |
+| sea outlets A ≥ 100 km² | 44 | 21 | 20 | 19 | 20 | 20 |
+| lake share of land | 0 | 1.4 % | 1.9 % | 3.8 % | 6.1 % | 8.9 % |
+| endorheic share of land | 0 | 0.9 % | 2.0 % | 3.6 % | 4.1 % | 4.3 % |
+| initial lake share (before evolution) | 1.6 % | 14.1 % | 16.4 % | 18.0 % | 19.6 % | 21.0 % |
 
-Against the 130 m run on common 1.04 km cells:
+Against the 65 m run on common 1.04 km cells:
 
-| | 1.04 km | 520 m | 260 m |
-|---|---|---|---|
-| RMS elevation difference, m | 146 | 85 | 41 |
-| RMS erosion difference, m | 127 | 75 | 37 |
-| IoU of the 10 largest basins | 0.67 | 0.87 | 0.91 |
+| | 1.04 km | 520 m | 260 m | 130 m |
+|---|---|---|---|---|
+| RMS elevation difference, m | 161 | 103 | 60 | 27 |
+| RMS erosion difference, m | 141 | 91 | 54 | 26 |
+| IoU of the 10 largest basins | 0.67 | 0.85 | 0.90 | 0.94 |
 
 ### What converges
 
-- Slope distribution at a common scale, valley depth, the density of the
-  larger network, the number of outlets and the basin geometry. The basin
-  IoU and the RMS differences shrink by about half per halving of the
-  spacing, so the large-scale drainage pattern approaches a limit below
-  about 260 m.
+- Slope distribution at a common scale, the number of outlets and the
+  basin geometry. The basin IoU rises and the RMS differences shrink by
+  about half per halving of the spacing, so the large-scale drainage
+  pattern approaches a limit.
+- Valley depth and the density of the larger network looked converged
+  between 520 m and 130 m but fall again at 65 m (266 → 247 m and
+  0.057 → 0.049 km/km²), as more of the trunk network turns into lakes.
 
 ### What does not converge
 
 - **Eroded and exported volume** fall by about a third per halving of the
-  spacing (1915 → 1296 → 839 → 524 km³), and mean lowering with them.
-- **Lakes and endorheic area grow** with resolution (1.4 → 6.1 % and
-  0.9 → 4.1 %).
+  spacing (1915 → 1296 → 839 → 524 → 336 km³), and mean lowering with
+  them, down to 65 m.
+- **Lakes and endorheic area grow** with resolution (1.4 → 6.1 → 8.9 % and
+  0.9 → 4.1 → 4.3 %).
 
 Measured mechanism:
 
@@ -98,7 +101,7 @@ Measured mechanism:
   finer, 98–99 % of initial cells with Q ≥ 100 m³/s are inundated. This is
   the closure that the diagnosis (§6) found for the crest-type sub-grid
   bands.
-- Inundated cells do not incise and lakes trap sediment. At 130 m, after
+- Inundated cells do not incise and lakes trap sediment. At 130 m (65 m: 98 %), after
   2 Myr, 90 % of Q ≥ 100 m³/s cells are still lake, and the cells with
   A ≥ 100 km² aggrade by a median 14 m. At 1 km they incise by a median
   57 m.
@@ -125,7 +128,7 @@ cargo run --release --example landscape_lab -- islands --min-km2 15000 --max-km2
 
 # the runs (each writes island/k{k}-dt{dt}/)
 cargo run --release --example landscape_lab -- run --x0 1548 --y0 607 --cols 23 --rows 21 \
-  --scales 1,10,20,40,80 --dt-yr 10000 --out island
+  --scales 1,10,20,40,80,160 --dt-yr 10000 --out island
 cargo run --release --example landscape_lab -- run --x0 1548 --y0 607 --cols 23 --rows 21 \
   --scales 10,40 --dt-yr 50000 --out island
 cargo run --release --example landscape_lab -- run --x0 1548 --y0 607 --cols 23 --rows 21 \
@@ -140,7 +143,8 @@ cargo run --release --example landscape_lab -- compare-global --x0 1548 --y0 607
 ```
 
 Times on 4 cores: climate about 1 min per process, then 4 s (1 km), 17 s
-(520 m), 85 s (260 m), 7 min (130 m) for 200 steps. The evolution step is
+(520 m), 85 s (260 m), 7 min (130 m), 27 min (65 m, 12 million cells)
+for 200 steps. The evolution step is
 mostly single-threaded, so separate processes per resolution use more
 cores better than one process.
 
