@@ -166,6 +166,26 @@ cargo run --release -p world-client -- --planet geography --seed 42 \
 
 Inside the window the terrain is the native terrain plus the run's
 elevation change (bilinear between cell centres), so detail finer than
-the run's spacing stays on top. Outside it nothing changes. The client
-does not draw the run's lakes and rivers yet; they are in
-`hillshade.png`.
+the run's spacing stays on top. Outside it the native terrain is used.
+
+Use `--hydrology global` with the landscape window to load its final
+hydrology and draw inland water. New runs export `hydrology.bin` directly.
+For an older run such as `island-ch6`, first export the missing lake stages
+and drainage-floor elevations once, using the same seed as the experiment:
+
+```sh
+cd vendor/igor-renderer
+cargo run --release --locked --offline --example landscape_lab -- export-hydrology \
+  --seed 42 --out island-ch6/k40-dt10000
+cd ../..
+cargo run --release --locked --offline -p world-client -- \
+  --planet geography --seed 42 --terrain-deformation revised \
+  --hydrology global --landscape-window vendor/igor-renderer/island-ch6/k40-dt10000 \
+  --latitude-deg -18.5 --longitude-deg 94.1 --view regional
+```
+
+The export solves only the final missing hydrological state from the saved
+terrain. It preserves the original river receivers and discharges for the
+legacy window's rendered channels. See the [renderer's window hydrology
+notes](../../vendor/igor-renderer/docs/grand-refactor-window-hydrology-rendering.md)
+for the format and the rendering integration.

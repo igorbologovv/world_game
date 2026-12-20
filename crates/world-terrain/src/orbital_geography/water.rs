@@ -118,7 +118,7 @@ pub(super) fn build(planet: &Planet, tile: Tile, footprint_m: f64, anchor: DVec3
             let reaches = rivers.water_reaches(glam(center), cap_m, MIN_BANKFULL_FRACTION * footprint_m);
             ribbons(planet, tile, footprint_m, anchor, heights, &reaches, &mut mesh);
         }
-        global_lakes(global, radius, tile, anchor, heights, &mut mesh);
+        global_lakes(global, planet.window_evolution().map(Arc::as_ref), radius, tile, anchor, heights, &mut mesh);
         return (!mesh.indices.is_empty()).then(|| Arc::new(mesh));
     }
     let rivers = planet.rivers();
@@ -341,6 +341,7 @@ fn lakes(planet: &Planet, tile: Tile, anchor: DVec3, heights: &[f64], mesh: &mut
 /// cell of a lake and the terrain at one corner lies below its stage.
 fn global_lakes(
     global: &igor_renderer::planet_generation::hydrology::GlobalHydrology,
+    window: Option<&igor_renderer::planet_generation::hydrology::global::WindowTerrain>,
     radius: f64,
     tile: Tile,
     anchor: DVec3,
@@ -353,7 +354,11 @@ fn global_lakes(
         .collect();
     let lake: Vec<Option<(f64, f64)>> = directions
         .iter()
-        .map(|&p| global.lake_at(planet_point(p)).map(|(_, l)| (l.stage_m, l.inflow_m3_s)))
+        .map(|&p| {
+            let p = planet_point(p);
+            let lake = if let Some(window) = window { window.lake_surface_at(p, global) } else { global.lake_at(p) };
+            lake.map(|(_, l)| (l.stage_m, l.inflow_m3_s))
+        })
         .collect();
     if lake.iter().all(Option::is_none) {
         return;

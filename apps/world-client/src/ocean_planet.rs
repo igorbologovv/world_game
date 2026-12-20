@@ -366,9 +366,9 @@ impl Launch {
                 return Err("global hydrology requires --terrain-deformation legacy or revised".into());
             }
             if landscape_window.is_some()
-                && (deformation != TerrainDeformation::Revised || landscape_evolution || !matches!(hydrology, HydrologyMode::Off))
+                && (deformation != TerrainDeformation::Revised || landscape_evolution || !matches!(hydrology, HydrologyMode::Off | HydrologyMode::Global))
             {
-                return Err("--landscape-window needs --terrain-deformation revised, --landscape-evolution off and --hydrology off".into());
+                return Err("--landscape-window needs --terrain-deformation revised, --landscape-evolution off and --hydrology off or global".into());
             }
             if landscape_evolution && deformation != TerrainDeformation::Revised {
                 return Err("landscape evolution requires --terrain-deformation revised".into());
@@ -413,7 +413,14 @@ impl Launch {
             // Global drainage samples the native terrain, before any
             // regional erosion displaces it; it is attached afterwards.
             let global = if matches!(hydrology, HydrologyMode::Global) {
-                Some(global_hydrology(&planet)?)
+                if let Some(dir) = &landscape_window {
+                    let window = planet.window_evolution().expect("loaded above");
+                    let saved = window.load_hydrology(dir)?;
+                    eprintln!("Loaded final landscape hydrology: {:?}", saved.stats());
+                    Some(Arc::new(saved))
+                } else {
+                    Some(global_hydrology(&planet)?)
+                }
             } else {
                 None
             };
@@ -438,7 +445,10 @@ impl Launch {
                     // Rivers are drawn on the final terrain, regional
                     // erosion included.
                     let clock = std::time::Instant::now();
-                    let rivers = GlobalRivers::build(&planet, &global, GlobalRiverConfig::default())?;
+                    let config = if landscape_window.is_some() {
+                        GlobalRiverConfig::for_window(global.grid())
+                    } else { GlobalRiverConfig::default() };
+                    let rivers = GlobalRivers::build(&planet, &global, config)?;
                     let stats = rivers.stats();
                     eprintln!(
                         "Global rivers in {:.1} s: {} reaches, {:.0} km, {} mouths, {} lake inflows, {} lake outflows",

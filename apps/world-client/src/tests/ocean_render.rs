@@ -1107,6 +1107,157 @@ fn global_hydrology_render() {
     capture(&mut app, &target, Path::new(WORKSPACE_ROOT).join("target/global-hydrology.png"));
 }
 
+/// Integration check against an already exported landscape window. The
+/// test loads the existing data and never starts a landscape simulation.
+#[test]
+#[ignore = "requires the saved island window and a Vulkan adapter"]
+fn evolved_window_water_streaming() {
+    use crate::ocean_planet::{self, GeographyOrbit, Pose};
+    use igor_renderer::planet_generation::PlanetPoint;
+    use world_terrain::OrbitalGeographyResidency;
+
+    let dir = std::env::var_os("LANDSCAPE_WINDOW_TEST").map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(WORKSPACE_ROOT).join("vendor/igor-renderer/island-ch6/k40-dt10000"));
+    let mut launch = ocean_planet::Launch::parse([
+        "geography".into(), "--seed".into(), "42".into(),
+        "--terrain-deformation".into(), "revised".into(),
+        "--hydrology".into(), "global".into(),
+        "--landscape-window".into(), dir.to_string_lossy().into_owned(),
+    ].into_iter()).unwrap();
+    let planet = launch.planet.clone();
+    let hydrology = planet.global_hydrology().unwrap();
+    hydrology.validate().unwrap();
+    let grid = hydrology.grid();
+    let rivers = planet.global_rivers().unwrap();
+    let stats = rivers.stats();
+    assert!(stats.mouths > 0 && stats.lake_inflows > 0 && stats.lake_outflows > 0, "{stats:?}");
+    let center = grid.point(grid.id(grid.columns() / 2, grid.rows() / 2));
+    let reaches = rivers.water_reaches(center.at_radius(1.0), 500_000.0, 0.0);
+    // Verify the profiles including the physically resolved channel bed and
+    // both kinds of standing-water connections on the actual island.
+    let mut dry = 0;
+    let mut checked = 0;
+    let mut lake_starts = std::collections::HashSet::new();
+    let mut lake_ends = 0;
+    for reach in &reaches {
+        let profile = rivers.profile(reach.river.0 as usize);
+        assert!(profile.windows(2).all(|p| p[0].2 >= p[1].2));
+        assert!(profile.iter().all(|p| p.2 >= p.1));
+        let first = reach.vertices.first().unwrap();
+        let last = reach.vertices.last().unwrap();
+        if let Some((id, lake)) = hydrology.lake_at(PlanetPoint::from_cartesian(first.point).unwrap()) {
+            assert!((f64::from(first.water_surface_m) - lake.stage_m).abs() < 0.001, "reach {} starts at lake {id} stage {} but water {}", reach.river.0, lake.stage_m, first.water_surface_m);
+            lake_starts.insert(id);
+        }
+        if let Some((_, lake)) = hydrology.lake_at(PlanetPoint::from_cartesian(last.point).unwrap()) {
+            assert!((f64::from(last.water_surface_m) - lake.stage_m).abs() < 0.001, "reach {} ends at lake stage {} but water {}", reach.river.0, lake.stage_m, last.water_surface_m);
+            lake_ends += 1;
+        }
+        for (v, profile) in reach.vertices.iter().zip(&profile) {
+            let p = PlanetPoint::from_cartesian(v.point).unwrap();
+            let terrain = planet.sample_terrain(p, 0.65).surface;
+            if !terrain.marine {
+                checked += 1;
+                if terrain.bed_elevation_m > f64::from(v.water_surface_m) + 0.25 {
+                    dry += 1;
+                    let cell = hydrology.cell_at_checked(p).unwrap();
+                    println!("dry reach {}, distance {:.1}, cell {cell}, Q {:.2}, drawn bed {:.2}, target bed {:.2}, water {:.2}, routed floor {:.2}, lake {:?}, native {:.2}", reach.river.0, v.distance_m, v.discharge_m3_s, terrain.bed_elevation_m, profile.1, profile.2, hydrology.height_m(cell), hydrology.lake_at_cell(cell), planet.without_rivers().sample_terrain(p, 0.65).surface.bed_elevation_m);
+                }
+            }
+        }
+        for pair in reach.vertices.windows(2) {
+            let p = PlanetPoint::from_cartesian(pair[0].point.lerp(pair[1].point, 0.5)).unwrap();
+            let terrain = planet.sample_terrain(p, 0.65).surface;
+            if !terrain.marine {
+                checked += 1;
+                let level = 0.5 * (f64::from(pair[0].water_surface_m) + f64::from(pair[1].water_surface_m));
+                dry += usize::from(terrain.bed_elevation_m > level + 0.25);
+            }
+        }
+    }
+    for (id, lake) in hydrology.lakes().iter().enumerate() {
+        if lake.area_m2 > 0.0 && lake.outflow_m3_s >= rivers.config().min_discharge_m3_s {
+            assert!(lake_starts.contains(&(id as u32)), "outlet of lake {id} did not reach wet lake geometry");
+        }
+    }
+    println!("window river geometry {:?}, {checked} land vertices and midpoints, {dry} dry samples, {} wet lake starts, {lake_ends} wet lake ends", stats, lake_starts.len());
+    assert_eq!(dry, 0);
+    let lake = hydrology.lakes().iter().filter(|l| l.area_m2 > 0.0).max_by(|a, b| a.area_m2.total_cmp(&b.area_m2)).unwrap();
+    let lake_point = grid.point(lake.floor);
+    let lake_stage = lake.stage_m;
+    let bed = planet.sample_terrain(lake_point, 0.65).surface.bed_elevation_m;
+    assert!(bed < lake_stage);
+    assert!(planet.window_evolution().unwrap().riverbed_at(lake_point).is_some());
+    let longest = reaches.iter().max_by(|a, b| a.vertices.last().unwrap().distance_m.total_cmp(&b.vertices.last().unwrap().distance_m)).unwrap();
+    let river = longest.vertices[longest.vertices.len() / 2..].iter().find(|v| {
+        let point = PlanetPoint::from_cartesian(v.point).unwrap();
+        hydrology.cell_at_checked(point).is_some_and(|c| !hydrology.is_marine(c)) && hydrology.lake_at(point).is_none()
+    }).unwrap();
+    let river_point = PlanetPoint::from_cartesian(river.point).unwrap();
+    let river_stage = f64::from(river.water_surface_m);
+    let river_water = planet.sample_terrain(river_point, 0.65).river_water.unwrap();
+    assert!(river_water.depth_m > 0.0 && river_water.water_surface_m >= river_stage - 0.25);
+    let mouth = reaches.iter().filter_map(|r| r.vertices.last()).filter(|v| {
+        let point = PlanetPoint::from_cartesian(v.point).unwrap();
+        planet.sample_baseline(point).marine && v.water_surface_m == 0.0
+    }).max_by(|a, b| a.discharge_m3_s.total_cmp(&b.discharge_m3_s)).unwrap();
+    let mouth_point = PlanetPoint::from_cartesian(mouth.point).unwrap();
+    let orbit_at = |p: PlanetPoint| {
+        let v = p.at_radius(1.0);
+        GeographyOrbit { latitude_deg: v.y.asin().to_degrees(), longitude_deg: v.z.atan2(v.x).to_degrees() }
+    };
+    let pose_at = |altitude_m| Pose { altitude_m, tilt_deg: -90.0, heading_deg: Some(0.0) };
+    launch.orbit = Some(orbit_at(lake_point));
+    launch.pose = pose_at(lake_stage + 20_000.0);
+    let (mut app, target) = new_planet_app(launch);
+    let settle = |app: &mut App, label: &str, water: bool| {
+        let start = std::time::Instant::now();
+        let mut frames = 0;
+        loop {
+            render_frame(app);
+            frames += 1;
+            let state = app.world().resource::<OrbitalGeographyResidency>();
+            if state.ready && frames >= 4 {
+                println!("window-water {label}: {} tiles, LOD {}, {:.2}s", state.water_tiles, state.finest_level, start.elapsed().as_secs_f64());
+                assert_eq!(state.water_tiles > 0, water, "{label}");
+                return state.finest_level;
+            }
+            assert!(start.elapsed() < Duration::from_secs(240), "{label} never settled");
+        }
+    };
+    let output = Path::new(WORKSPACE_ROOT).join("target/evolved-window-water");
+    fs::create_dir_all(&output).unwrap();
+    let coarse = settle(&mut app, "lake aerial", true);
+    capture(&mut app, &target, output.join("lake-aerial.png"));
+    // Move over the lake at successive closer altitudes, exercising the
+    // same incremental tile requests as normal camera movement.
+    let mut orbit = orbit_at(lake_point);
+    for i in 1..=4 {
+        orbit.longitude_deg += 0.002;
+        app.insert_resource(orbit);
+        app.insert_resource(pose_at(lake_stage + 20_000.0 / 2.0_f64.powi(i)));
+        render_frame(&mut app);
+    }
+    app.insert_resource(pose_at(lake_stage + 1_000.0));
+    let fine = settle(&mut app, "lake descent", true);
+    assert!(fine > coarse);
+    capture(&mut app, &target, output.join("lake-close.png"));
+    app.insert_resource(orbit_at(river_point));
+    app.insert_resource(pose_at(river_stage + 400.0));
+    settle(&mut app, "river teleport", true);
+    capture(&mut app, &target, output.join("river-close.png"));
+    app.insert_resource(orbit_at(mouth_point));
+    app.insert_resource(pose_at(20_000.0));
+    settle(&mut app, "river mouth and ocean", true);
+    capture(&mut app, &target, output.join("coast.png"));
+    app.insert_resource(orbit_at(PlanetPoint::from_cartesian(-center.at_radius(1.0)).unwrap()));
+    app.insert_resource(pose_at(5_000.0));
+    settle(&mut app, "outside window", false);
+    app.insert_resource(orbit_at(lake_point));
+    app.insert_resource(pose_at(lake_stage + 1_500.0));
+    settle(&mut app, "return to lake", true);
+}
+
 #[test]
 #[ignore = "requires a Vulkan adapter and writes game screenshots"]
 fn geography_inspection_flight() {
