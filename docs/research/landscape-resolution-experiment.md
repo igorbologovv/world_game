@@ -1,0 +1,167 @@
+# Landscape evolution: regional resolution experiment
+
+Seed 42, `--terrain-deformation revised`, branch `experiment/mountain-coasts`
+(renderer `db17bf2`, client `1801015`). Regional experiment only: the
+planetary generation is unchanged (global hydrology and evolution hashes are
+bit-identical to the previous code at 128 and 1024 rows).
+
+## Question
+
+Does the planetary landscape evolution (2 Myr, stream power, sediment,
+hillslopes, isostasy) give the same landscape when it runs on a finer grid?
+If it does not converge, the 10.4 km result cannot be the authoritative
+surface, whatever the post-processing.
+
+## Method
+
+- **Same model at every resolution.** A drainage grid can be a window of a
+  finer global latitude–longitude lattice with `1024·k` rows
+  (`DrainageGrid::window`). `LandscapeEvolution::simulate_window` runs the
+  unchanged terrain sampling, geology, climate buckets, routing, incision,
+  sediment, hillslope and isostasy code on that window. Windows at
+  different k cover the same ground: every 10.4 km cell is exactly k × k
+  fine cells.
+- **Same inputs.** Native revised terrain, sampled at each grid's own
+  spacing (the terrain function's bands finer than the spacing are faded,
+  as on the planetary grid). Same geology, climate, parameters
+  (`EvolutionConfig::default` except steps), 2 Myr, climate refresh every
+  250 kyr.
+- **No artificial boundary.** The region is an island bordered by sea on
+  every side (about 19,000 km², up to 3.3 km high, 18.5° S, 94.1° E; the
+  nearest other land is 166 km away). Every drainage path ends at the sea
+  inside the window. Window `--x0 1548 --y0 607 --cols 23 --rows 21` in
+  10.4 km cells.
+- **No carving.** Rivers and lakes are read from the routed drainage of the
+  evolved terrain itself.
+
+## Checks
+
+- **Window = planetary computation.** At k = 1 the window reproduces the
+  planetary evolution on the same cells to 0.1 mm without isostasy (78 of
+  185 land cells bit-identical, the rest f32 rounding). With isostasy the
+  difference is 8 m mean, 15 m max, of up to 1.2 km of change. That is
+  land outside the window: the flexural smoothing reaches about twice the
+  120 km radius. Routing, incision and sediment are exactly local to a
+  closed domain; isostasy is not, so tiles need a halo of about 250 km or a
+  coarse global solve for it.
+- **Mass.** Every step closes the sediment budget to 10⁻¹⁴ relative at
+  every resolution.
+- **Time step.** dt = 10 kyr is converged at 1 km (50, 10, 2.5 kyr agree
+  within 1–2 % on every metric except the small lake numbers) and at 260 m
+  (10 and 2.5 kyr agree; 50 kyr leaves more lakes). 130 m was run at
+  10 kyr only.
+
+## Results
+
+Full tables: `metrics.md` and `common.md` in the run directory. Key rows
+(final state after 2 Myr, dt = 10 kyr):
+
+| | 10.4 km | 1.04 km | 520 m | 260 m | 130 m |
+|---|---|---|---|---|---|
+| eroded, km³ | 5132 | 1915 | 1296 | 839 | 524 |
+| mean land change, m | −231 | −74 | −46 | −27 | −15 |
+| slope p50 / p90 at a common 2.08 km scale | – | 0.069 / 0.192 | 0.069 / 0.192 | 0.070 / 0.193 | 0.071 / 0.194 |
+| valley depth p50 (A ≥ 10 km², highest ground within 2.5 km), m | – | 235 | 260 | 273 | 266 |
+| drainage density A ≥ 100 km², km/km² | – | 0.058 | 0.061 | 0.060 | 0.057 |
+| sea outlets A ≥ 100 km² | 44 | 21 | 20 | 19 | 20 |
+| lake share of land | 0 | 1.4 % | 1.9 % | 3.8 % | 6.1 % |
+| endorheic share of land | 0 | 0.9 % | 2.0 % | 3.6 % | 4.1 % |
+| initial lake share (before evolution) | 1.6 % | 14.1 % | 16.4 % | 18.0 % | 19.6 % |
+
+Against the 130 m run on common 1.04 km cells:
+
+| | 1.04 km | 520 m | 260 m |
+|---|---|---|---|
+| RMS elevation difference, m | 146 | 85 | 41 |
+| RMS erosion difference, m | 127 | 75 | 37 |
+| IoU of the 10 largest basins | 0.67 | 0.87 | 0.91 |
+
+### What converges
+
+- Slope distribution at a common scale, valley depth, the density of the
+  larger network, the number of outlets and the basin geometry. The basin
+  IoU and the RMS differences shrink by about half per halving of the
+  spacing, so the large-scale drainage pattern approaches a limit below
+  about 260 m.
+
+### What does not converge
+
+- **Eroded and exported volume** fall by about a third per halving of the
+  spacing (1915 → 1296 → 839 → 524 km³), and mean lowering with them.
+- **Lakes and endorheic area grow** with resolution (1.4 → 6.1 % and
+  0.9 → 4.1 %).
+
+Measured mechanism:
+
+- The native terrain at finer spacing holds more closed depressions before
+  any evolution: 14 % of land is lake at 1 km, 20 % at 130 m. At 260 m and
+  finer, 98–99 % of initial cells with Q ≥ 100 m³/s are inundated. This is
+  the closure that the diagnosis (§6) found for the crest-type sub-grid
+  bands.
+- Inundated cells do not incise and lakes trap sediment. At 130 m, after
+  2 Myr, 90 % of Q ≥ 100 m³/s cells are still lake, and the cells with
+  A ≥ 100 km² aggrade by a median 14 m. At 1 km they incise by a median
+  57 m.
+- Stream-power erosion per step is lower from the first step on (9.3, 4.0
+  and 2.5 × 10⁹ m³ per step at 1 km, 260 m and 130 m), while threshold
+  hillslope transport grows tenfold (0.15 → 1.6 × 10¹² m³ in total), because
+  slopes above the 0.6 threshold only exist at fine spacing.
+
+So with the current model, 2 Myr is not enough to integrate the drainage
+through the pits that the native relief has at 130 m. Volumes and lake
+statistics at any one resolution are not resolution-independent results.
+This experiment does not decide why the volume per step itself scales
+with the spacing; separating the lake effect from the one-cell channel
+width of the stream-power law needs a run on terrain without closed
+depressions.
+
+## Reproducing
+
+In `vendor/igor-renderer`:
+
+```
+# candidate sea-bordered regions (area, top, window, gap to other land)
+cargo run --release --example landscape_lab -- islands --min-km2 15000 --max-km2 150000
+
+# the runs (each writes island/k{k}-dt{dt}/)
+cargo run --release --example landscape_lab -- run --x0 1548 --y0 607 --cols 23 --rows 21 \
+  --scales 1,10,20,40,80 --dt-yr 10000 --out island
+cargo run --release --example landscape_lab -- run --x0 1548 --y0 607 --cols 23 --rows 21 \
+  --scales 10,40 --dt-yr 50000 --out island
+cargo run --release --example landscape_lab -- run --x0 1548 --y0 607 --cols 23 --rows 21 \
+  --scales 10,40 --dt-yr 2500 --out island
+
+# tables on common 1.04 km cells against the finest run
+cargo run --release --example landscape_lab -- compare --out island --common-k 10
+
+# window at k = 1 against the planetary evolution
+cargo run --release --example landscape_lab -- compare-global --x0 1548 --y0 607 --cols 23 --rows 21
+cargo run --release --example landscape_lab -- compare-global --x0 1548 --y0 607 --cols 23 --rows 21 --flexure-m 0
+```
+
+Times on 4 cores: climate about 1 min per process, then 4 s (1 km), 17 s
+(520 m), 85 s (260 m), 7 min (130 m) for 200 steps. The evolution step is
+mostly single-threaded, so separate processes per resolution use more
+cores better than one process.
+
+Each run directory holds `summary.json`, `steps.csv` (per-step budget,
+lakes, volumes), `profile.csv` (largest river), `hillshade.png` (initial and
+final, lakes and Q ≥ 10 m³/s), and the raw fields `initial.f32`,
+`final.f32`, `cover.f32`, `discharge.f32`, `area.f32`, `marine.u8`,
+`lake.u8`, `receiver.u32`, `catchment.u32` (little-endian, row-major,
+`columns × rows`).
+
+## Viewing a run in the client
+
+```
+cargo run --release -p world-client -- --planet geography --seed 42 \
+  --terrain-deformation revised --hydrology off \
+  --landscape-window island/k80-dt10000 \
+  --latitude-deg -18.5 --longitude-deg 94.1 --view regional
+```
+
+Inside the window the terrain is the native terrain plus the run's
+elevation change (bilinear between cell centres), so detail finer than
+the run's spacing stays on top. Outside it nothing changes. The client
+does not draw the run's lakes and rivers yet; they are in
+`hillshade.png`.
