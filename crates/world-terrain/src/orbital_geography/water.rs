@@ -25,11 +25,12 @@
 //! tile's vertex grid wherever a lake's region covers a quad holding terrain
 //! below the level; the depth test against the terrain draws the shore.
 //! Lakes of the global hydrology are drawn the same way at their steady
-//! stage. Its rivers ([`igor_renderer::planet_generation::hydrology::global::GlobalRivers`])
-//! follow the routed drainage on graded channels that the terrain carves,
-//! and are drawn as the same ribbons as the legacy planetary rivers: at
-//! their water surface where the tile resolves the channel, lifted above
-//! the filtered ground where it does not.
+//! stage. Inside a simulated landscape window
+//! ([`igor_renderer::planet_generation::hydrology::landscape::EvolvedSurface`])
+//! only the simulation's water is drawn: its rivers as the same ribbons as
+//! the legacy planetary rivers (at their water surface where the tile
+//! resolves the channel, lifted above the filtered ground where it does
+//! not), and its lakes as sheets at their simulated level.
 
 mod regional;
 mod watershed;
@@ -112,13 +113,14 @@ pub(super) fn build(planet: &Planet, tile: Tile, footprint_m: f64, anchor: DVec3
         .into_iter()
         .fold(0.0, f64::max)
         + 2.0 * footprint_m;
-    if let Some(global) = planet.global_hydrology() {
+    let evolved = planet.evolved_surface().map(Arc::as_ref);
+    if planet.global_hydrology().is_some() || evolved.is_some() {
         let mut mesh = WaterMesh { positions: Vec::new(), normals: Vec::new(), colors: Vec::new(), indices: Vec::new() };
-        if let Some(rivers) = planet.global_rivers() {
-            let reaches = rivers.water_reaches(glam(center), cap_m, MIN_BANKFULL_FRACTION * footprint_m);
+        if let Some(evolved) = evolved {
+            let reaches = evolved.water_reaches(glam(center), cap_m, MIN_BANKFULL_FRACTION * footprint_m);
             ribbons(planet, tile, footprint_m, anchor, heights, &reaches, &mut mesh);
         }
-        global_lakes(global, planet.window_evolution().map(Arc::as_ref), radius, tile, anchor, heights, &mut mesh);
+        sheets(planet, evolved, radius, tile, anchor, heights, &mut mesh);
         return (!mesh.indices.is_empty()).then(|| Arc::new(mesh));
     }
     let rivers = planet.rivers();
@@ -157,7 +159,6 @@ fn ribbons(
     mesh: &mut WaterMesh,
 ) {
     let radius = planet.sea_level_radius_m();
-    let physical_channels = planet.global_hydrology().is_some_and(|h| h.has_subgrid_channels());
     let lift = 0.3 + 0.03 * footprint_m;
     let bilinear = |local: DVec2| {
         let g = (local.clamp(DVec2::ZERO, DVec2::ONE) * GRID as f64).min(DVec2::splat(GRID as f64 - 1e-9));
@@ -167,10 +168,8 @@ fn ribbons(
         (h(x, y) * (1.0 - fx) + h(x + 1, y) * fx) * (1.0 - fy) + (h(x, y + 1) * (1.0 - fx) + h(x + 1, y + 1) * fx) * fy
     };
     // One cross-section: left, centre and right vertices at one level.
-    // Evolved subgrid channels keep the physical stage at every tile level.
-    // The legacy ribbon mode lifts unresolved water over filtered terrain.
+    // Unresolved water is lifted over the filtered terrain.
     let level_at = |p: DVec3, water: f64, resolved: bool| {
-        if physical_channels { return Some(water); }
         let terrain = planet.sample_terrain(planet_point(p), footprint_m).surface.bed_elevation_m;
         if resolved {
             (terrain <= water + 0.25).then_some(water)
@@ -187,15 +186,14 @@ fn ribbons(
         }
     };
     for reach in reaches {
-        // Keep the shared curve tessellation for subgrid channels. Legacy
-        // ribbons thin vertices on coarse tiles on a common distance grid.
+        // Coarse tiles thin vertices on a common distance grid.
         let step = (0.5 * footprint_m) as f32;
         let bucket = |v: &igor_renderer::planet_generation::rivers::WaterVertex| (v.distance_m / step).floor();
         let vertices = &reach.vertices;
         let kept: Vec<_> = vertices
             .iter()
             .enumerate()
-            .filter(|&(i, v)| physical_channels || i == 0 || i + 1 == vertices.len() || bucket(v) != bucket(&vertices[i - 1]))
+            .filter(|&(i, v)| i == 0 || i + 1 == vertices.len() || bucket(v) != bucket(&vertices[i - 1]))
             .map(|(_, v)| *v)
             .collect();
         if kept.len() < 2 {
@@ -252,9 +250,7 @@ fn ribbons(
                     // wetted and bankfull widths and at least a fraction of
                     // the sample spacing, so it stays visible.
                     taper
-                        * if physical_channels {
-                            half_wet
-                        } else if half_bankfull >= footprint_m {
+                        * if half_bankfull >= footprint_m {
                             1.1 * half_wet
                         } else {
                             (0.5 * (half_wet + half_bankfull)).max(MIN_HALF_WIDTH_FRACTION * footprint_m)
@@ -338,18 +334,20 @@ fn lakes(planet: &Planet, tile: Tile, anchor: DVec3, heights: &[f64], mesh: &mut
     }
 }
 
-/// Lake sheets of the global hydrology at their steady stage, on the
-/// tile's vertex grid: a quad where a corner lies in an inundated drainage
-/// cell of a lake and the terrain at one corner lies below its stage.
-fn global_lakes(
-    global: &igor_renderer::planet_generation::hydrology::GlobalHydrology,
-    window: Option<&igor_renderer::planet_generation::hydrology::global::WindowTerrain>,
+/// Lake sheets on the tile's vertex grid: a quad where a corner lies in a
+/// lake and the terrain at one corner lies below its level. Inside a
+/// simulated window the lakes are the simulation's; elsewhere they are the
+/// global hydrology's at their steady stage.
+fn sheets(
+    planet: &Planet,
+    evolved: Option<&igor_renderer::planet_generation::hydrology::landscape::EvolvedSurface>,
     radius: f64,
     tile: Tile,
     anchor: DVec3,
     heights: &[f64],
     mesh: &mut WaterMesh,
 ) {
+    let global = planet.global_hydrology();
     let n = GRID + 1;
     let directions: Vec<DVec3> = (0..n * n)
         .map(|i| tile.direction(DVec2::new((i % n) as f64 / GRID as f64, (i / n) as f64 / GRID as f64)))
@@ -358,8 +356,10 @@ fn global_lakes(
         .iter()
         .map(|&p| {
             let p = planet_point(p);
-            let lake = if let Some(window) = window { window.lake_surface_at(p, global) } else { global.lake_at(p) };
-            lake.map(|(_, l)| (l.stage_m, l.inflow_m3_s))
+            match evolved {
+                Some(e) if e.weight(p) > 0.0 => e.lake_near(p),
+                _ => global.and_then(|g| g.lake_at(p)).map(|(_, l)| (l.stage_m, l.inflow_m3_s)),
+            }
         })
         .collect();
     if lake.iter().all(Option::is_none) {

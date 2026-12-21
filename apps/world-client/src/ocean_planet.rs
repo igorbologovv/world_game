@@ -13,7 +13,10 @@ use bevy::{
 };
 use igor_renderer::planet_generation::{
     climate::{Climate, ClimateConfig},
-    hydrology::global::{EvolutionConfig, GlobalConfig, GlobalHydrology, GlobalRiverConfig, GlobalRivers, LandscapeEvolution, WindowTerrain},
+    hydrology::{
+        global::{GlobalConfig, GlobalHydrology},
+        landscape::EvolvedSurface,
+    },
     rivers::{RiverConfig, RiverMorphology, RiverNetwork, RiverRouting, RiverTerrain, WatershedErosion, WatershedPilot},
     surface_water::erosion::{ErosionAlgorithm, ErosionConfig},
     GeographyConfig, Planet, PlanetConfig, PlanetPoint, TerrainDeformation,
@@ -26,7 +29,7 @@ pub(super) const USAGE: &str = "Usage: world-client --planet ocean [--seed N] [-
                                world-client --planet geography [--seed N] [--depth-m M] [--view orbit|continental|regional|aerial] \
                                [--latitude-deg DEG] [--longitude-deg DEG] [--land-scale S] \
                                [--coast-roughness S] [--archipelagos N] [--terrain-deformation multiscale|ridges|structural|structural-ground|constructive|constructive-ground|legacy|revised] \
-                               [--hydrology on|off|watershed|regional-water|global] [--landscape-evolution on|off] [--landscape-window DIR] [--erosion-iterations N] [--erosion-time-scale F] [--rainfall-multiplier F] [--erosion-algorithm coupled|reference] [--watershed-erosion analytical|evolved] [--river-morphology baseline|wfc] [--river-routing skeleton|terrain] [--view ground --eye-height-m H] [--heading-deg DEG] [--tilt-deg DEG]";
+                               [--hydrology on|off|watershed|regional-water|global] [--landscape-window DIR] [--erosion-iterations N] [--erosion-time-scale F] [--rainfall-multiplier F] [--erosion-algorithm coupled|reference] [--watershed-erosion analytical|evolved] [--river-morphology baseline|wfc] [--river-routing skeleton|terrain] [--view ground --eye-height-m H] [--heading-deg DEG] [--tilt-deg DEG]";
 
 #[derive(Clone, Copy, Resource)]
 pub(super) struct GeographyOrbit {
@@ -198,11 +201,9 @@ impl Launch {
         let mut rainfall_multiplier_set = false;
         let mut morphology = RiverMorphology::Baseline;
         let mut routing = RiverRouting::Skeleton;
-        // Landscape evolution of the revised terrain: fluvial erosion,
-        // sediment and hillslopes on the global drainage.
-        let mut landscape_evolution = false;
-        // Regional window evolution saved by the renderer's landscape_lab
-        // resolution experiment (a run directory).
+        // Landscape simulated on a window by the renderer's landscape_lab
+        // (a run directory): its surface and water replace the planet's
+        // inside the window.
         let mut landscape_window: Option<std::path::PathBuf> = None;
         let mut ground_height: Option<f64> = None;
         let mut heading: Option<f64> = None;
@@ -318,13 +319,6 @@ impl Launch {
                     }
                     tilt = Some(degrees);
                 }
-                "--landscape-evolution" if geography_enabled => {
-                    landscape_evolution = match value.as_str() {
-                        "on" => true,
-                        "off" => false,
-                        _ => return Err(format!("Unsupported landscape evolution {value}; use on or off")),
-                    };
-                }
                 "--landscape-window" if geography_enabled => {
                     landscape_window = Some(value.into());
                 }
@@ -366,12 +360,9 @@ impl Launch {
                 return Err("global hydrology requires --terrain-deformation legacy or revised".into());
             }
             if landscape_window.is_some()
-                && (deformation != TerrainDeformation::Revised || landscape_evolution || !matches!(hydrology, HydrologyMode::Off | HydrologyMode::Global))
+                && (deformation != TerrainDeformation::Revised || !matches!(hydrology, HydrologyMode::Off | HydrologyMode::Global))
             {
-                return Err("--landscape-window needs --terrain-deformation revised, --landscape-evolution off and --hydrology off or global".into());
-            }
-            if landscape_evolution && deformation != TerrainDeformation::Revised {
-                return Err("landscape evolution requires --terrain-deformation revised".into());
+                return Err("--landscape-window needs --terrain-deformation revised and --hydrology off or global".into());
             }
             if matches!(hydrology, HydrologyMode::RegionalWater) && deformation != TerrainDeformation::Legacy {
                 return Err("regional-water requires --terrain-deformation legacy".into());
@@ -397,33 +388,21 @@ impl Launch {
             if deformation == TerrainDeformation::Constructive && !matches!(hydrology, HydrologyMode::Off) {
                 return Err("constructive mountains are a terrain-only experiment; pass --hydrology off".into());
             }
-            // The evolved landscape replaces the native terrain before any
-            // drainage is routed on it.
-            if landscape_evolution {
-                let evolution = evolved_landscape(&planet)?;
-                planet = planet.with_landscape_evolution(evolution);
-            }
-            // The window's evolved terrain replaces the native terrain
-            // inside it; everything outside stays native.
+            // Global drainage samples the native terrain; it is built
+            // before the simulated window replaces the terrain inside it.
+            let global = if matches!(hydrology, HydrologyMode::Global) { Some(global_hydrology(&planet)?) } else { None };
             if let Some(dir) = &landscape_window {
-                let window = WindowTerrain::load(dir)?;
-                eprintln!("Landscape window {} ({} × {} cells)", dir.display(), window.grid().columns(), window.grid().rows());
-                planet = planet.with_window_evolution(Arc::new(window));
+                let evolved = EvolvedSurface::load(dir)?;
+                let (rivers, lakes) = evolved.counts();
+                eprintln!(
+                    "Simulated landscape {} ({} × {} nodes at {:.0} m): {rivers} rivers, {lakes} lakes",
+                    dir.display(),
+                    evolved.lattice().columns(),
+                    evolved.lattice().rows(),
+                    evolved.lattice().spacing_m()
+                );
+                planet = planet.with_evolved_surface(Arc::new(evolved));
             }
-            // Global drainage samples the native terrain, before any
-            // regional erosion displaces it; it is attached afterwards.
-            let global = if matches!(hydrology, HydrologyMode::Global) {
-                if let Some(dir) = &landscape_window {
-                    let window = planet.window_evolution().expect("loaded above");
-                    let saved = window.load_hydrology(dir)?;
-                    eprintln!("Loaded final landscape hydrology: {:?}", saved.stats());
-                    Some(Arc::new(saved))
-                } else {
-                    Some(global_hydrology(&planet)?)
-                }
-            } else {
-                None
-            };
             if erosion.iterations > 0 {
                 let cache = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                     .join("../../.igor-cache/regional-erosion");
@@ -440,26 +419,7 @@ impl Launch {
                     planet = planet.with_regional_water(&cache)?;
                 }
                 HydrologyMode::Global => {
-                    let global = global.expect("built above");
-                    planet = planet.with_global_hydrology(global.clone());
-                    // Rivers are drawn on the final terrain, regional
-                    // erosion included.
-                    let clock = std::time::Instant::now();
-                    let config = if landscape_window.is_some() {
-                        GlobalRiverConfig::for_window(global.grid())
-                    } else { GlobalRiverConfig::default() };
-                    let rivers = GlobalRivers::build(&planet, &global, config)?;
-                    let stats = rivers.stats();
-                    eprintln!(
-                        "Global rivers in {:.1} s: {} reaches, {:.0} km, {} mouths, {} lake inflows, {} lake outflows",
-                        clock.elapsed().as_secs_f64(),
-                        stats.reaches,
-                        stats.length_m / 1e3,
-                        stats.mouths,
-                        stats.lake_inflows,
-                        stats.lake_outflows
-                    );
-                    planet = planet.with_global_rivers(Arc::new(rivers));
+                    planet = planet.with_global_hydrology(global.expect("built above"));
                 }
                 HydrologyMode::Off => {
                     eprintln!("Inland water display off.");
@@ -489,23 +449,6 @@ impl Launch {
             orbit: geography_enabled.then_some(orbit),
         })
     }
-}
-
-/// Load or simulate the cached landscape evolution of the native revised
-/// terrain and report its sediment budget.
-fn evolved_landscape(planet: &Planet) -> Result<Arc<LandscapeEvolution>, String> {
-    let cache = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.igor-cache/landscape-evolution");
-    let evolution = LandscapeEvolution::load_or_simulate(planet, EvolutionConfig::default(), GlobalConfig::default().rows, &cache)?;
-    let stats = evolution.stats();
-    eprintln!(
-        "Landscape evolution over {:.1} Myr: eroded {:.2e} m³, deposited {:.2e} m³, exported {:.2e} m³; mean land change {:.1} m",
-        evolution.config().duration_yr / 1e6,
-        stats.total(|s| s.eroded_m3),
-        stats.total(|s| s.deposited_m3),
-        stats.total(|s| s.exported_m3),
-        stats.mean_change_m,
-    );
-    Ok(Arc::new(evolution))
 }
 
 /// Load or build the cached global drainage of the native planet and report
@@ -800,15 +743,12 @@ mod tests {
         assert_eq!(revised.planet.generation_version(), 25);
         assert!(revised.planet.ground_detail_enabled());
         assert!(parse("geography --terrain-deformation revised --hydrology regional-water").is_err());
-        // Landscape evolution belongs to the revised terrain only.
-        assert!(parse("geography --terrain-deformation legacy --hydrology off --landscape-evolution on").is_err());
-        assert!(parse("geography --terrain-deformation revised --hydrology off --landscape-evolution maybe").is_err());
-        let off = parse("geography --seed 42 --terrain-deformation revised --hydrology off --landscape-evolution off").unwrap();
-        assert!(off.planet.landscape_evolution().is_none());
-        // The window experiment loads a saved run on the native revised terrain only.
-        assert!(parse("geography --terrain-deformation revised --hydrology global --landscape-window /nonexistent").is_err());
-        assert!(parse("geography --terrain-deformation revised --hydrology off --landscape-evolution on --landscape-window /nonexistent").is_err());
+        // The simulated window loads a saved run on the revised terrain only.
+        assert!(parse("geography --terrain-deformation revised --hydrology off --landscape-window /nonexistent").is_err());
         assert!(parse("geography --terrain-deformation legacy --hydrology off --landscape-window /nonexistent").is_err());
+        assert!(parse("geography --terrain-deformation revised --hydrology off --landscape-evolution on").is_err());
+        let off = parse("geography --seed 42 --terrain-deformation revised --hydrology off").unwrap();
+        assert!(off.planet.evolved_surface().is_none());
     }
 
     #[test]
