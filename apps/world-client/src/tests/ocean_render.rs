@@ -1217,6 +1217,53 @@ fn evolved_window_water_streaming() {
     settle(&mut app, "return to lake", true);
 }
 
+/// Capture the synthetic analytical deformation example using the same
+/// landscape-window launch arguments as the interactive client.
+#[test]
+#[ignore = "requires the generated analytical deformation demo and a Vulkan adapter"]
+fn analytical_deformation_demo_render() {
+    use crate::ocean_planet::{self, Pose};
+    use world_terrain::OrbitalGeographyResidency;
+
+    let output = Path::new(WORKSPACE_ROOT).join(".igor-cache/analytical-deformation-demo");
+    let launch = ocean_planet::Launch::parse([
+        "geography".into(),
+        "--seed".into(), "42".into(),
+        "--terrain-deformation".into(), "revised".into(),
+        "--hydrology".into(), "off".into(),
+        "--landscape-window".into(), output.to_string_lossy().into_owned(),
+        "--latitude-deg".into(), "-18.379028320312".into(),
+        "--longitude-deg".into(), "95.265747070312".into(),
+        "--view".into(), "ground".into(),
+        "--eye-height-m".into(), "1450".into(),
+        "--tilt-deg".into(), "-90".into(),
+        "--heading-deg".into(), "0".into(),
+    ].into_iter()).unwrap();
+    let overview = launch.pose;
+    let (mut app, target) = new_planet_app(launch);
+    for (name, pose) in [
+        ("overview.png", overview),
+        ("close-up.png", Pose { altitude_m: overview.altitude_m - 950.0, ..overview }),
+        ("water-oblique.png", Pose { altitude_m: overview.altitude_m - 1320.0, tilt_deg: -48.0, ..overview }),
+    ] {
+        app.insert_resource(pose);
+        let start = std::time::Instant::now();
+        let mut frames = 0;
+        loop {
+            render_frame(&mut app);
+            frames += 1;
+            let state = app.world().resource::<OrbitalGeographyResidency>();
+            if state.ready && frames >= 4 {
+                assert!(state.water_tiles > 0, "analytical channels have no water meshes");
+                println!("{name}: terrain LOD {}, {} water tiles, {:.2}s", state.finest_level, state.water_tiles, start.elapsed().as_secs_f64());
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(240), "demo terrain never settled");
+        }
+        capture(&mut app, &target, output.join(name));
+    }
+}
+
 #[test]
 #[ignore = "requires a Vulkan adapter and writes game screenshots"]
 fn geography_inspection_flight() {
@@ -1535,6 +1582,7 @@ fn new_planet_app(launch: crate::ocean_planet::Launch) -> (App, Handle<Image>) {
             .build()
             .disable::<WinitPlugin>()
             .disable::<PipelinedRenderingPlugin>()
+            .set(ocean_planet::planet_asset_plugin())
             .set(WindowPlugin {
                 primary_window: None,
                 exit_condition: ExitCondition::DontExit,

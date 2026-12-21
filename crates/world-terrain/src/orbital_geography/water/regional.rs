@@ -150,12 +150,7 @@ pub(super) fn build(
         (footprint_m / SPACING_M - 1.0).clamp(0.0, 1.0)
     };
     let lift = 0.3 + 0.03 * footprint_m;
-    let mut mesh = WaterMesh {
-        positions: Vec::new(),
-        normals: Vec::new(),
-        colors: Vec::new(),
-        indices: Vec::new(),
-    };
+    let mut mesh = WaterMesh::default();
     let mut polygon = Vec::with_capacity(8);
     let mut scratch = Vec::with_capacity(8);
     let cells = water.cells();

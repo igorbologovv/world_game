@@ -27,22 +27,28 @@
 //! Lakes of the global hydrology are drawn the same way at their steady
 //! stage. Inside a simulated landscape window
 //! ([`igor_renderer::planet_generation::hydrology::landscape::EvolvedSurface`])
-//! only the simulation's water is drawn: its rivers as the same ribbons as
-//! the legacy planetary rivers (at their water surface where the tile
-//! resolves the channel, lifted above the filtered ground where it does
-//! not), and its lakes as sheets at their simulated level.
+//! only the saved water is drawn. Base-only landscapes use the legacy
+//! ribbons; analytical landscapes intersect the saved river stage with
+//! the terrain triangles and render the resulting wet surface with the
+//! shared animated inland-water optics. Lakes use their saved level.
 
 mod regional;
 mod watershed;
+mod analytical;
 
 use std::{collections::HashMap, sync::Arc};
 
 use bevy::{
     asset::RenderAssetUsages,
+    image::{ImageAddressMode, ImageFilterMode, ImageLoaderSettings, ImageSampler, ImageSamplerDescriptor},
     light::NotShadowCaster,
     math::{DVec2, DVec3},
     mesh::{Indices, PrimitiveTopology},
+    pbr::MaterialPlugin,
     prelude::*,
+    reflect::TypePath,
+    render::render_resource::AsBindGroup,
+    shader::{Shader, ShaderRef},
 };
 use igor_renderer::planet_generation::Planet;
 use world_core::runtime::PlanetFixedCamera;
@@ -59,21 +65,64 @@ const MIN_HALF_WIDTH_FRACTION: f64 = 0.2;
 const MAX_PIECES: usize = 4_096;
 
 /// Inland water surface of one tile, in tile-local coordinates.
+#[derive(Default)]
 pub(super) struct WaterMesh {
     positions: Vec<[f32; 3]>,
     normals: Vec<[f32; 3]>,
     colors: Vec<[f32; 4]>,
     indices: Vec<u32>,
+    physical_stage: bool,
+    optical_uv: Vec<[f32; 2]>,
+    origin_offset: DVec3,
 }
 
 impl WaterMesh {
     fn mesh(&self) -> Mesh {
-        Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
+        let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
             .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, self.positions.clone())
             .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, self.normals.clone())
             .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, self.colors.clone())
-            .with_inserted_indices(Indices::U32(self.indices.clone()))
+            .with_inserted_indices(Indices::U32(self.indices.clone()));
+        if self.physical_stage {
+            mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, self.optical_uv.clone());
+        }
+        mesh
     }
+}
+
+/// Bind the existing inland-water optics shader, with its river velocity,
+/// measured depth, animated ripples, Fresnel reflection and absorption.
+#[derive(Asset, AsBindGroup, TypePath, Clone)]
+pub(super) struct StageWaterMaterial {
+    #[texture(0)]
+    #[sampler(1)]
+    ripples: Handle<Image>,
+    #[texture(2, dimension = "2d_array")]
+    #[sampler(3)]
+    cloud_map: Option<Handle<Image>>,
+    #[texture(4, dimension = "2d_array")]
+    cloud_irradiance: Option<Handle<Image>>,
+    #[texture(5, sample_type = "float", filterable = false)]
+    cloud_layout: Option<Handle<Image>>,
+}
+
+impl Material for StageWaterMaterial {
+    fn alpha_mode(&self) -> AlphaMode { AlphaMode::Blend }
+    fn vertex_shader() -> ShaderRef { "shaders/river_water.wesl".into() }
+    fn fragment_shader() -> ShaderRef { "shaders/river_water.wesl".into() }
+}
+
+#[derive(Resource)]
+struct WaterCloudModule(#[allow(dead_code)] Handle<Shader>);
+
+pub(super) fn install(app: &mut App) {
+    app.add_plugins(MaterialPlugin::<StageWaterMaterial>::default());
+    // The orbital terrain mode does not otherwise install the inland-water
+    // shader's shared cloud-light module.
+    let shader = app.world_mut().resource_mut::<Assets<Shader>>().add(Shader::from_wesl(
+        igor_renderer::cloud_light::CLOUD_LIGHT_CORE_WGSL, "shaders/colibri_cloud_light.wesl",
+    ));
+    app.insert_resource(WaterCloudModule(shader));
 }
 
 fn glam(v: DVec3) -> igor_renderer::glam::DVec3 {
@@ -115,12 +164,18 @@ pub(super) fn build(planet: &Planet, tile: Tile, footprint_m: f64, anchor: DVec3
         + 2.0 * footprint_m;
     let evolved = planet.evolved_surface().map(Arc::as_ref);
     if planet.global_hydrology().is_some() || evolved.is_some() {
-        let mut mesh = WaterMesh { positions: Vec::new(), normals: Vec::new(), colors: Vec::new(), indices: Vec::new() };
+        let mut mesh = WaterMesh::default();
         if let Some(evolved) = evolved {
             let reaches = evolved.water_reaches(glam(center), cap_m, MIN_BANKFULL_FRACTION * footprint_m);
-            ribbons(planet, tile, footprint_m, anchor, heights, &reaches, &mut mesh);
+            if evolved.has_deformations() {
+                analytical::build(tile, anchor, radius, cap_m, heights, &reaches, &mut mesh);
+                mesh.physical_stage = !mesh.indices.is_empty();
+            } else {
+                ribbons(planet, tile, footprint_m, anchor, heights, &reaches, &mut mesh);
+            }
         }
-        sheets(planet, evolved, radius, tile, anchor, heights, &mut mesh);
+        let water_anchor = anchor + mesh.origin_offset;
+        sheets(planet, evolved, radius, tile, water_anchor, heights, &mut mesh);
         return (!mesh.indices.is_empty()).then(|| Arc::new(mesh));
     }
     let rivers = planet.rivers();
@@ -140,7 +195,7 @@ pub(super) fn build(planet: &Planet, tile: Tile, footprint_m: f64, anchor: DVec3
     if reaches.is_empty() && !has_lakes {
         return None;
     }
-    let mut mesh = WaterMesh { positions: Vec::new(), normals: Vec::new(), colors: Vec::new(), indices: Vec::new() };
+    let mut mesh = WaterMesh::default();
     ribbons(planet, tile, footprint_m, anchor, heights, &reaches, &mut mesh);
     if has_lakes {
         lakes(planet, tile, anchor, heights, &mut mesh);
@@ -377,7 +432,12 @@ fn sheets(
                 let q = directions[i];
                 mesh.positions.push((q * (radius + level) - anchor).as_vec3().to_array());
                 mesh.normals.push(q.as_vec3().to_array());
-                mesh.colors.push(color(inflow.max(1_000.0)));
+                if mesh.physical_stage {
+                    mesh.colors.push([0.0, 0.0, 0.0, (level - heights[i]) as f32]);
+                    mesh.optical_uv.push([0.0, 1.0]);
+                } else {
+                    mesh.colors.push(color(inflow.max(1_000.0)));
+                }
             }
             mesh.indices.extend_from_slice(&[base, base + 2, base + 1, base + 1, base + 2, base + 3]);
         }
@@ -392,6 +452,7 @@ pub(super) struct RiverWater;
 #[derive(Default)]
 pub(super) struct WaterEntities {
     material: Option<Handle<StandardMaterial>>,
+    physical_material: Option<Handle<StageWaterMaterial>>,
     /// Entity and the address of its mesh data (identity only).
     live: HashMap<Tile, (Entity, usize)>,
 }
@@ -404,6 +465,8 @@ pub(super) fn sync(
     cameras: Query<&PlanetFixedCamera>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut stage_materials: ResMut<Assets<StageWaterMaterial>>,
+    asset_server: Res<AssetServer>,
     mut state: Local<WaterEntities>,
     mut transforms: Query<&mut Transform, With<RiverWater>>,
 ) {
@@ -423,9 +486,21 @@ pub(super) fn sync(
             })
         })
         .clone();
+    let physical_material = state.physical_material.get_or_insert_with(|| {
+        let ripples = asset_server.load_builder().with_settings(|settings: &mut ImageLoaderSettings| {
+            settings.is_srgb = false;
+            settings.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+                address_mode_u: ImageAddressMode::Repeat,
+                address_mode_v: ImageAddressMode::Repeat,
+                mipmap_filter: ImageFilterMode::Linear,
+                ..ImageSamplerDescriptor::linear()
+            });
+        }).load("textures/water/freshwater.ktx2");
+        stage_materials.add(StageWaterMaterial { ripples, cloud_map: None, cloud_irradiance: None, cloud_layout: None })
+    }).clone();
     let mut keep: HashMap<Tile, (Entity, usize)> = HashMap::with_capacity(terrain.water.len());
     for (tile, anchor, water) in &terrain.water {
-        let translation = (*anchor - eye).as_vec3();
+        let translation = (*anchor + water.origin_offset - eye).as_vec3();
         let ptr = Arc::as_ptr(water) as usize;
         match state.live.remove(tile) {
             Some((entity, old)) if old == ptr => {
@@ -438,16 +513,18 @@ pub(super) fn sync(
                 if let Some((entity, _)) = previous {
                     commands.entity(entity).despawn();
                 }
-                let entity = commands
-                    .spawn((
+                let mut entity = commands.spawn((
                         Mesh3d(meshes.add(water.mesh())),
-                        MeshMaterial3d(material.clone()),
                         Transform::from_translation(translation),
                         NotShadowCaster,
                         RiverWater,
-                    ))
-                    .id();
-                keep.insert(*tile, (entity, ptr));
+                    ));
+                if water.physical_stage {
+                    entity.insert(MeshMaterial3d(physical_material.clone()));
+                } else {
+                    entity.insert(MeshMaterial3d(material.clone()));
+                }
+                keep.insert(*tile, (entity.id(), ptr));
             }
         }
     }

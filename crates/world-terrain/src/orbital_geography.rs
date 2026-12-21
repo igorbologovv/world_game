@@ -487,6 +487,7 @@ impl Plugin for OrbitalGeographyPlugin {
         if self.planet.geography().is_none() || !point_surface::install_orbit(app) {
             return;
         }
+        water::install(app);
         app.insert_resource(OrbitalTerrain {
             planet: self.planet.clone(),
             tree: Quadtree::default(),

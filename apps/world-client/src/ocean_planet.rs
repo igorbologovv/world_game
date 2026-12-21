@@ -534,7 +534,7 @@ pub(super) fn run(launch: Launch) {
     } else {
         "Colibri | Ocean Planet (F1 Surface · F2 Flight · F3 Orbit)".into()
     };
-    app.add_plugins(DefaultPlugins.set(WindowPlugin {
+    app.add_plugins(DefaultPlugins.set(planet_asset_plugin()).set(WindowPlugin {
         primary_window: Some(Window {
             title,
             ..default()
@@ -549,6 +549,19 @@ pub(super) fn run(launch: Launch) {
     }
     install(&mut app, launch);
     app.run();
+}
+
+/// Resolve the same shader and texture assets as the regular client, even
+/// when Cargo starts the planet view from the application crate directory.
+pub(super) fn planet_asset_plugin() -> bevy::asset::AssetPlugin {
+    let executable = std::env::current_exe().ok();
+    let override_root = std::env::var_os("BEVY_ASSET_ROOT");
+    let assets = crate::client_assets(
+        std::path::Path::new(crate::WORKSPACE_ROOT),
+        executable.as_deref(),
+        override_root.as_deref().map(std::path::Path::new),
+    );
+    crate::asset_plugin(&assets)
 }
 
 #[derive(Resource)]

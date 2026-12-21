@@ -27,12 +27,7 @@ pub(super) fn build(
         let plane = corners[i].cross(corners[(i + 1) % 4]).normalize();
         plane * plane.dot(center).signum()
     });
-    let mut mesh = WaterMesh {
-        positions: Vec::new(),
-        normals: Vec::new(),
-        colors: Vec::new(),
-        indices: Vec::new(),
-    };
+    let mut mesh = WaterMesh::default();
     for reach in reaches {
         let path = &reach.vertices;
         if path.len() < 2 {
