@@ -1131,45 +1131,63 @@ fn evolved_window_water_streaming() {
     let rivers = planet.global_rivers().unwrap();
     let stats = rivers.stats();
     assert!(stats.mouths > 0 && stats.lake_inflows > 0 && stats.lake_outflows > 0, "{stats:?}");
-    // Rivers follow the continuous terrain and conserve the runoff.
-    assert!(stats.closure_m3_s().abs() < 1e-6 * stats.runoff_m3_s, "{stats:?}");
-    let check = rivers.validate_on(&planet);
-    assert_eq!(check.rising_surfaces + check.submerged_beds, 0, "{check:?}");
-    assert!(check.angle_p50_deg < 5.0, "{check:?}");
     let center = grid.point(grid.id(grid.columns() / 2, grid.rows() / 2));
     let reaches = rivers.water_reaches(center.at_radius(1.0), 500_000.0, 0.0);
-    // Verify the drawn profiles against the uncarved terrain at the routing
-    // footprint, and the lake ends at their stage.
-    let footprint = rivers.config().footprint_m;
+    // Verify the profiles including the physically resolved channel bed and
+    // both kinds of standing-water connections on the actual island.
     let mut dry = 0;
     let mut checked = 0;
+    let mut lake_starts = std::collections::HashSet::new();
     let mut lake_ends = 0;
     for reach in &reaches {
-        let r = reach.river.0 as usize;
-        let profile = rivers.profile(r);
+        let profile = rivers.profile(reach.river.0 as usize);
         assert!(profile.windows(2).all(|p| p[0].2 >= p[1].2));
         assert!(profile.iter().all(|p| p.2 >= p.1));
-        if let igor_renderer::planet_generation::hydrology::global::RiverEnd::Lake(id) = rivers.reach_end(r) {
-            let last = profile.last().unwrap();
-            let stage = hydrology.lakes()[id as usize].stage_m;
-            assert!((last.2 - stage.max(last.1)).abs() < 0.001, "reach {r} ends at lake {id} stage {stage} but water {}", last.2);
+        let first = reach.vertices.first().unwrap();
+        let last = reach.vertices.last().unwrap();
+        if let Some((id, lake)) = hydrology.lake_at(PlanetPoint::from_cartesian(first.point).unwrap()) {
+            assert!((f64::from(first.water_surface_m) - lake.stage_m).abs() < 0.001, "reach {} starts at lake {id} stage {} but water {}", reach.river.0, lake.stage_m, first.water_surface_m);
+            lake_starts.insert(id);
+        }
+        if let Some((_, lake)) = hydrology.lake_at(PlanetPoint::from_cartesian(last.point).unwrap()) {
+            assert!((f64::from(last.water_surface_m) - lake.stage_m).abs() < 0.001, "reach {} ends at lake stage {} but water {}", reach.river.0, lake.stage_m, last.water_surface_m);
             lake_ends += 1;
         }
-        for v in &reach.vertices {
-            let terrain = planet.sample_terrain(PlanetPoint::from_cartesian(v.point).unwrap(), footprint).surface;
+        for (v, profile) in reach.vertices.iter().zip(&profile) {
+            let p = PlanetPoint::from_cartesian(v.point).unwrap();
+            let terrain = planet.sample_terrain(p, 0.65).surface;
             if !terrain.marine {
                 checked += 1;
-                dry += usize::from(terrain.bed_elevation_m > f64::from(v.water_surface_m) + 0.25);
+                if terrain.bed_elevation_m > f64::from(v.water_surface_m) + 0.25 {
+                    dry += 1;
+                    let cell = hydrology.cell_at_checked(p).unwrap();
+                    println!("dry reach {}, distance {:.1}, cell {cell}, Q {:.2}, drawn bed {:.2}, target bed {:.2}, water {:.2}, routed floor {:.2}, lake {:?}, native {:.2}", reach.river.0, v.distance_m, v.discharge_m3_s, terrain.bed_elevation_m, profile.1, profile.2, hydrology.height_m(cell), hydrology.lake_at_cell(cell), planet.without_rivers().sample_terrain(p, 0.65).surface.bed_elevation_m);
+                }
+            }
+        }
+        for pair in reach.vertices.windows(2) {
+            let p = PlanetPoint::from_cartesian(pair[0].point.lerp(pair[1].point, 0.5)).unwrap();
+            let terrain = planet.sample_terrain(p, 0.65).surface;
+            if !terrain.marine {
+                checked += 1;
+                let level = 0.5 * (f64::from(pair[0].water_surface_m) + f64::from(pair[1].water_surface_m));
+                dry += usize::from(terrain.bed_elevation_m > level + 0.25);
             }
         }
     }
-    println!("window river geometry {stats:?}, {check:?}, {checked} land vertices, {dry} dry, {lake_ends} lake ends");
+    for (id, lake) in hydrology.lakes().iter().enumerate() {
+        if lake.area_m2 > 0.0 && lake.outflow_m3_s >= rivers.config().min_discharge_m3_s {
+            assert!(lake_starts.contains(&(id as u32)), "outlet of lake {id} did not reach wet lake geometry");
+        }
+    }
+    println!("window river geometry {:?}, {checked} land vertices and midpoints, {dry} dry samples, {} wet lake starts, {lake_ends} wet lake ends", stats, lake_starts.len());
     assert_eq!(dry, 0);
     let lake = hydrology.lakes().iter().filter(|l| l.area_m2 > 0.0).max_by(|a, b| a.area_m2.total_cmp(&b.area_m2)).unwrap();
     let lake_point = grid.point(lake.floor);
     let lake_stage = lake.stage_m;
     let bed = planet.sample_terrain(lake_point, 0.65).surface.bed_elevation_m;
     assert!(bed < lake_stage);
+    assert!(planet.window_evolution().unwrap().riverbed_at(lake_point).is_some());
     let longest = reaches.iter().max_by(|a, b| a.vertices.last().unwrap().distance_m.total_cmp(&b.vertices.last().unwrap().distance_m)).unwrap();
     let river = longest.vertices[longest.vertices.len() / 2..].iter().find(|v| {
         let point = PlanetPoint::from_cartesian(v.point).unwrap();

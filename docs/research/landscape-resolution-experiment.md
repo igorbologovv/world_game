@@ -192,17 +192,11 @@ for the format and the rendering integration.
 
 ## Spatial subgrid channel experiment
 
-> **Superseded.** The cell-local cubic curves, the `channel-baseline` model
-> option, the curve section of `hydrology.bin` and the river carving have
-> been removed. The `channel` model is centre-based again, and rivers are
-> traced continuously on the evolved terrain; see [continuous river
-> routing](../../vendor/igor-renderer/docs/continuous-rivers.md). Saved
-> windows from this experiment still load: their curve section is ignored.
-> The record below describes the removed model.
-
-The `channel` model integrated the lengths and occupied areas of cell-local
-cubic river curves, and its `hydrology.bin` supplied both terrain carving and
-water ribbons.
+The `channel` model now integrates the lengths and occupied areas of cell-local
+cubic river curves. The earlier centre-based evolution is available as
+`--model channel-baseline`, including the existing `island-ch6` data. A new
+`hydrology.bin` contains the final curve parameters and supplies both terrain
+carving and water ribbons. See the [subgrid channel model](../../vendor/igor-renderer/docs/subgrid-channels.md).
 
 From the repository root, run the three-step check and then the original k40
 island experiment (200 steps, initial terrain sampled at k160).
