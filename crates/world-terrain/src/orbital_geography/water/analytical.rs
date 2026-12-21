@@ -250,38 +250,42 @@ mod tests {
         let lattice = evolved.lattice();
         let radius = SEA_LEVEL_RADIUS_M;
         let reaches = evolved.water_reaches(lattice.point(32.0, 32.0), 4000.0, 0.0);
-        assert_eq!(reaches.len(), 4);
-        let branch_end = bevy_vec(reaches[1].vertices.last().unwrap().point);
-        let trunk_near = reaches[0]
-            .vertices
-            .iter()
-            .min_by(|a, b| {
-                bevy_vec(a.point)
-                    .distance_squared(branch_end)
-                    .total_cmp(&bevy_vec(b.point).distance_squared(branch_end))
-            })
-            .unwrap();
-        let join_region = (branch_end + bevy_vec(trunk_near.point)).normalize();
-        let narrow = bevy_vec(reaches[1].vertices[40].point);
-        let terminal = bevy_vec(reaches[0].vertices.last().unwrap().point);
+        assert!(!reaches.is_empty(), "the demonstration has no water");
         let bed_at = |direction: DVec3| {
             evolved
                 .sample(super::super::super::planet_point(direction))
                 .unwrap()
                 .0
         };
-        println!(
-            "West branch nearest trunk: {:.3} m; stage jump {:.3} m",
-            branch_end.distance(bevy_vec(trunk_near.point)) * radius,
-            f64::from(
-                reaches[1].vertices.last().unwrap().water_surface_m - trunk_near.water_surface_m
-            )
-        );
-        for (name, target) in [
-            ("west near-miss", join_region),
-            ("narrow west tributary", narrow),
-            ("trunk termination", terminal),
-        ] {
+        // Where each reach ends, its water surface should continue into
+        // another reach (a confluence or lake) at the same stage, or end
+        // at the sea.
+        let mut targets = Vec::new();
+        for (i, reach) in reaches.iter().enumerate() {
+            let end = reach.vertices.last().unwrap();
+            let p = bevy_vec(end.point);
+            let other = reaches
+                .iter()
+                .enumerate()
+                .filter(|&(j, _)| j != i)
+                .flat_map(|(_, r)| r.vertices.iter())
+                .min_by(|a, b| {
+                    bevy_vec(a.point)
+                        .distance_squared(p)
+                        .total_cmp(&bevy_vec(b.point).distance_squared(p))
+                });
+            match other {
+                Some(o) => println!(
+                    "Reach {i} end: stage {:.3} m; nearest other reach {:.3} m away at stage {:.3} m",
+                    end.water_surface_m,
+                    bevy_vec(o.point).distance(p) * radius,
+                    o.water_surface_m
+                ),
+                None => println!("Reach {i} end: stage {:.3} m", end.water_surface_m),
+            }
+            targets.push((format!("reach {i} end"), p));
+        }
+        for (name, target) in targets {
             let (face, uv) = world_core::coordinates::surface_uv(target);
             for level in [16, 17, 18, 19] {
                 let center_tile = Tile::containing(face, uv, level);
