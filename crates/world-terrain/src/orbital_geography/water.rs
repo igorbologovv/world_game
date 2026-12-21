@@ -157,6 +157,7 @@ fn ribbons(
     mesh: &mut WaterMesh,
 ) {
     let radius = planet.sea_level_radius_m();
+    let physical_channels = planet.global_hydrology().is_some_and(|h| h.has_subgrid_channels());
     let lift = 0.3 + 0.03 * footprint_m;
     let bilinear = |local: DVec2| {
         let g = (local.clamp(DVec2::ZERO, DVec2::ONE) * GRID as f64).min(DVec2::splat(GRID as f64 - 1e-9));
@@ -165,11 +166,11 @@ fn ribbons(
         let h = |x: usize, y: usize| heights[y * (GRID + 1) + x];
         (h(x, y) * (1.0 - fx) + h(x + 1, y) * fx) * (1.0 - fy) + (h(x, y + 1) * (1.0 - fx) + h(x + 1, y + 1) * fx) * fy
     };
-    // One cross-section: left, centre and right vertices at one level. A
-    // resolved channel lies at its water surface, or not at all where the
-    // ground at its centre stands above it (a dry gap); an unresolved one is
-    // lifted above the terrain at the centre and the tile's own surface.
+    // One cross-section: left, centre and right vertices at one level.
+    // Evolved subgrid channels keep the physical stage at every tile level.
+    // The legacy ribbon mode lifts unresolved water over filtered terrain.
     let level_at = |p: DVec3, water: f64, resolved: bool| {
+        if physical_channels { return Some(water); }
         let terrain = planet.sample_terrain(planet_point(p), footprint_m).surface.bed_elevation_m;
         if resolved {
             (terrain <= water + 0.25).then_some(water)
@@ -186,16 +187,15 @@ fn ribbons(
         }
     };
     for reach in reaches {
-        // Thin the vertices to about half the sample spacing on coarse
-        // tiles, on a grid of channel distance shared by every tile, so
-        // neighbouring tiles of one level keep the same vertices.
+        // Keep the shared curve tessellation for subgrid channels. Legacy
+        // ribbons thin vertices on coarse tiles on a common distance grid.
         let step = (0.5 * footprint_m) as f32;
         let bucket = |v: &igor_renderer::planet_generation::rivers::WaterVertex| (v.distance_m / step).floor();
         let vertices = &reach.vertices;
         let kept: Vec<_> = vertices
             .iter()
             .enumerate()
-            .filter(|&(i, v)| i == 0 || i + 1 == vertices.len() || bucket(v) != bucket(&vertices[i - 1]))
+            .filter(|&(i, v)| physical_channels || i == 0 || i + 1 == vertices.len() || bucket(v) != bucket(&vertices[i - 1]))
             .map(|(_, v)| *v)
             .collect();
         if kept.len() < 2 {
@@ -252,7 +252,9 @@ fn ribbons(
                     // wetted and bankfull widths and at least a fraction of
                     // the sample spacing, so it stays visible.
                     taper
-                        * if half_bankfull >= footprint_m {
+                        * if physical_channels {
+                            half_wet
+                        } else if half_bankfull >= footprint_m {
                             1.1 * half_wet
                         } else {
                             (0.5 * (half_wet + half_bankfull)).max(MIN_HALF_WIDTH_FRACTION * footprint_m)

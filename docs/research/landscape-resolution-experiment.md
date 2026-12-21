@@ -189,3 +189,57 @@ terrain. It preserves the original river receivers and discharges for the
 legacy window's rendered channels. See the [renderer's window hydrology
 notes](../../vendor/igor-renderer/docs/grand-refactor-window-hydrology-rendering.md)
 for the format and the rendering integration.
+
+## Spatial subgrid channel experiment
+
+The `channel` model now integrates the lengths and occupied areas of cell-local
+cubic river curves. The earlier centre-based evolution is available as
+`--model channel-baseline`, including the existing `island-ch6` data. A new
+`hydrology.bin` contains the final curve parameters and supplies both terrain
+carving and water ribbons. See the [subgrid channel model](../../vendor/igor-renderer/docs/subgrid-channels.md).
+
+From the repository root, run the three-step check and then the original k40
+island experiment (200 steps, initial terrain sampled at k160).
+
+```sh
+cd vendor/igor-renderer
+cargo run --release --locked --offline --example landscape_lab -- run \
+  --x0 1548 --y0 607 --cols 23 --rows 21 --scales 10 \
+  --years 30000 --dt-yr 10000 --model channel --out island-subgrid-short
+cargo run --release --locked --offline --example landscape_lab -- run \
+  --x0 1548 --y0 607 --cols 23 --rows 21 --scales 40 --initial-k 160 \
+  --years 2000000 --dt-yr 10000 --model channel --out island-subgrid
+cd ../..
+cargo run --release --locked --offline -p world-client -- \
+  --planet geography --seed 42 --terrain-deformation revised \
+  --hydrology global --landscape-window vendor/igor-renderer/island-subgrid/k40-dt10000 \
+  --latitude-deg -18.5 --longitude-deg 94.1 --view regional
+```
+
+### Validation on seed 42
+
+The three-step k10 run and the 200-step k40 run completed. The k40 initial
+height field is byte-identical to `island-ch6/k40-dt10000/initial.f32`.
+The k40 channel geometry occupies 15,456,000 bytes for 772,800 cells at
+20 bytes per cell. All 364,840 directed receiver connections passed corridor,
+shared-boundary and junction validation.
+
+| Test | k10 short | k40 full |
+| --- | ---: | ---: |
+| Simulated years | 30,000 | 2,000,000 |
+| Maximum relative solid-volume residual | 3.85 × 10⁻¹³ | 2.75 × 10⁻¹² |
+| Maximum relative grain-fraction residual | 1.14 × 10⁻¹⁴ | 8.19 × 10⁻¹⁴ |
+| Final water-balance residual (m³/s) | −1.14 × 10⁻¹² | −1.44 × 10⁻¹¹ |
+| Final maximum lake-balance residual (m³/s) | 0 | 0 |
+
+The full evolution took about 361 seconds, excluding initial sampling and
+climate preparation. The centre-based k40 reference had 3.980 km³ of bedrock
+incision and 4,444 km² of newly emerged land. The spatial run had 4.066 km³
+and 4,724 km² respectively. It used the same time steps, climate configuration,
+initial terrain and channel-initiation area.
+
+The full-window Vulkan integration test rendered 149 reaches with 30,452
+adaptively sampled vertices. All 60,745 sampled land vertices and midpoints
+were wet at the resolved bed. Lake entrances, outlets, sea connections and
+streaming from aerial to close views (LOD 12–18) passed. The renderer's 317
+unit tests, terrain's 40 unit tests and workspace all-targets check passed.
