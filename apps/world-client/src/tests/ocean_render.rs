@@ -1265,6 +1265,47 @@ fn analytical_deformation_demo_render() {
 }
 
 #[test]
+#[ignore = "requires the generated analytical deformation demo and a Vulkan adapter"]
+fn analytical_flow_debug_render() {
+    use crate::ocean_planet;
+    use world_terrain::OrbitalGeographyResidency;
+    let output = Path::new(WORKSPACE_ROOT).join(".igor-cache/analytical-deformation-demo");
+    let launch = ocean_planet::Launch::parse([
+        "geography".into(),
+        "--seed".into(), "42".into(),
+        "--terrain-deformation".into(), "revised".into(),
+        "--hydrology".into(), "off".into(),
+        "--landscape-window".into(), output.to_string_lossy().into_owned(),
+        "--flow-debug".into(), "on".into(),
+        "--latitude-deg".into(), "-18.379028320312".into(),
+        "--longitude-deg".into(), "95.265747070312".into(),
+        "--view".into(), "ground".into(),
+        "--eye-height-m".into(), "1450".into(),
+        "--tilt-deg".into(), "-90".into(),
+        "--heading-deg".into(), "180".into(),
+    ].into_iter()).unwrap();
+    let (mut app, target) = new_planet_app(launch);
+    let start = std::time::Instant::now();
+    loop {
+        render_frame(&mut app);
+        let state = app.world().resource::<OrbitalGeographyResidency>();
+        if state.ready && state.water_tiles > 0 { break; }
+        assert!(start.elapsed() < Duration::from_secs(240), "demo terrain never settled");
+    }
+    let legend_visible = |app: &mut App| {
+        app.world_mut().query::<(&Text, &Visibility)>().iter(app.world())
+            .find(|(text, _)| text.0.starts_with("FLOW DEBUG"))
+            .is_some_and(|(_, visibility)| *visibility == Visibility::Visible)
+    };
+    assert!(legend_visible(&mut app));
+    capture(&mut app, &target, output.join("flow-debug.png"));
+    press_key(&mut app, KeyCode::F5, Key::F5);
+    assert!(!legend_visible(&mut app));
+    press_key(&mut app, KeyCode::F5, Key::F5);
+    assert!(legend_visible(&mut app));
+}
+
+#[test]
 #[ignore = "requires a Vulkan adapter and writes game screenshots"]
 fn geography_inspection_flight() {
     use crate::ocean_planet;

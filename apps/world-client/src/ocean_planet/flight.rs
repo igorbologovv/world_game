@@ -36,7 +36,7 @@ const BOOST: f64 = 5.0;
 const RESPONSE: f64 = 10.0;
 
 pub(super) const CONTROLS: &str =
-    "WASD fly · E/Q up/down · right-drag or arrows look · wheel or +/− speed · Shift boost · R reset · F4 terrain view · [ ] inspection light";
+    "WASD fly · E/Q up/down · right-drag or arrows look · wheel or +/− speed · Shift boost · R reset · F4 terrain view · F5 flow debug · [ ] inspection light";
 
 /// Free-flight state and the provider that bounds it at the ground.
 #[derive(Resource)]

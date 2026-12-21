@@ -62,16 +62,7 @@ fn wet_polygon(triangle: [Vertex; 3]) -> Vec<Vertex> {
     polygon
 }
 
-pub(super) fn build(
-    tile: Tile,
-    anchor: DVec3,
-    radius: f64,
-    cap_m: f64,
-    heights: &[f64],
-    reaches: &[WaterReach],
-    mesh: &mut WaterMesh,
-) {
-    let center = tile.direction(DVec2::splat(0.5)) * radius;
+fn local_segments(center: DVec3, radius: f64, cap_m: f64, reaches: &[WaterReach]) -> Vec<Segment> {
     let mut segments = Vec::new();
     for reach in reaches {
         for w in reach.vertices.windows(2) {
@@ -107,42 +98,68 @@ pub(super) fn build(
             }
         }
     }
+    segments
+}
+
+fn sample_vertex(direction: DVec3, radius: f64, bed: f64, segments: &[Segment]) -> Vertex {
+    let point = direction * radius;
+    let mut nearest = f64::INFINITY;
+    let mut vertex = Vertex {
+        direction,
+        stage: bed,
+        depth: 0.0,
+        wet: -1.0,
+        current: DVec3::ZERO,
+    };
+    for segment in segments {
+        let (distance, t) = segment.project(point);
+        if distance >= nearest {
+            continue;
+        }
+        nearest = distance;
+        let stage = segment.stage[0] + t * (segment.stage[1] - segment.stage[0]);
+        let half_width =
+            1.5 * (segment.half_width[0] + t * (segment.half_width[1] - segment.half_width[0]));
+        let depth = stage - bed;
+        vertex = Vertex {
+            direction,
+            stage,
+            depth,
+            wet: depth.min(half_width - distance),
+            current: segment.current,
+        };
+    }
+    vertex
+}
+
+pub(super) fn build(
+    tile: Tile,
+    anchor: DVec3,
+    radius: f64,
+    cap_m: f64,
+    heights: &[f64],
+    reaches: &[WaterReach],
+    mesh: &mut WaterMesh,
+) {
+    let segments = local_segments(
+        tile.direction(DVec2::splat(0.5)) * radius,
+        radius,
+        cap_m,
+        reaches,
+    );
     if segments.is_empty() {
         return;
     }
     let n = GRID + 1;
-    let mut vertices = Vec::with_capacity(n * n);
-    for (i, &bed) in heights.iter().enumerate() {
-        let direction = tile.direction(DVec2::new((i % n) as f64, (i / n) as f64) / GRID as f64);
-        let point = direction * radius;
-        let mut nearest = f64::INFINITY;
-        let mut vertex = Vertex {
-            direction,
-            stage: bed,
-            depth: 0.0,
-            wet: -1.0,
-            current: DVec3::ZERO,
-        };
-        for segment in &segments {
-            let (distance, t) = segment.project(point);
-            if distance >= nearest {
-                continue;
-            }
-            nearest = distance;
-            let stage = segment.stage[0] + t * (segment.stage[1] - segment.stage[0]);
-            let half_width =
-                1.5 * (segment.half_width[0] + t * (segment.half_width[1] - segment.half_width[0]));
-            let depth = stage - bed;
-            vertex = Vertex {
-                direction,
-                stage,
-                depth,
-                wet: depth.min(half_width - distance),
-                current: segment.current,
-            };
-        }
-        vertices.push(vertex);
-    }
+    let vertices: Vec<_> = heights
+        .iter()
+        .enumerate()
+        .map(|(i, &bed)| {
+            let direction =
+                tile.direction(DVec2::new((i % n) as f64, (i / n) as f64) / GRID as f64);
+            sample_vertex(direction, radius, bed, &segments)
+        })
+        .collect();
     // The existing water shader uses periodic texture coordinates in local
     // metres; snap the origin to 128 m so ripples meet across tile edges.
     let snapped = (anchor / 128.0).round() * 128.0;
@@ -186,6 +203,9 @@ pub(super) fn build(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use igor_renderer::planet_generation::{
+        hydrology::landscape::EvolvedSurface, SEA_LEVEL_RADIUS_M,
+    };
 
     #[test]
     fn wet_triangle_ends_at_terrain_intersection() {
@@ -215,5 +235,135 @@ mod tests {
         assert!(clipped.iter().all(|v| v.depth >= 0.0 && v.stage == 10.0));
         assert_eq!(clipped.iter().filter(|v| v.depth == 0.0).count(), 2);
         assert!(wet_polygon([b, c, b]).is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires the saved analytical deformation demonstration"]
+    fn inspect_demo_water_geometry() {
+        let dir = std::env::var_os("ANALYTICAL_DEMO_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../.igor-cache/analytical-deformation-demo")
+            });
+        let evolved = EvolvedSurface::load(&dir).unwrap();
+        let lattice = evolved.lattice();
+        let radius = SEA_LEVEL_RADIUS_M;
+        let reaches = evolved.water_reaches(lattice.point(32.0, 32.0), 4000.0, 0.0);
+        assert_eq!(reaches.len(), 4);
+        let branch_end = bevy_vec(reaches[1].vertices.last().unwrap().point);
+        let trunk_near = reaches[0]
+            .vertices
+            .iter()
+            .min_by(|a, b| {
+                bevy_vec(a.point)
+                    .distance_squared(branch_end)
+                    .total_cmp(&bevy_vec(b.point).distance_squared(branch_end))
+            })
+            .unwrap();
+        let join_region = (branch_end + bevy_vec(trunk_near.point)).normalize();
+        let narrow = bevy_vec(reaches[1].vertices[40].point);
+        let terminal = bevy_vec(reaches[0].vertices.last().unwrap().point);
+        let bed_at = |direction: DVec3| {
+            evolved
+                .sample(super::super::super::planet_point(direction))
+                .unwrap()
+                .0
+        };
+        println!(
+            "West branch nearest trunk: {:.3} m; stage jump {:.3} m",
+            branch_end.distance(bevy_vec(trunk_near.point)) * radius,
+            f64::from(
+                reaches[1].vertices.last().unwrap().water_surface_m - trunk_near.water_surface_m
+            )
+        );
+        for (name, target) in [
+            ("west near-miss", join_region),
+            ("narrow west tributary", narrow),
+            ("trunk termination", terminal),
+        ] {
+            let (face, uv) = world_core::coordinates::surface_uv(target);
+            for level in [16, 17, 18, 19] {
+                let center_tile = Tile::containing(face, uv, level);
+                let mut max_bed_error = 0.0f64;
+                let mut wet_sign_errors = 0;
+                let mut checked_wet = 0;
+                let mut caps = 0;
+                let mut cap_depth = 0.0f64;
+                let mut max_slope = 0.0f64;
+                for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        let (face, uv) = center_tile
+                            .locate(DVec2::new(f64::from(dx) + 0.5, f64::from(dy) + 0.5));
+                        let tile = Tile::containing(face, uv, level);
+                        let anchor = tile.direction(DVec2::splat(0.5)) * radius;
+                        let cap = [DVec2::ZERO, DVec2::ONE, DVec2::X, DVec2::Y]
+                            .into_iter()
+                            .map(|p| anchor.distance(tile.direction(p) * radius))
+                            .fold(0.0, f64::max)
+                            + 10.0;
+                        let segments = local_segments(anchor, radius, cap, &reaches);
+                        if segments.is_empty() {
+                            continue;
+                        }
+                        let n = GRID + 1;
+                        let directions: Vec<_> = (0..n * n)
+                            .map(|i| {
+                                tile.direction(
+                                    DVec2::new((i % n) as f64, (i / n) as f64) / GRID as f64,
+                                )
+                            })
+                            .collect();
+                        let beds: Vec<_> = directions.iter().map(|&d| bed_at(d)).collect();
+                        let vertices: Vec<_> = directions
+                            .iter()
+                            .zip(&beds)
+                            .map(|(&d, &h)| sample_vertex(d, radius, h, &segments))
+                            .collect();
+                        for y in 0..GRID {
+                            for x in 0..GRID {
+                                let i = y * n + x;
+                                for ids in [[i, i + n, i + 1], [i + 1, i + n, i + n + 1]] {
+                                    let d = (directions[ids[0]]
+                                        + directions[ids[1]]
+                                        + directions[ids[2]])
+                                        .normalize();
+                                    let exact_bed = bed_at(d);
+                                    let grid_bed = ids.iter().map(|&i| beds[i]).sum::<f64>() / 3.0;
+                                    let actual = sample_vertex(d, radius, exact_bed, &segments);
+                                    let sampled = sample_vertex(d, radius, grid_bed, &segments);
+                                    if actual.wet > 0.0 || sampled.wet > 0.0 {
+                                        max_bed_error =
+                                            max_bed_error.max((exact_bed - grid_bed).abs());
+                                        checked_wet += 1;
+                                        wet_sign_errors +=
+                                            usize::from((actual.wet > 0.0) != (sampled.wet > 0.0));
+                                    }
+                                    let polygon = wet_polygon(ids.map(|i| vertices[i]));
+                                    if polygon.len() < 3 {
+                                        continue;
+                                    }
+                                    for v in &polygon {
+                                        if v.wet == 0.0 && v.depth > 0.05 {
+                                            caps += 1;
+                                            cap_depth = cap_depth.max(v.depth);
+                                        }
+                                    }
+                                    for j in 0..polygon.len() {
+                                        let (a, b) = (polygon[j], polygon[(j + 1) % polygon.len()]);
+                                        let length = a.direction.distance(b.direction) * radius;
+                                        if length > 0.05 {
+                                            max_slope =
+                                                max_slope.max((a.stage - b.stage).abs() / length);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                println!("{name}, LOD {level}: max interpolated bed error {max_bed_error:.3} m; wet classification changes {wet_sign_errors}/{checked_wet}; positive-depth corridor cuts {caps}, max depth {cap_depth:.3} m; max mesh stage slope {max_slope:.3} m/m");
+            }
+        }
     }
 }

@@ -1,6 +1,7 @@
 //! Inspection views for the independent ocean and geography providers.
 
 mod flight;
+mod flow_debug;
 
 use bevy::{
     camera::Exposure,
@@ -29,7 +30,7 @@ pub(super) const USAGE: &str = "Usage: world-client --planet ocean [--seed N] [-
                                world-client --planet geography [--seed N] [--depth-m M] [--view orbit|continental|regional|aerial] \
                                [--latitude-deg DEG] [--longitude-deg DEG] [--land-scale S] \
                                [--coast-roughness S] [--archipelagos N] [--terrain-deformation multiscale|ridges|structural|structural-ground|constructive|constructive-ground|legacy|revised] \
-                               [--hydrology on|off|watershed|regional-water|global] [--landscape-window DIR] [--erosion-iterations N] [--erosion-time-scale F] [--rainfall-multiplier F] [--erosion-algorithm coupled|reference] [--watershed-erosion analytical|evolved] [--river-morphology baseline|wfc] [--river-routing skeleton|terrain] [--view ground --eye-height-m H] [--heading-deg DEG] [--tilt-deg DEG]";
+                               [--hydrology on|off|watershed|regional-water|global] [--landscape-window DIR] [--flow-debug on|off] [--erosion-iterations N] [--erosion-time-scale F] [--rainfall-multiplier F] [--erosion-algorithm coupled|reference] [--watershed-erosion analytical|evolved] [--river-morphology baseline|wfc] [--river-routing skeleton|terrain] [--view ground --eye-height-m H] [--heading-deg DEG] [--tilt-deg DEG]";
 
 #[derive(Clone, Copy, Resource)]
 pub(super) struct GeographyOrbit {
@@ -169,6 +170,7 @@ pub(super) struct Launch {
     pub planet: Planet,
     pub pose: Pose,
     pub orbit: Option<GeographyOrbit>,
+    flow_debug: Option<flow_debug::FlowDebug>,
 }
 
 impl Launch {
@@ -205,6 +207,8 @@ impl Launch {
         // (a run directory): its surface and water replace the planet's
         // inside the window.
         let mut landscape_window: Option<std::path::PathBuf> = None;
+        let mut flow_debug_enabled = false;
+        let mut flow_debug = None;
         let mut ground_height: Option<f64> = None;
         let mut heading: Option<f64> = None;
         let mut tilt: Option<f32> = None;
@@ -322,6 +326,13 @@ impl Launch {
                 "--landscape-window" if geography_enabled => {
                     landscape_window = Some(value.into());
                 }
+                "--flow-debug" if geography_enabled => {
+                    flow_debug_enabled = match value.as_str() {
+                        "on" => true,
+                        "off" => false,
+                        _ => return Err("Expected --flow-debug on|off".into()),
+                    };
+                }
                 "--terrain-deformation" if geography_enabled => {
                     ground_detail = matches!(value.as_str(), "structural-ground" | "constructive-ground");
                     deformation = match value.as_str() {
@@ -393,6 +404,11 @@ impl Launch {
             let global = if matches!(hydrology, HydrologyMode::Global) { Some(global_hydrology(&planet)?) } else { None };
             if let Some(dir) = &landscape_window {
                 let evolved = EvolvedSurface::load(dir)?;
+                match flow_debug::FlowDebug::load(dir, &evolved, planet.sea_level_radius_m(), flow_debug_enabled) {
+                    Ok(data) => flow_debug = data,
+                    Err(error) if flow_debug_enabled => return Err(error),
+                    Err(error) => eprintln!("Flow debug unavailable: {error}"),
+                }
                 let (rivers, lakes) = evolved.counts();
                 eprintln!(
                     "Simulated landscape {} ({} × {} nodes at {:.0} m): {rivers} rivers, {lakes} lakes",
@@ -443,10 +459,14 @@ impl Launch {
                 pose.heading_deg = heading;
             }
         }
+        if flow_debug_enabled && flow_debug.is_none() {
+            return Err("Flow debug needs a landscape with flow-debug.csv; regenerate the analytical deformation demo".into());
+        }
         Ok(Self {
             planet,
             pose,
             orbit: geography_enabled.then_some(orbit),
+            flow_debug,
         })
     }
 }
@@ -578,6 +598,9 @@ pub(super) fn install(app: &mut App, launch: Launch) {
         app.insert_resource(orbit)
             .insert_resource(flight::FreeFlight::new(launch.planet.clone()))
             .add_plugins(OrbitalGeographyPlugin::new(launch.planet.clone()));
+    }
+    if let Some(debug) = launch.flow_debug {
+        flow_debug::install(app, debug);
     }
     app.insert_resource(SeaLevel(radius))
         .insert_resource(launch.pose)
