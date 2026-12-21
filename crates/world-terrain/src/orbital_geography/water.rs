@@ -26,10 +26,10 @@
 //! below the level; the depth test against the terrain draws the shore.
 //! Lakes of the global hydrology are drawn the same way at their steady
 //! stage. Its rivers ([`igor_renderer::planet_generation::hydrology::global::GlobalRivers`])
-//! follow the routed drainage on graded channels that the terrain carves,
-//! and are drawn as the same ribbons as the legacy planetary rivers: at
-//! their water surface where the tile resolves the channel, lifted above
-//! the filtered ground where it does not.
+//! are steepest-descent trajectories on the uncarved continuous terrain, and
+//! are drawn as the same ribbons as the legacy planetary rivers: at their
+//! water surface where the tile resolves the channel, lifted above the
+//! filtered ground where it does not.
 
 mod regional;
 mod watershed;
@@ -157,7 +157,6 @@ fn ribbons(
     mesh: &mut WaterMesh,
 ) {
     let radius = planet.sea_level_radius_m();
-    let physical_channels = planet.global_hydrology().is_some_and(|h| h.has_subgrid_channels());
     let lift = 0.3 + 0.03 * footprint_m;
     let bilinear = |local: DVec2| {
         let g = (local.clamp(DVec2::ZERO, DVec2::ONE) * GRID as f64).min(DVec2::splat(GRID as f64 - 1e-9));
@@ -167,10 +166,8 @@ fn ribbons(
         (h(x, y) * (1.0 - fx) + h(x + 1, y) * fx) * (1.0 - fy) + (h(x, y + 1) * (1.0 - fx) + h(x + 1, y + 1) * fx) * fy
     };
     // One cross-section: left, centre and right vertices at one level.
-    // Evolved subgrid channels keep the physical stage at every tile level.
-    // The legacy ribbon mode lifts unresolved water over filtered terrain.
+    // Unresolved water is lifted over the filtered terrain.
     let level_at = |p: DVec3, water: f64, resolved: bool| {
-        if physical_channels { return Some(water); }
         let terrain = planet.sample_terrain(planet_point(p), footprint_m).surface.bed_elevation_m;
         if resolved {
             (terrain <= water + 0.25).then_some(water)
@@ -187,15 +184,14 @@ fn ribbons(
         }
     };
     for reach in reaches {
-        // Keep the shared curve tessellation for subgrid channels. Legacy
-        // ribbons thin vertices on coarse tiles on a common distance grid.
+        // Thin vertices on coarse tiles on a common distance grid.
         let step = (0.5 * footprint_m) as f32;
         let bucket = |v: &igor_renderer::planet_generation::rivers::WaterVertex| (v.distance_m / step).floor();
         let vertices = &reach.vertices;
         let kept: Vec<_> = vertices
             .iter()
             .enumerate()
-            .filter(|&(i, v)| physical_channels || i == 0 || i + 1 == vertices.len() || bucket(v) != bucket(&vertices[i - 1]))
+            .filter(|&(i, v)| i == 0 || i + 1 == vertices.len() || bucket(v) != bucket(&vertices[i - 1]))
             .map(|(_, v)| *v)
             .collect();
         if kept.len() < 2 {
@@ -252,9 +248,7 @@ fn ribbons(
                     // wetted and bankfull widths and at least a fraction of
                     // the sample spacing, so it stays visible.
                     taper
-                        * if physical_channels {
-                            half_wet
-                        } else if half_bankfull >= footprint_m {
+                        * if half_bankfull >= footprint_m {
                             1.1 * half_wet
                         } else {
                             (0.5 * (half_wet + half_bankfull)).max(MIN_HALF_WIDTH_FRACTION * footprint_m)
