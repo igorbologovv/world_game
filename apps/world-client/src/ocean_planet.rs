@@ -602,15 +602,15 @@ struct SeaLevel(f64);
 /// F11 switches an analytical landscape's inland water between its meshes
 /// and the experimental point surface; Shift+F11 colours the points by
 /// flow regime; Ctrl+F11 draws rapidly varied water from the field's
-/// raster instead of its analytical ribbons.
+/// analytical ribbons instead of its raster (off by default).
 fn toggle_inland_water(keys: Option<Res<ButtonInput<KeyCode>>>, mut points: ResMut<InlandWaterPoints>, mut meshes: ResMut<HydraulicWaterMeshes>) {
     let Some(keys) = keys else { return };
     if !keys.just_pressed(KeyCode::F11) {
         return;
     }
     if keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight) {
-        points.raster_only = !points.raster_only;
-        info!("Inland water points: rapid water from the {}", if points.raster_only { "raster" } else { "analytical ribbons" });
+        points.ribbons = !points.ribbons;
+        info!("Inland water points: rapid water from the {}", if points.ribbons { "analytical ribbons" } else { "raster" });
     } else if keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight) {
         points.regimes = !points.regimes;
         info!("Inland water points: regime colours {}", if points.regimes { "on" } else { "off" });

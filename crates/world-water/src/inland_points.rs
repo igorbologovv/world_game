@@ -50,9 +50,10 @@ pub struct InlandWaterPoints {
     pub enabled: bool,
     /// Colour the water by flow regime (films magenta) instead of shading.
     pub regimes: bool,
-    /// Draw rapidly varied water from the field's raster instead of its
-    /// analytical ribbons (for comparison).
-    pub raster_only: bool,
+    /// Draw rapidly varied water from the field's analytical ribbons
+    /// instead of its raster. Off by default: the ribbons follow the
+    /// analytic bed, which the drawn terrain does not resolve everywhere.
+    pub ribbons: bool,
 }
 
 #[derive(Resource, Default)]
@@ -62,7 +63,7 @@ struct Frame {
     time: f64,
     sun: Vec3,
     regimes: bool,
-    raster_only: bool,
+    ribbons: bool,
 }
 
 #[derive(Resource)]
@@ -110,7 +111,7 @@ fn extract(
     frame.eye = camera.0;
     frame.time = time.elapsed_secs_f64();
     frame.regimes = mode.regimes;
-    frame.raster_only = mode.raster_only;
+    frame.ribbons = mode.ribbons;
     frame.sun = lights
         .iter()
         .max_by(|(a, _), (b, _)| a.illuminance.total_cmp(&b.illuminance))
@@ -170,7 +171,7 @@ fn draw(
         samples: msaa.samples(),
     };
     water.0.set_debug(if frame.regimes { InlandWaterDebug::Regimes } else { InlandWaterDebug::Off });
-    water.0.set_ribbons(!frame.raster_only);
+    water.0.set_ribbons(frame.ribbons);
     let recorder = ctx.diagnostic_recorder();
     let diagnostics = recorder.as_deref();
     let encoder = ctx.command_encoder();

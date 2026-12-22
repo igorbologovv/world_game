@@ -148,6 +148,17 @@ fn color(discharge_m3_s: f64) -> [f32; 4] {
     ]
 }
 
+/// The most the drawn terrain of a tile (grid `heights`, row-major, at
+/// spacing `footprint_m`) departs from an analytical landscape's terrain
+/// under its baked water, where that departure is a significant share of
+/// the water's depth (m); 0 elsewhere. See [`analytical::terrain_error`].
+pub(super) fn terrain_error(planet: &Planet, tile: Tile, footprint_m: f64, heights: &[f64]) -> f64 {
+    planet
+        .evolved_surface()
+        .filter(|evolved| evolved.has_deformations())
+        .map_or(0.0, |evolved| analytical::terrain_error(tile, footprint_m, heights, evolved))
+}
+
 /// Build the inland water mesh of a tile, or `None` without visible water.
 /// `heights` are the tile's sampled grid elevations, row-major.
 pub(super) fn build(planet: &Planet, tile: Tile, footprint_m: f64, anchor: DVec3, heights: &[f64]) -> Option<Arc<WaterMesh>> {

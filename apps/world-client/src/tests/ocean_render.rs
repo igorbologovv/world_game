@@ -1270,9 +1270,10 @@ fn analytical_deformation_demo_render() {
 /// writes to `views.txt` (steepest attached reach, spill crests,
 /// confluences, a calm reach), each captured as `<view>-mesh.png`,
 /// `<view>-points.png` and `<view>-regimes.png` (points coloured by flow
-/// regime, films magenta, ribbon segments alternately darker), with
-/// `<view>-raster.png` and `<view>-raster-regimes.png` drawing rapidly
-/// varied water from the field's raster instead of its analytical ribbons.
+/// regime, films magenta), with `<view>-ribbons.png` and
+/// `<view>-ribbons-regimes.png` drawing rapidly varied water from the
+/// field's analytical ribbons (off by default) instead of its raster
+/// (ribbon segments alternately darker).
 /// `WATER_VIEWS=a,b` limits the views.
 #[test]
 #[ignore = "requires the generated analytical deformation demo and a Vulkan adapter"]
@@ -1322,14 +1323,14 @@ fn analytical_water_modes_render() {
             }
             assert!(start.elapsed() < Duration::from_secs(240), "demo terrain never settled");
         }
-        for (mode, points, regimes, raster_only) in [
+        for (mode, points, regimes, ribbons) in [
             ("mesh", false, false, false),
-            ("raster", true, false, true),
-            ("raster-regimes", true, true, true),
             ("points", true, false, false),
             ("regimes", true, true, false),
+            ("ribbons", true, false, true),
+            ("ribbons-regimes", true, true, true),
         ] {
-            app.insert_resource(InlandWaterPoints { enabled: points, regimes, raster_only });
+            app.insert_resource(InlandWaterPoints { enabled: points, regimes, ribbons });
             app.insert_resource(HydraulicWaterMeshes { visible: !points });
             render_frame(&mut app);
             render_frame(&mut app);
@@ -1343,8 +1344,8 @@ fn analytical_water_modes_render() {
 /// to its `views.txt`. `REGIME_VIEWS=a,b` limits the views; `REGIME_TIME_S`
 /// sets the animation time of the captures; `REGIME_INLAND_WATER=points`
 /// draws the inland water as points (`<view>-points.png`), and `=regimes`
-/// as points coloured by flow regime (`<view>-regimes.png`), `=raster`
-/// as points without the analytical ribbons (`<view>-raster.png`).
+/// as points coloured by flow regime (`<view>-regimes.png`), `=ribbons`
+/// as points with the analytical ribbons (`<view>-ribbons.png`).
 #[test]
 #[ignore = "requires the generated analytical regimes demo and a Vulkan adapter"]
 fn analytical_regimes_demo_render() {
@@ -1369,8 +1370,8 @@ fn analytical_regimes_demo_render() {
         let extra = inland.iter().flat_map(|_| ["--inland-water".to_owned(), "points".to_owned()]);
         let launch = ocean_planet::Launch::parse(args.into_iter().map(str::to_owned).chain(words).chain(extra)).unwrap();
         let (mut app, target) = new_planet_app(launch);
-        if let Some(mode @ ("regimes" | "raster")) = inland.as_deref() {
-            app.insert_resource(world_water::InlandWaterPoints { enabled: true, regimes: mode == "regimes", raster_only: mode == "raster" });
+        if let Some(mode @ ("regimes" | "ribbons")) = inland.as_deref() {
+            app.insert_resource(world_water::InlandWaterPoints { enabled: true, regimes: mode == "regimes", ribbons: mode == "ribbons" });
         }
         let start = std::time::Instant::now();
         let mut frames = 0;

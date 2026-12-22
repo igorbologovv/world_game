@@ -52,6 +52,10 @@ const GROUND_MAX_LEVEL: u8 = 19;
 const MAX_LEAVES: usize = 1_200;
 /// Split a tile once its sample spacing projects to more pixels than this.
 const SPLIT_PIXELS: f64 = 6.0;
+/// Split a tile, up to [`GROUND_MAX_LEVEL`], once the departure of its
+/// drawn terrain from an analytical landscape's terrain under shallow
+/// water ([`Node::water_error`]) projects to more pixels than this.
+const WATER_PIXELS: f64 = 1.0;
 /// Merge four tiles once their parent's spacing, twice theirs, projects to
 /// fewer pixels than this.
 const MERGE_PIXELS: f64 = 0.7 * SPLIT_PIXELS;
@@ -159,14 +163,42 @@ impl View {
             let grazing = offset.dot(node.center).abs() / (range * node.center.length());
             let steepness = node.relief / (spacing * GRID as f64);
             (grazing + 2.0 * steepness).clamp(GRAZING_FLOOR, 1.0)
-        } * if self.occluded(node) {
+        } * self.visibility(node);
+        spacing * self.focal / distance * weight
+    }
+
+    fn visibility(&self, node: &Node) -> f64 {
+        if self.occluded(node) {
             OCCLUDED_WEIGHT
         } else if !self.in_frustum(node) {
             OUTSIDE_WEIGHT
         } else {
             1.0
-        };
-        spacing * self.focal / distance * weight
+        }
+    }
+
+    /// Projected departure of the drawn terrain from the analytic terrain
+    /// under water at the nearest point of the tile, in pixels. A vertical
+    /// error is relief, not foreshortened with the view's grazing angle.
+    fn water_error(&self, node: &Node) -> f64 {
+        if node.water_error <= 0.0 {
+            return 0.0;
+        }
+        let distance = ((node.center - self.eye).length() - node.bound).max(1e-3);
+        node.water_error * self.focal / distance * self.visibility(node)
+    }
+
+    /// The error that decides splits and merges, in the units of
+    /// [`SPLIT_PIXELS`]: the projected spacing below `max_level`, and up
+    /// to [`GROUND_MAX_LEVEL`] the projected water error relative to
+    /// [`WATER_PIXELS`].
+    fn split_error(&self, tile: Tile, node: &Node, radius: f64, max_level: u8) -> f64 {
+        let water = self.water_error(node) * SPLIT_PIXELS / WATER_PIXELS;
+        if tile.level() < max_level {
+            self.error(tile, node, radius).max(water)
+        } else {
+            water
+        }
     }
 }
 
@@ -193,10 +225,11 @@ fn plan(
 ) -> Plan {
     let errors: HashMap<Tile, f64> = tree
         .leaves()
-        .map(|(tile, node, _)| (tile, view.error(tile, node, radius)))
+        .map(|(tile, node, _)| (tile, view.split_error(tile, node, radius, max_level)))
         .collect();
+    // Beyond `max_level` only the water error asks for a split.
     let wants = |tile: Tile| {
-        tile.level() < max_level && errors.get(&tile).is_some_and(|&error| error > SPLIT_PIXELS)
+        tile.level() < max_level.max(GROUND_MAX_LEVEL) && errors.get(&tile).is_some_and(|&error| error > SPLIT_PIXELS)
     };
     let mut wanted: Vec<(f64, Tile)> = errors
         .iter()
@@ -238,7 +271,7 @@ fn plan(
                 .into_iter()
                 .any(|child| pending(child) || required.contains_key(&child))
         })
-        .map(|(parent, node)| (view.error(parent, node, radius), parent))
+        .map(|(parent, node)| (view.split_error(parent, node, radius, max_level), parent))
         .filter(|&(error, parent)| {
             error < MERGE_PIXELS
                 && tree.can_merge(parent, |tile| pending(tile) || required.contains_key(&tile))
@@ -259,7 +292,7 @@ fn plan(
         let mut evictions: Vec<(f64, Tile)> = tree
             .mergeable()
             .filter(|&(parent, _)| merges.iter().all(|&(_, merge)| merge != parent))
-            .map(|(parent, node)| (view.error(parent, node, radius), parent))
+            .map(|(parent, node)| (view.split_error(parent, node, radius, max_level), parent))
             .filter(|&(error, _)| error < EVICTION_RATIO * starved[0])
             .collect();
         evictions.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -337,6 +370,7 @@ fn sample_tile(planet: &Planet, tile: Tile, bedrock: bool) -> Node {
         bound: bound * (1.0 + 1e-6) + 1.0,
         relief: heights[1] - heights[0],
         land,
+        water_error: water::terrain_error(planet, tile, footprint_m, &grid_heights),
         native: [Some(geology), Some(macrorelief.into()), bedrock, None],
         water: water::build(planet, tile, footprint_m, anchor, &grid_heights),
     }
@@ -848,6 +882,7 @@ mod tests {
             bound: bound + 1.0,
             relief: 0.0,
             land: true,
+            water_error: 0.0,
             native: [Some(vertices.clone()), Some(vertices), None, None],
             water: None,
         }
@@ -855,6 +890,11 @@ mod tests {
 
     /// Converge the quadtree for a view with synchronous jobs.
     fn converge(tree: &mut Quadtree, view: &View, budget: usize) -> usize {
+        converge_with(tree, view, budget, &node)
+    }
+
+    /// Converge with the nodes `make` samples.
+    fn converge_with(tree: &mut Quadtree, view: &View, budget: usize, make: &dyn Fn(Tile) -> Node) -> usize {
         for round in 0.. {
             let plan = plan(tree, view, RADIUS, &|_| false, 0, budget, MAX_LEVEL);
             if plan.merges.is_empty() && plan.splits.is_empty() {
@@ -868,7 +908,7 @@ mod tests {
                 }
             }
             for tile in plan.splits {
-                if tree.is_leaf(tile) && tree.split(tile, tile.children().map(|c| (c, node(c))).into()) {
+                if tree.is_leaf(tile) && tree.split(tile, tile.children().map(|c| (c, make(c))).into()) {
                     changed.extend(tile.children());
                 }
             }
@@ -1016,6 +1056,38 @@ mod tests {
             if altitude <= 2.0 {
                 assert_eq!(nearest.level(), MAX_LEVEL, "{along}: {nearest:?}");
             }
+        }
+    }
+
+    #[test]
+    fn shallow_water_refines_its_terrain_beyond_the_level_cap() {
+        let site = DVec3::new(0.3, 0.8, -0.52).normalize();
+        let north = site.cross(DVec3::Y.cross(site).normalize());
+        // A channel 10 m ahead of the camera, under whose water the drawn
+        // terrain of every tile down to the ground cap departs 0.3 m from
+        // the bed.
+        let channel = (site + north * 3e-6).normalize();
+        let over = |tile: Tile| {
+            let local = tile.local_of(channel);
+            (0.0..=1.0).contains(&local.x) && (0.0..=1.0).contains(&local.y)
+        };
+        let wet = |tile: Tile| {
+            let mut n = node(tile);
+            if over(tile) && tile.level() < GROUND_MAX_LEVEL {
+                n.water_error = 0.3;
+            }
+            n
+        };
+        let dry: &dyn Fn(Tile) -> Node = &node;
+        for (make, finest) in [(dry, MAX_LEVEL), (&wet as &dyn Fn(Tile) -> Node, GROUND_MAX_LEVEL)] {
+            let mut tree = Quadtree::default();
+            let roots = tree.set_roots((0..6).map(|face| (Tile::root(face), make(Tile::root(face)))).collect());
+            tree.restitch(&roots);
+            let (view, _, _) = view(site, 5.0, (north - 0.1 * site).normalize());
+            converge_with(&mut tree, &view, MAX_LEAVES, make);
+            let level = tree.leaves().filter(|(tile, _, _)| over(*tile)).map(|(tile, _, _)| tile.level()).max();
+            assert_eq!(level, Some(finest));
+            assert!(tree.leaves().all(|(tile, _, _)| tile.level() <= finest));
         }
     }
 

@@ -39,6 +39,10 @@ pub(super) struct Node {
     pub relief: f64,
     /// Whether any vertex is dry. Fully marine tiles are left to the ocean.
     pub land: bool,
+    /// Most the drawn terrain departs from an analytical landscape's
+    /// terrain under its water, where that is a significant share of the
+    /// water's depth (m); 0 where the tile resolves its water.
+    pub water_error: f64,
     pub native: [Option<Vertices>; PAYLOADS],
     /// River water ribbon inside the tile.
     pub water: Option<Arc<super::water::WaterMesh>>,
@@ -469,6 +473,7 @@ mod tests {
             bound: 0.0,
             relief: 2.0 * amplitude,
             land: true,
+            water_error: 0.0,
             native: [Some(vertices.clone()), Some(vertices), None, None],
             water: None,
         }
