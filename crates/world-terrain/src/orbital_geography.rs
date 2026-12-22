@@ -8,6 +8,7 @@
 
 mod lod;
 mod water;
+pub use water::HydraulicWaterMeshes;
 
 use std::collections::{HashMap, HashSet};
 

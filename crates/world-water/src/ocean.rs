@@ -152,6 +152,10 @@ pub(super) fn install(app: &mut App) {
         .add_systems(PostUpdate, stream.after(CameraMotion));
 }
 
+/// The local (non-distant) ocean draw, for passes that must follow it.
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct LocalOceanDraw;
+
 fn install_render(app: &mut App) -> Option<&mut SubApp> {
     // Diagnostic A/B: skip both ocean GPU work and its bathymetry streaming.
     // Other water/gameplay systems are installed independently.
@@ -172,6 +176,7 @@ fn install_render(app: &mut App) -> Option<&mut SubApp> {
                     .before(main_opaque_pass_3d),
                 draw::<false>
                     .in_set(Core3dSystems::MainPass)
+                    .in_set(LocalOceanDraw)
                     .after(main_opaque_pass_3d)
                     .after(OpaquePointRendering)
                     .before(main_transparent_pass_3d),

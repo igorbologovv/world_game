@@ -1264,6 +1264,137 @@ fn analytical_deformation_demo_render() {
     }
 }
 
+/// Compare the inland water meshes with the experimental point surface on
+/// the original analytical deformation demo: the oblique view of
+/// `analytical_deformation_demo_render` and every close view the demo
+/// writes to `views.txt` (steepest attached reach, spill crests,
+/// confluences, a calm reach), each captured as `<view>-mesh.png`,
+/// `<view>-points.png` and `<view>-regimes.png` (points coloured by flow
+/// regime, films magenta, ribbon segments alternately darker), with
+/// `<view>-raster.png` and `<view>-raster-regimes.png` drawing rapidly
+/// varied water from the field's raster instead of its analytical ribbons.
+/// `WATER_VIEWS=a,b` limits the views.
+#[test]
+#[ignore = "requires the generated analytical deformation demo and a Vulkan adapter"]
+fn analytical_water_modes_render() {
+    use crate::ocean_planet::{self, Pose};
+    use world_terrain::{HydraulicWaterMeshes, OrbitalGeographyResidency};
+    use world_water::InlandWaterPoints;
+
+    let output = Path::new(WORKSPACE_ROOT).join(".igor-cache/analytical-deformation-demo");
+    let base = [
+        "geography", "--seed", "42", "--terrain-deformation", "revised", "--hydrology", "off",
+        "--landscape-window", &output.to_string_lossy(), "--view", "ground",
+    ]
+    .map(str::to_owned);
+    let parse = |extra: Vec<String>| ocean_planet::Launch::parse(base.clone().into_iter().chain(extra)).unwrap();
+    let words = |s: &str| s.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+    let launch = parse(words("--latitude-deg -18.379028320312 --longitude-deg 95.265747070312 --eye-height-m 1450 --tilt-deg -90 --heading-deg 0"));
+    let overview = launch.pose;
+    let mut views = vec![(
+        "water-oblique".to_owned(),
+        Pose { altitude_m: overview.altitude_m - 1320.0, tilt_deg: -48.0, ..overview },
+        launch.orbit.unwrap(),
+    )];
+    let list = fs::read_to_string(output.join("views.txt")).expect("run landscape_deformation_demo first");
+    for line in list.lines() {
+        let (name, args) = line.split_once(' ').unwrap();
+        let view = parse(words(args));
+        views.push((name.to_owned(), view.pose, view.orbit.unwrap()));
+    }
+    let only = std::env::var("WATER_VIEWS").ok();
+    let (mut app, target) = new_planet_app(launch);
+    for (name, pose, orbit) in views {
+        if only.as_ref().is_some_and(|only| !only.split(',').any(|v| v == name)) {
+            continue;
+        }
+        app.insert_resource(pose);
+        app.insert_resource(orbit);
+        let start = std::time::Instant::now();
+        let mut frames = 0;
+        loop {
+            render_frame(&mut app);
+            frames += 1;
+            let state = app.world().resource::<OrbitalGeographyResidency>();
+            if state.ready && frames >= 4 {
+                println!("{name}: terrain LOD {}, {} water tiles, {:.2}s", state.finest_level, state.water_tiles, start.elapsed().as_secs_f64());
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(240), "demo terrain never settled");
+        }
+        for (mode, points, regimes, raster_only) in [
+            ("mesh", false, false, false),
+            ("raster", true, false, true),
+            ("raster-regimes", true, true, true),
+            ("points", true, false, false),
+            ("regimes", true, true, false),
+        ] {
+            app.insert_resource(InlandWaterPoints { enabled: points, regimes, raster_only });
+            app.insert_resource(HydraulicWaterMeshes { visible: !points });
+            render_frame(&mut app);
+            render_frame(&mut app);
+            capture(&mut app, &target, output.join(format!("{name}-{mode}.png")));
+        }
+    }
+}
+
+/// Capture every view of the controlled regime scene (calm reach, rapids,
+/// cascade, waterfall and confluence) written by `landscape_regimes_demo`
+/// to its `views.txt`. `REGIME_VIEWS=a,b` limits the views; `REGIME_TIME_S`
+/// sets the animation time of the captures; `REGIME_INLAND_WATER=points`
+/// draws the inland water as points (`<view>-points.png`), and `=regimes`
+/// as points coloured by flow regime (`<view>-regimes.png`), `=raster`
+/// as points without the analytical ribbons (`<view>-raster.png`).
+#[test]
+#[ignore = "requires the generated analytical regimes demo and a Vulkan adapter"]
+fn analytical_regimes_demo_render() {
+    use crate::ocean_planet;
+    use world_terrain::OrbitalGeographyResidency;
+
+    let output = Path::new(WORKSPACE_ROOT).join(".igor-cache/analytical-regimes-demo");
+    let views = fs::read_to_string(output.join("views.txt")).expect("run landscape_regimes_demo first");
+    let only = std::env::var("REGIME_VIEWS").ok();
+    let time = std::env::var("REGIME_TIME_S").ok().map_or(0.0, |t| t.parse::<f64>().unwrap());
+    for line in views.lines() {
+        let mut words = line.split_whitespace().map(str::to_owned);
+        let name = words.next().unwrap();
+        if only.as_ref().is_some_and(|only| !only.split(',').any(|v| v == name)) {
+            continue;
+        }
+        let args = [
+            "geography", "--seed", "42", "--terrain-deformation", "revised", "--hydrology", "off",
+            "--landscape-window", &output.to_string_lossy(), "--view", "ground",
+        ];
+        let inland = std::env::var("REGIME_INLAND_WATER").ok();
+        let extra = inland.iter().flat_map(|_| ["--inland-water".to_owned(), "points".to_owned()]);
+        let launch = ocean_planet::Launch::parse(args.into_iter().map(str::to_owned).chain(words).chain(extra)).unwrap();
+        let (mut app, target) = new_planet_app(launch);
+        if let Some(mode @ ("regimes" | "raster")) = inland.as_deref() {
+            app.insert_resource(world_water::InlandWaterPoints { enabled: true, regimes: mode == "regimes", raster_only: mode == "raster" });
+        }
+        let start = std::time::Instant::now();
+        let mut frames = 0;
+        loop {
+            render_frame(&mut app);
+            frames += 1;
+            let state = app.world().resource::<OrbitalGeographyResidency>();
+            if state.ready && frames >= 4 {
+                println!("{name}: terrain LOD {}, {} water tiles, {:.2}s", state.finest_level, state.water_tiles, start.elapsed().as_secs_f64());
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(240), "regime scene never settled");
+        }
+        if time > 0.0 {
+            app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(time)));
+            render_frame(&mut app);
+            app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO));
+            render_frame(&mut app);
+        }
+        let suffix = inland.as_ref().map_or(String::new(), |mode| format!("-{mode}"));
+        capture(&mut app, &target, output.join(format!("{name}{suffix}.png")));
+    }
+}
+
 #[test]
 #[ignore = "requires the generated analytical deformation demo and a Vulkan adapter"]
 fn analytical_flow_debug_render() {

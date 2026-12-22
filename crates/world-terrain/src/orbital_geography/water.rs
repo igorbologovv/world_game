@@ -28,9 +28,11 @@
 //! stage. Inside a simulated landscape window
 //! ([`igor_renderer::planet_generation::hydrology::landscape::EvolvedSurface`])
 //! only the saved water is drawn. Base-only landscapes use the legacy
-//! ribbons; analytical landscapes intersect the saved river stage with
-//! the terrain triangles and render the resulting wet surface with the
-//! shared animated inland-water optics. Lakes use their saved level.
+//! ribbons; analytical landscapes with a baked water field intersect its
+//! hydraulic water surface (rivers, confluences and lakes as one level)
+//! with the terrain triangles and render it with the inland-water optics,
+//! driven by the field's current, turbulence and whitewater. Lakes of
+//! the node lattice use their saved level.
 
 mod regional;
 mod watershed;
@@ -166,11 +168,11 @@ pub(super) fn build(planet: &Planet, tile: Tile, footprint_m: f64, anchor: DVec3
     if planet.global_hydrology().is_some() || evolved.is_some() {
         let mut mesh = WaterMesh::default();
         if let Some(evolved) = evolved {
-            let reaches = evolved.water_reaches(glam(center), cap_m, MIN_BANKFULL_FRACTION * footprint_m);
-            if evolved.has_deformations() {
-                analytical::build(tile, anchor, radius, cap_m, heights, &reaches, &mut mesh);
+            if evolved.has_deformations() && evolved.water_field().is_some() {
+                analytical::build(tile, anchor, radius, footprint_m, heights, evolved, &mut mesh);
                 mesh.physical_stage = !mesh.indices.is_empty();
             } else {
+                let reaches = evolved.water_reaches(glam(center), cap_m, MIN_BANKFULL_FRACTION * footprint_m);
                 ribbons(planet, tile, footprint_m, anchor, heights, &reaches, &mut mesh);
             }
         }
@@ -448,6 +450,26 @@ fn sheets(
 #[derive(Component)]
 pub(super) struct RiverWater;
 
+/// Marks the meshes of an analytical landscape's hydraulic water (drawn
+/// from its baked water field).
+#[derive(Component)]
+pub(super) struct HydraulicWater;
+
+/// Whether the meshes of an analytical landscape's hydraulic water are
+/// drawn. A renderer that draws that water otherwise (as points) hides
+/// them; other inland water meshes are unaffected.
+#[derive(Resource, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HydraulicWaterMeshes {
+    /// Draw the meshes.
+    pub visible: bool,
+}
+
+impl Default for HydraulicWaterMeshes {
+    fn default() -> Self {
+        Self { visible: true }
+    }
+}
+
 /// Water entities by tile, with the mesh they were made from.
 #[derive(Default)]
 pub(super) struct WaterEntities {
@@ -469,7 +491,13 @@ pub(super) fn sync(
     asset_server: Res<AssetServer>,
     mut state: Local<WaterEntities>,
     mut transforms: Query<&mut Transform, With<RiverWater>>,
+    shown: Option<Res<HydraulicWaterMeshes>>,
+    mut hydraulic: Query<&mut Visibility, With<HydraulicWater>>,
 ) {
+    let visibility = if shown.is_none_or(|shown| shown.visible) { Visibility::Inherited } else { Visibility::Hidden };
+    for mut v in &mut hydraulic {
+        v.set_if_neq(visibility);
+    }
     let Ok(eye) = cameras.single().map(|camera| camera.0) else {
         return;
     };
@@ -520,7 +548,7 @@ pub(super) fn sync(
                         RiverWater,
                     ));
                 if water.physical_stage {
-                    entity.insert(MeshMaterial3d(physical_material.clone()));
+                    entity.insert((MeshMaterial3d(physical_material.clone()), HydraulicWater, visibility));
                 } else {
                     entity.insert(MeshMaterial3d(material.clone()));
                 }
