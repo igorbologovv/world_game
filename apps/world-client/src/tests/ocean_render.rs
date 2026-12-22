@@ -1219,6 +1219,8 @@ fn evolved_window_water_streaming() {
 
 /// Capture the synthetic analytical deformation example using the same
 /// landscape-window launch arguments as the interactive client.
+/// `DEFORMATION_INLAND_WATER=water` draws the inland water with the Colibri
+/// water renderer and writes `<view>-water.png`.
 #[test]
 #[ignore = "requires the generated analytical deformation demo and a Vulkan adapter"]
 fn analytical_deformation_demo_render() {
@@ -1226,6 +1228,8 @@ fn analytical_deformation_demo_render() {
     use world_terrain::OrbitalGeographyResidency;
 
     let output = Path::new(WORKSPACE_ROOT).join(".igor-cache/analytical-deformation-demo");
+    let inland = std::env::var("DEFORMATION_INLAND_WATER").ok();
+    let suffix = inland.as_ref().map_or(String::new(), |mode| format!("-{mode}"));
     let launch = ocean_planet::Launch::parse([
         "geography".into(),
         "--seed".into(), "42".into(),
@@ -1238,14 +1242,15 @@ fn analytical_deformation_demo_render() {
         "--eye-height-m".into(), "1450".into(),
         "--tilt-deg".into(), "-90".into(),
         "--heading-deg".into(), "0".into(),
-    ].into_iter()).unwrap();
+    ].into_iter().chain(inland.iter().flat_map(|mode| ["--inland-water".into(), mode.clone()]))).unwrap();
     let overview = launch.pose;
     let (mut app, target) = new_planet_app(launch);
     for (name, pose) in [
-        ("overview.png", overview),
-        ("close-up.png", Pose { altitude_m: overview.altitude_m - 950.0, ..overview }),
-        ("water-oblique.png", Pose { altitude_m: overview.altitude_m - 1320.0, tilt_deg: -48.0, ..overview }),
+        ("overview", overview),
+        ("close-up", Pose { altitude_m: overview.altitude_m - 950.0, ..overview }),
+        ("water-oblique", Pose { altitude_m: overview.altitude_m - 1320.0, tilt_deg: -48.0, ..overview }),
     ] {
+        let name = format!("{name}{suffix}.png");
         app.insert_resource(pose);
         let start = std::time::Instant::now();
         let mut frames = 0;
@@ -1264,17 +1269,14 @@ fn analytical_deformation_demo_render() {
     }
 }
 
-/// Compare the inland water meshes with the experimental point surface on
-/// the original analytical deformation demo: the oblique view of
+/// Compare the inland water meshes with the Colibri water renderer on the
+/// original analytical deformation demo: the oblique view of
 /// `analytical_deformation_demo_render` and every close view the demo
 /// writes to `views.txt` (steepest attached reach, spill crests,
 /// confluences, a calm reach), each captured as `<view>-mesh.png`,
-/// `<view>-points.png` and `<view>-regimes.png` (points coloured by flow
-/// regime, films magenta), with `<view>-ribbons.png` and
-/// `<view>-ribbons-regimes.png` drawing rapidly varied water from the
-/// field's analytical ribbons (off by default) instead of its raster
-/// (ribbon segments alternately darker).
-/// `WATER_VIEWS=a,b` limits the views.
+/// `<view>-water.png` and `<view>-regimes.png` (coloured by flow regime).
+/// `WATER_VIEWS=a,b` limits the views; `WATER_TIMES=0.5,1,2` also
+/// captures the water at those animation times (`<view>-water-<t>s.png`).
 #[test]
 #[ignore = "requires the generated analytical deformation demo and a Vulkan adapter"]
 fn analytical_water_modes_render() {
@@ -1323,18 +1325,22 @@ fn analytical_water_modes_render() {
             }
             assert!(start.elapsed() < Duration::from_secs(240), "demo terrain never settled");
         }
-        for (mode, points, regimes, ribbons) in [
-            ("mesh", false, false, false),
-            ("points", true, false, false),
-            ("regimes", true, true, false),
-            ("ribbons", true, false, true),
-            ("ribbons-regimes", true, true, true),
-        ] {
-            app.insert_resource(InlandWaterPoints { enabled: points, regimes, ribbons });
-            app.insert_resource(HydraulicWaterMeshes { visible: !points });
+        for (mode, water, regimes) in [("mesh", false, false), ("water", true, false), ("regimes", true, true)] {
+            app.insert_resource(InlandWaterPoints { enabled: water, regimes });
+            app.insert_resource(HydraulicWaterMeshes { visible: !water });
             render_frame(&mut app);
             render_frame(&mut app);
             capture(&mut app, &target, output.join(format!("{name}-{mode}.png")));
+        }
+        if let Ok(times) = std::env::var("WATER_TIMES") {
+            app.insert_resource(InlandWaterPoints { enabled: true, regimes: false });
+            app.insert_resource(HydraulicWaterMeshes { visible: false });
+            let mut now = 0.0;
+            for time in times.split(',').map(|t| t.parse::<f64>().unwrap()) {
+                advance_time(&mut app, time - now);
+                now = time;
+                capture(&mut app, &target, output.join(format!("{name}-water-{time}s.png")));
+            }
         }
     }
 }
@@ -1342,10 +1348,11 @@ fn analytical_water_modes_render() {
 /// Capture every view of the controlled regime scene (calm reach, rapids,
 /// cascade, waterfall and confluence) written by `landscape_regimes_demo`
 /// to its `views.txt`. `REGIME_VIEWS=a,b` limits the views; `REGIME_TIME_S`
-/// sets the animation time of the captures; `REGIME_INLAND_WATER=points`
-/// draws the inland water as points (`<view>-points.png`), and `=regimes`
-/// as points coloured by flow regime (`<view>-regimes.png`), `=ribbons`
-/// as points with the analytical ribbons (`<view>-ribbons.png`).
+/// sets the animation time of the captures, `REGIME_TIMES=0.5,1` adds
+/// captures at those times (`<view>[-mode]-<t>s.png`);
+/// `REGIME_INLAND_WATER=water` draws the inland water with the Colibri
+/// water renderer (`<view>-water.png`), and `=regimes` coloured by flow
+/// regime (`<view>-regimes.png`).
 #[test]
 #[ignore = "requires the generated analytical regimes demo and a Vulkan adapter"]
 fn analytical_regimes_demo_render() {
@@ -1367,11 +1374,11 @@ fn analytical_regimes_demo_render() {
             "--landscape-window", &output.to_string_lossy(), "--view", "ground",
         ];
         let inland = std::env::var("REGIME_INLAND_WATER").ok();
-        let extra = inland.iter().flat_map(|_| ["--inland-water".to_owned(), "points".to_owned()]);
+        let extra = inland.iter().flat_map(|_| ["--inland-water".to_owned(), "water".to_owned()]);
         let launch = ocean_planet::Launch::parse(args.into_iter().map(str::to_owned).chain(words).chain(extra)).unwrap();
         let (mut app, target) = new_planet_app(launch);
-        if let Some(mode @ ("regimes" | "ribbons")) = inland.as_deref() {
-            app.insert_resource(world_water::InlandWaterPoints { enabled: true, regimes: mode == "regimes", ribbons: mode == "ribbons" });
+        if inland.as_deref() == Some("regimes") {
+            app.insert_resource(world_water::InlandWaterPoints { enabled: true, regimes: true });
         }
         let start = std::time::Instant::now();
         let mut frames = 0;
@@ -1393,6 +1400,14 @@ fn analytical_regimes_demo_render() {
         }
         let suffix = inland.as_ref().map_or(String::new(), |mode| format!("-{mode}"));
         capture(&mut app, &target, output.join(format!("{name}{suffix}.png")));
+        if let Ok(times) = std::env::var("REGIME_TIMES") {
+            let mut now = time;
+            for t in times.split(',').map(|t| t.parse::<f64>().unwrap()) {
+                advance_time(&mut app, t - now);
+                now = t;
+                capture(&mut app, &target, output.join(format!("{name}{suffix}-{t}s.png")));
+            }
+        }
     }
 }
 
@@ -1744,6 +1759,18 @@ fn ocean_planet_sweep() {
         fs::read(output.join("surface.png")).unwrap(),
         fs::read(animated).unwrap()
     );
+}
+
+/// Advance the frozen test clock by `seconds` (back for negative values is
+/// not possible: Bevy time only grows, so a negative step is ignored).
+fn advance_time(app: &mut App, seconds: f64) {
+    if seconds > 0.0 {
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(seconds)));
+        render_frame(app);
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO));
+    }
+    render_frame(app);
+    render_frame(app);
 }
 
 fn new_planet_app(launch: crate::ocean_planet::Launch) -> (App, Handle<Image>) {

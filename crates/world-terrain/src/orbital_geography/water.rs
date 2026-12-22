@@ -467,7 +467,7 @@ pub(super) struct RiverWater;
 pub(super) struct HydraulicWater;
 
 /// Whether the meshes of an analytical landscape's hydraulic water are
-/// drawn. A renderer that draws that water otherwise (as points) hides
+/// drawn. The Colibri water renderer, which draws that water otherwise, hides
 /// them; other inland water meshes are unaffected.
 #[derive(Resource, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HydraulicWaterMeshes {

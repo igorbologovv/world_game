@@ -24,13 +24,13 @@ use igor_renderer::planet_generation::{
 };
 use std::sync::Arc;
 use world_terrain::{HydraulicWaterMeshes, OrbitalGeographyPlugin};
-use world_water::{InlandWaterPoints, InlandWaterPointsPlugin, OceanPlanetCamera, OceanPlanetPlugin, RiverPointsPlugin};
+use world_water::{InlandWaterPoints, OceanPlanetCamera, OceanPlanetPlugin};
 
 pub(super) const USAGE: &str = "Usage: world-client --planet ocean [--seed N] [--depth-m M] [--view surface|flight|orbit]\n\
                                world-client --planet geography [--seed N] [--depth-m M] [--view orbit|continental|regional|aerial] \
                                [--latitude-deg DEG] [--longitude-deg DEG] [--land-scale S] \
                                [--coast-roughness S] [--archipelagos N] [--terrain-deformation multiscale|ridges|structural|structural-ground|constructive|constructive-ground|legacy|revised] \
-                               [--hydrology on|off|watershed|regional-water|global] [--landscape-window DIR] [--flow-debug on|off] [--inland-water mesh|points] [--erosion-iterations N] [--erosion-time-scale F] [--rainfall-multiplier F] [--erosion-algorithm coupled|reference] [--watershed-erosion analytical|evolved] [--river-morphology baseline|wfc] [--river-routing skeleton|terrain] [--view ground --eye-height-m H] [--heading-deg DEG] [--tilt-deg DEG]";
+                               [--hydrology on|off|watershed|regional-water|global] [--landscape-window DIR] [--flow-debug on|off] [--inland-water mesh|water] [--erosion-iterations N] [--erosion-time-scale F] [--rainfall-multiplier F] [--erosion-algorithm coupled|reference] [--watershed-erosion analytical|evolved] [--river-morphology baseline|wfc] [--river-routing skeleton|terrain] [--view ground --eye-height-m H] [--heading-deg DEG] [--tilt-deg DEG]";
 
 #[derive(Clone, Copy, Resource)]
 pub(super) struct GeographyOrbit {
@@ -211,7 +211,9 @@ impl Launch {
         // inside the window.
         let mut landscape_window: Option<std::path::PathBuf> = None;
         let mut flow_debug_enabled = false;
-        let mut inland_points = false;
+        // Inland water is drawn by the Colibri water renderer unless
+        // `--inland-water mesh` asks for the terrain's water meshes.
+        let mut inland_points = true;
         let mut flow_debug = None;
         let mut ground_height: Option<f64> = None;
         let mut heading: Option<f64> = None;
@@ -332,9 +334,10 @@ impl Launch {
                 }
                 "--inland-water" if geography_enabled => {
                     inland_points = match value.as_str() {
-                        "points" => true,
+                        // `points` names the same renderer (formerly a separate one).
+                        "water" | "points" => true,
                         "mesh" => false,
-                        _ => return Err("Expected --inland-water mesh|points".into()),
+                        _ => return Err("Expected --inland-water mesh|water".into()),
                     };
                 }
                 "--flow-debug" if geography_enabled => {
@@ -599,25 +602,21 @@ pub(super) fn planet_asset_plugin() -> bevy::asset::AssetPlugin {
 #[derive(Resource)]
 struct SeaLevel(f64);
 
-/// F11 switches an analytical landscape's inland water between its meshes
-/// and the experimental point surface; Shift+F11 colours the points by
-/// flow regime; Ctrl+F11 draws rapidly varied water from the field's
-/// analytical ribbons instead of its raster (off by default).
+/// F11 switches an analytical landscape's inland water between the
+/// Colibri water renderer and the terrain's inland water meshes;
+/// Shift+F11 colours the water by flow regime.
 fn toggle_inland_water(keys: Option<Res<ButtonInput<KeyCode>>>, mut points: ResMut<InlandWaterPoints>, mut meshes: ResMut<HydraulicWaterMeshes>) {
     let Some(keys) = keys else { return };
     if !keys.just_pressed(KeyCode::F11) {
         return;
     }
-    if keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight) {
-        points.ribbons = !points.ribbons;
-        info!("Inland water points: rapid water from the {}", if points.ribbons { "analytical ribbons" } else { "raster" });
-    } else if keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight) {
+    if keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight) {
         points.regimes = !points.regimes;
-        info!("Inland water points: regime colours {}", if points.regimes { "on" } else { "off" });
+        info!("Inland water: regime colours {}", if points.regimes { "on" } else { "off" });
     } else {
         points.enabled = !points.enabled;
         meshes.visible = !points.enabled;
-        info!("Inland water drawn as {}", if points.enabled { "points" } else { "meshes" });
+        info!("Inland water drawn by the {}", if points.enabled { "Colibri water renderer" } else { "terrain meshes" });
     }
 }
 
@@ -641,8 +640,6 @@ pub(super) fn install(app: &mut App, launch: Launch) {
         .add_systems(Update, toggle_inland_water)
         .insert_resource(SeaLevel(radius))
         .insert_resource(launch.pose)
-        .add_plugins(InlandWaterPointsPlugin(launch.planet.clone()))
-        .add_plugins(RiverPointsPlugin(launch.planet.clone()))
         .add_plugins(OceanPlanetPlugin(launch.planet))
         .add_systems(Startup, setup);
     if geography {

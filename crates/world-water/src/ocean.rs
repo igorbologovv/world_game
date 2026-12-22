@@ -23,8 +23,8 @@ use bevy::{
     tasks::{block_on, poll_once, AsyncComputeTaskPool, Task},
 };
 use igor_renderer::ocean::{
-    distance_rendering_enabled, Bathymetry, OceanAtmosphere, OceanRenderer, OceanView, ShelfFrame,
-    DISTANT_ONLY_ALTITUDE,
+    distance_rendering_enabled, Bathymetry, InlandWaterField, OceanAtmosphere, OceanRenderer,
+    OceanView, ShelfFrame, DISTANT_ONLY_ALTITUDE,
 };
 use igor_renderer::planet_generation::{Planet, PlanetPoint};
 use world_core::{
@@ -140,6 +140,9 @@ struct Frame {
     strength: f32,
     atlas: Option<Arc<Atlas>>,
     shelf: Option<Arc<Shelf>>,
+    /// Draw the analytical landscape's inland water, by flow regime.
+    inland: bool,
+    regimes: bool,
 }
 
 pub(super) fn install(app: &mut App) {
@@ -221,9 +224,24 @@ struct OceanPlanetSource {
 
 impl Plugin for OceanPlanetPlugin {
     fn build(&self, app: &mut App) {
+        app.init_resource::<crate::InlandWaterPoints>();
+        // The analytical landscape's inland water is a water body of the
+        // same renderer: its baked field is uploaded with the ocean.
+        let inland = self.0.evolved_surface().and_then(|evolved| {
+            let started = std::time::Instant::now();
+            let field = InlandWaterField::new(evolved, self.0.sea_level_radius_m())?;
+            info!(
+                "Inland water: {} blocks, {:.1} MB, prepared in {:.2} s",
+                field.blocks(),
+                field.bytes() as f64 / 1e6,
+                started.elapsed().as_secs_f64()
+            );
+            Some(field)
+        });
         let Some(render_app) = install_render(app) else {
             return;
         };
+        render_app.world_mut().resource_mut::<RenderOcean>().inland = inland;
         render_app.add_systems(ExtractSchedule, extract_ocean_planet);
         app.init_resource::<OceanPlanetHidden>()
             .add_systems(Update, toggle_ocean_planet);
@@ -389,6 +407,7 @@ fn extract_ocean_planet(
     time: Extract<Res<Time>>,
     lights: Extract<Query<(&DirectionalLight, &GlobalTransform)>>,
     hidden: Extract<Option<Res<OceanPlanetHidden>>>,
+    inland: Extract<Option<Res<crate::InlandWaterPoints>>>,
 ) {
     frame.camera = None;
     if hidden.as_ref().is_some_and(|hidden| hidden.0) {
@@ -418,6 +437,8 @@ fn extract_ocean_planet(
         strength: 1.0,
         atlas: source.atlas.clone(),
         shelf: shelf.cloned(),
+        inland: inland.as_ref().is_some_and(|mode| mode.enabled),
+        regimes: inland.as_ref().is_some_and(|mode| mode.regimes),
     };
 }
 
@@ -726,6 +747,8 @@ fn min_water_distance(shelf: &Shelf, eye: DVec3) -> f32 {
 #[derive(Resource, Default)]
 struct RenderOcean {
     renderer: Option<OceanRenderer>,
+    /// The inland water field, until the renderer takes it.
+    inland: Option<InlandWaterField>,
     shelf: Option<Arc<Shelf>>,
     unsupported_size: Option<[u32; 2]>,
     // Reference eye and conservative distance for the currently uploaded shelf.
@@ -756,7 +779,14 @@ fn draw<const DISTANT: bool>(
     }
     let altitude = frame.eye.length() - frame.radius;
     let distance = distance_rendering_enabled();
-    if DISTANT != (distance && altitude >= DISTANT_ONLY_ALTITUDE) {
+    let distant = distance && altitude >= DISTANT_ONLY_ALTITUDE;
+    // While the distant pass draws the sea, the local surface still draws
+    // the inland water in range, after the opaque scene.
+    let inland_only = !DISTANT
+        && distant
+        && frame.inland
+        && state.renderer.as_ref().is_some_and(|renderer| renderer.inland_in_range(frame.eye.to_array()));
+    if DISTANT != distant && !inland_only {
         return;
     }
     // The early analytic surface participates in the same depth and aerial
@@ -797,6 +827,7 @@ fn draw<const DISTANT: bool>(
     let gpu = device.wgpu_device();
     let mut state_shelf = state.shelf.take();
     let mut water_distance = state.water_distance.take();
+    let pending_inland = state.inland.take();
     let renderer = state.renderer.get_or_insert_with(|| {
         let mut renderer = OceanRenderer::new(
             gpu,
@@ -813,8 +844,12 @@ fn draw<const DISTANT: bool>(
         if let Some(baked) = &atlas.baked_ocean {
             renderer.set_baked_ocean(gpu, baked);
         }
+        renderer.set_inland_water(gpu, pending_inland);
         renderer
     });
+    renderer.set_inland_only(inland_only);
+    renderer.set_inland_visible(frame.inland);
+    renderer.set_inland_regimes(frame.regimes);
     let active_shelf = frame.shelf.as_ref().filter(|_| !DISTANT);
     if let Some(shelf) = active_shelf {
         if state_shelf

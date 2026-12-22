@@ -4,13 +4,11 @@
 mod cloud_light;
 mod inland_points;
 mod ocean;
-mod river_points;
 mod river_surface;
 mod wetlands;
 
 pub use ocean::{OceanPlanetCamera, OceanPlanetHidden, OceanPlanetPlugin};
-pub use inland_points::{InlandWaterPoints, InlandWaterPointsPlugin};
-pub use river_points::{RiverPointsHidden, RiverPointsPlugin};
+pub use inland_points::InlandWaterPoints;
 
 use bevy::{
     gizmos::config::{GizmoConfig, GizmoLineConfig},
